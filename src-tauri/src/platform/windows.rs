@@ -1,0 +1,591 @@
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs, io,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Mutex,
+};
+
+use serde::{Deserialize, Serialize};
+use tauri::Manager;
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    },
+    Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+    },
+    Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+    System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
+        WindowsAndMessaging::{SW_SHOWNORMAL, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION},
+    },
+};
+use winreg::{
+    enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+    RegKey,
+};
+
+use crate::{
+    error::{Error, Result},
+    platform::{PlatformService, ProxyApply, UwpApp},
+};
+
+const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const APP_CONTAINER: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub struct Windows {
+    journal: PathBuf,
+    watcher: Mutex<Option<Child>>,
+}
+
+impl Windows {
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            journal: directory.join("active_proxy.lock"),
+            watcher: Mutex::new(None),
+        }
+    }
+
+    fn lock_journal(&self) -> Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.journal.with_extension("guard"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn start_watcher(&self) -> Result<()> {
+        let mut watcher = self.watcher.lock().map_err(|_| Error::Platform)?;
+        if let Some(process) = watcher.as_mut() {
+            if process.try_wait()?.is_none() {
+                return Ok(());
+            }
+        }
+        *watcher = Some(
+            Command::new(std::env::current_exe()?)
+                .creation_flags(0x08000000)
+                .arg(format!("--watch-proxy-host={}", std::process::id()))
+                .spawn()?,
+        );
+        Ok(())
+    }
+
+    fn load_journal(&self) -> Result<Option<Journal>> {
+        match fs::read(&self.journal) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn recover_locked(&self, key: &RegKey, owner: Option<u32>) -> Result<bool> {
+        let Some(journal) = self.load_journal()? else {
+            return Ok(false);
+        };
+        if owner.is_some_and(|owner| journal.owner != owner) {
+            return Ok(false);
+        }
+        let current = Values::read(key)?;
+        if journal.owns(&current) {
+            journal.original.write(key)?;
+            refresh()?;
+        }
+        fs::remove_file(&self.journal)?;
+        Ok(true)
+    }
+
+    fn recover_for_owner(&self, owner: Option<u32>) -> Result<bool> {
+        let _guard = self.lock_journal()?;
+        if !self.journal.exists() {
+            return Ok(false);
+        }
+        self.recover_locked(&settings()?, owner)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct Values {
+    enable: Option<u32>,
+    server: Option<String>,
+    exceptions: Option<String>,
+    pac: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Journal {
+    #[serde(default)]
+    owner: u32,
+    original: Values,
+    previous: Values,
+    intended: Values,
+}
+
+impl Journal {
+    fn owns(&self, current: &Values) -> bool {
+        fn included<T: PartialEq>(actual: &T, original: &T, previous: &T, intended: &T) -> bool {
+            actual == original || actual == previous || actual == intended
+        }
+        included(
+            &current.enable,
+            &self.original.enable,
+            &self.previous.enable,
+            &self.intended.enable,
+        ) && included(
+            &current.server,
+            &self.original.server,
+            &self.previous.server,
+            &self.intended.server,
+        ) && included(
+            &current.exceptions,
+            &self.original.exceptions,
+            &self.previous.exceptions,
+            &self.intended.exceptions,
+        ) && included(
+            &current.pac,
+            &self.original.pac,
+            &self.previous.pac,
+            &self.intended.pac,
+        )
+    }
+}
+
+impl Values {
+    fn read(key: &RegKey) -> Result<Self> {
+        Ok(Self {
+            enable: optional_value(key, "ProxyEnable")?,
+            server: optional_value(key, "ProxyServer")?,
+            exceptions: optional_value(key, "ProxyOverride")?,
+            pac: optional_value(key, "AutoConfigURL")?,
+        })
+    }
+
+    fn write(&self, key: &RegKey) -> Result<()> {
+        write_value(key, "ProxyServer", self.server.as_ref())?;
+        write_value(key, "ProxyOverride", self.exceptions.as_ref())?;
+        write_value(key, "AutoConfigURL", self.pac.as_ref())?;
+        write_value(key, "ProxyEnable", self.enable.as_ref())?;
+        Ok(())
+    }
+}
+
+fn optional_value<T: winreg::types::FromRegValue>(key: &RegKey, name: &str) -> Result<Option<T>> {
+    match key.get_value(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_value<T: winreg::types::ToRegValue>(
+    key: &RegKey,
+    name: &str,
+    value: Option<&T>,
+) -> Result<()> {
+    if let Some(value) = value {
+        key.set_value(name, value)?;
+    } else if let Err(error) = key.delete_value(name) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+fn settings() -> Result<RegKey> {
+    Ok(RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ | KEY_SET_VALUE)?)
+}
+
+fn refresh() -> Result<()> {
+    unsafe {
+        for flag in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+            if InternetSetOptionW(std::ptr::null_mut(), flag, std::ptr::null(), 0) == 0 {
+                return Err(Error::Platform);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn hidden(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.creation_flags(0x08000000);
+    command
+}
+
+impl PlatformService for Windows {
+    fn recover_proxy(&self) -> Result<bool> {
+        self.recover_for_owner(None)
+    }
+
+    fn set_system_proxy(&self, config: &ProxyApply) -> Result<()> {
+        let _guard = self.lock_journal()?;
+        let key = settings()?;
+        let previous = Values::read(&key)?;
+        let original = self
+            .load_journal()?
+            .filter(|journal| journal.owns(&previous))
+            .map_or_else(|| previous.clone(), |journal| journal.original);
+        let intended = match config {
+            ProxyApply::Automatic { port, exceptions } => Values {
+                enable: Some(1),
+                server: Some(format!("127.0.0.1:{port}")),
+                exceptions: Some(exceptions.clone()),
+                pac: None,
+            },
+            ProxyApply::Pac { url } => Values {
+                enable: Some(0),
+                pac: Some(url.clone()),
+                ..previous.clone()
+            },
+        };
+        let journal = Journal {
+            owner: std::process::id(),
+            original,
+            previous,
+            intended,
+        };
+        self.start_watcher()?;
+        let staged = self.journal.with_extension("pending");
+        fs::write(&staged, serde_json::to_vec(&journal)?)?;
+        fs::rename(staged, &self.journal)?;
+        if let Err(error) = journal.intended.write(&key).and_then(|()| refresh()) {
+            let _ = self.recover_locked(&key, None);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn clear_system_proxy(&self) -> Result<()> {
+        let _guard = self.lock_journal()?;
+        let key = settings()?;
+        let _ = self.recover_locked(&key, None)?;
+        key.set_value("ProxyEnable", &0u32)?;
+        write_value::<String>(&key, "AutoConfigURL", None)?;
+        refresh()
+    }
+
+    fn is_elevated(&self) -> bool {
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut length = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of_val(&elevation) as u32,
+                &mut length,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation.TokenIsElevated != 0
+        }
+    }
+
+    fn restart_as_admin(&self, enable_tun: bool) -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let args = format!(
+            "--wait-for-process={}{}",
+            std::process::id(),
+            if enable_tun { " --enable-tun" } else { "" }
+        );
+        let executable = wide(exe.as_os_str());
+        let verb = wide(OsStr::new("runas"));
+        let args = wide(OsStr::new(&args));
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                executable.as_ptr(),
+                args.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            return Err(Error::Platform);
+        }
+        Ok(())
+    }
+
+    fn list_uwp_apps(&self) -> Result<Vec<UwpApp>> {
+        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(APP_CONTAINER)?;
+        let output = hidden("CheckNetIsolation.exe")
+            .args(["LoopbackExempt", "-s"])
+            .output()?;
+        if !output.status.success() {
+            return Err(Error::Platform);
+        }
+        let plain = String::from_utf8_lossy(&output.stdout);
+        let wide = output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect::<Vec<_>>();
+        let wide = String::from_utf16_lossy(&wide);
+        let regex = regex::Regex::new(r"S-1-15-2(?:-[0-9]+)+").map_err(|_| Error::Platform)?;
+        let exempt: HashSet<_> = regex
+            .find_iter(&plain)
+            .chain(regex.find_iter(&wide))
+            .map(|item| item.as_str())
+            .collect();
+        let mut apps = Vec::new();
+        for sid in key.enum_keys().filter_map(std::result::Result::ok) {
+            if !regex.is_match(&sid) {
+                continue;
+            }
+            if let Ok(app) = key.open_subkey(&sid) {
+                let package_family = optional_value::<String>(&app, "Moniker")?.unwrap_or_default();
+                let name = optional_value::<String>(&app, "DisplayName")?
+                    .filter(|name| !name.starts_with('@'))
+                    .unwrap_or_else(|| package_family.clone());
+                apps.push(UwpApp {
+                    exempt: exempt.contains(sid.as_str()),
+                    sid,
+                    name,
+                    package_family,
+                });
+            }
+        }
+        apps.sort_by_key(|app| app.name.to_lowercase());
+        Ok(apps)
+    }
+
+    fn set_uwp_exemptions(&self, sids: &[String]) -> Result<()> {
+        if !self.is_elevated() {
+            return Err(Error::NeedElevation);
+        }
+        let apps = self.list_uwp_apps()?;
+        if sids
+            .iter()
+            .any(|sid| !apps.iter().any(|app| &app.sid == sid))
+        {
+            return Err(Error::InvalidData);
+        }
+        for app in apps {
+            let wanted = sids.contains(&app.sid);
+            if wanted != app.exempt {
+                let status = hidden("CheckNetIsolation.exe")
+                    .args([
+                        "LoopbackExempt",
+                        if wanted { "-a" } else { "-d" },
+                        &format!("-p={}", app.sid),
+                    ])
+                    .status()?;
+                if !status.success() {
+                    return Err(Error::Platform);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_directory(&self, path: &Path) -> Result<()> {
+        Command::new("explorer.exe").arg(path).spawn()?;
+        Ok(())
+    }
+
+    fn set_autostart(&self, enabled: bool) -> Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+        if enabled {
+            key.set_value(
+                "IceDesk",
+                &format!("\"{}\"", std::env::current_exe()?.display()),
+            )?;
+        } else {
+            write_value::<String>(&key, "IceDesk", None)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn wintun_matches(path: &Path) -> bool {
+    let Ok(bytes) = crate::storage::paths::read_limited(path, 2 * 1024 * 1024) else {
+        return false;
+    };
+    if !bytes.starts_with(b"MZ") {
+        return false;
+    }
+    let Some(offset) = bytes
+        .get(60..64)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return false;
+    };
+    let offset = offset as usize;
+    let target = if cfg!(target_arch = "aarch64") {
+        [0x64, 0xaa]
+    } else {
+        [0x64, 0x86]
+    };
+    bytes.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")
+        && bytes.get(offset.saturating_add(4)..offset.saturating_add(6)) == Some(&target)
+}
+
+pub fn wait_for_previous_instance() {
+    if let Some(pid) = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--wait-for-process=")?.parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+    {
+        unsafe {
+            let handle = OpenProcess(0x00100000, 0, pid);
+            if !handle.is_null() {
+                WaitForSingleObject(handle, 20000);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+pub fn watch_proxy_host() -> bool {
+    let Some(pid) = std::env::args()
+        .nth(1)
+        .and_then(|arg| arg.strip_prefix("--watch-proxy-host=")?.parse::<u32>().ok())
+        .filter(|pid| *pid != 0 && *pid != std::process::id())
+    else {
+        return false;
+    };
+    let host_exited = unsafe {
+        let handle = OpenProcess(0x00100000, 0, pid);
+        if handle.is_null() {
+            io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        } else {
+            let result = WaitForSingleObject(handle, u32::MAX);
+            CloseHandle(handle);
+            result == WAIT_OBJECT_0
+        }
+    };
+    if host_exited {
+        if let Some(directory) = dirs::data_local_dir() {
+            let _ =
+                Windows::new(&directory.join("com.iceflow.icedesk")).recover_for_owner(Some(pid));
+        }
+    }
+    true
+}
+
+pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, TrySuspendCompletedHandler};
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| unsafe {
+        let controller = webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        if let Ok(memory) = core.cast::<ICoreWebView2_19>() {
+            let level = if background {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let _ = memory.SetMemoryUsageTargetLevel(level);
+        }
+        if let Ok(suspension) = core.cast::<ICoreWebView2_3>() {
+            if background {
+                if controller.SetIsVisible(false).is_ok() {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = suspension.TrySuspend(&handler);
+                }
+            } else {
+                let _ = suspension.Resume();
+                let _ = controller.SetIsVisible(true);
+            }
+        }
+    });
+}
+
+pub fn hook_shutdown(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(handle) = window.hwnd() {
+            let data = Box::into_raw(Box::new(app.clone()));
+            unsafe {
+                if SetWindowSubclass(handle.0, Some(shutdown_proc), 1, data as usize) == 0 {
+                    drop(Box::from_raw(data));
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn shutdown_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    let app = data as *mut tauri::AppHandle;
+    match msg {
+        WM_QUERYENDSESSION | WM_ENDSESSION if msg == WM_QUERYENDSESSION || w != 0 => {
+            let state = (&*app).state::<crate::state::AppState>();
+            tauri::async_runtime::block_on(state.shutdown());
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(shutdown_proc), id);
+            drop(Box::from_raw(app));
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_snapshot_restores_exact_original_values() {
+        let hive = RegKey::predef(HKEY_CURRENT_USER);
+        let key_path = format!(r"Software\IceDeskTests-{}", crate::models::new_id());
+        {
+            let (key, _) = hive.create_subkey(&key_path).unwrap();
+            let original = Values {
+                enable: Some(0),
+                exceptions: Some("<local>".into()),
+                ..Values::default()
+            };
+            original.write(&key).unwrap();
+            let active = Values {
+                enable: Some(1),
+                server: Some("127.0.0.1:10808".into()),
+                ..Values::default()
+            };
+            active.write(&key).unwrap();
+            let observed = Values::read(&key).unwrap();
+            let journal = Journal {
+                owner: std::process::id(),
+                original: original.clone(),
+                previous: original.clone(),
+                intended: active,
+            };
+            assert!(journal.owns(&observed));
+            assert!(!journal.owns(&Values {
+                server: Some("external.example:4567".into()),
+                ..observed
+            }));
+            journal.original.write(&key).unwrap();
+            assert_eq!(Values::read(&key).unwrap(), original);
+        }
+        hive.delete_subkey(&key_path).unwrap();
+    }
+}

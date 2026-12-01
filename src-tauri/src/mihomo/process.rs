@@ -1,0 +1,685 @@
+use std::{
+    collections::HashSet,
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use serde::Serialize;
+use serde_json::Value;
+use tokio::{
+    process::{Child, Command},
+    sync::{broadcast, Mutex, RwLock},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    error::{Error, Result},
+    models::{new_id, SystemProxyMode},
+    storage::db::Snapshot,
+};
+
+use super::{
+    api::Controller,
+    config_builder,
+    streams::{self, Redactor, StreamEvent},
+};
+
+pub const ASSETS: &[&str] = &["geoip.dat", "geosite.dat", "country.mmdb", "wintun.dll"];
+pub const CORE: &str = if cfg!(windows) {
+    "mihomo.exe"
+} else {
+    "mihomo"
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub running: bool,
+    pub core_ready: bool,
+    pub core_version: Option<String>,
+    pub active_server_id: Option<String>,
+    pub active_server_name: Option<String>,
+    pub system_proxy_mode: SystemProxyMode,
+    pub tun_enabled: bool,
+    pub controller_port: Option<u16>,
+    pub last_error: Option<String>,
+}
+
+pub struct CoreManager {
+    directory: PathBuf,
+    assets: PathBuf,
+    state: Mutex<CoreState>,
+    events: broadcast::Sender<StreamEvent>,
+    show_connections: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct CoreState {
+    active: Option<Active>,
+    status: RuntimeStatus,
+    owners: Arc<config_builder::ProxyOwners>,
+}
+
+struct Active {
+    child: Child,
+    #[cfg(windows)]
+    _job: Job,
+    executable: PathBuf,
+    config: ConfigFile,
+    controller: Controller,
+    port: u16,
+    secret: Arc<str>,
+    cancel: CancellationToken,
+    redactor: Arc<RwLock<Redactor>>,
+    inbound_ports: HashSet<u16>,
+    managed_geo: bool,
+}
+
+struct ConfigFile(PathBuf);
+
+impl Drop for ConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl CoreManager {
+    pub fn new(directory: PathBuf, assets: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&directory)?;
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("runtime-config-")
+                && name.ends_with(".yaml")
+                && entry.file_type()?.is_file()
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        let (events, _) = broadcast::channel(128);
+        Ok(Self {
+            directory,
+            assets,
+            events,
+            state: Mutex::default(),
+            show_connections: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<StreamEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn log(&self, level: &str, message: String) {
+        let _ = self.events.send(StreamEvent::Log(vec![streams::log_entry(
+            level, "app", message,
+        )]));
+    }
+
+    pub fn set_connections_visible(&self, visible: bool) {
+        self.show_connections.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn executable(&self, configured: Option<&str>) -> Option<PathBuf> {
+        if let Some(configured) = configured.filter(|value| !value.trim().is_empty()) {
+            let path = PathBuf::from(configured);
+            return path
+                .is_file()
+                .then(|| std::fs::canonicalize(path).ok())
+                .flatten();
+        }
+        let installed = self.directory.join(CORE);
+        let bundled = self.assets.join(CORE);
+        [installed, bundled]
+            .into_iter()
+            .find(|path| path.is_file())
+            .and_then(|path| std::fs::canonicalize(path).ok())
+    }
+
+    pub fn asset_present(&self, asset: &str) -> bool {
+        self.directory.join(asset).is_file() || self.assets.join(asset).is_file()
+    }
+
+    pub fn asset_path(&self, asset: &str) -> Option<PathBuf> {
+        [self.directory.join(asset), self.assets.join(asset)]
+            .into_iter()
+            .find(|path| path.is_file())
+    }
+
+    pub async fn start_test(&self, executable: PathBuf, mut config: Value) -> Result<()> {
+        let mut state = self.state.lock().await;
+        self.prepare_assets()?;
+        let port = free_port()?;
+        let secret = secret()?;
+        config["external-controller"] = serde_json::json!(format!("127.0.0.1:{port}"));
+        config["secret"] = serde_json::json!(&*secret);
+        let file = write_config(&self.directory, &config)?;
+        validate(&executable, &self.directory, &file.0).await?;
+        new_active(self, &mut state, executable, file, config, port, secret).await
+    }
+
+    pub fn prepare_assets(&self) -> Result<()> {
+        for asset in ASSETS {
+            let from = self.assets.join(asset);
+            let destination = self.directory.join(asset);
+            if from.is_file() && !destination.exists() {
+                std::fs::copy(from, destination)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn status(&self, configured: Option<&str>) -> RuntimeStatus {
+        let mut state = self.state.lock().await;
+        let exited = state
+            .active
+            .as_mut()
+            .is_some_and(|active| !matches!(active.child.try_wait(), Ok(None)));
+        if exited {
+            state.active = None;
+            state.status.running = false;
+            state.status.tun_enabled = false;
+            state.status.controller_port = None;
+            state.status.last_error = Some("Mihomo stopped unexpectedly".into());
+            self.log("error", "Mihomo stopped unexpectedly".into());
+        }
+        state.status.core_ready = self.executable(configured).is_some();
+        state.status.clone()
+    }
+
+    pub async fn set_system_proxy(&self, mode: SystemProxyMode) {
+        self.state.lock().await.status.system_proxy_mode = mode;
+    }
+
+    pub async fn start(&self, snapshot: &Snapshot) -> Result<RuntimeStatus> {
+        self.start_cancellable(snapshot, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn start_cancellable(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &CancellationToken,
+    ) -> Result<RuntimeStatus> {
+        let mut state = cancel
+            .run_until_cancelled(self.state.lock())
+            .await
+            .ok_or(Error::Cancelled)?;
+        if state
+            .active
+            .as_mut()
+            .is_some_and(|active| !matches!(active.child.try_wait(), Ok(None)))
+        {
+            state.active = None;
+        }
+        let executable = self
+            .executable(snapshot.desktop_settings.core_path.as_deref())
+            .ok_or(Error::CoreMissing)?;
+        self.prepare_assets()?;
+        let reuse = state
+            .active
+            .as_ref()
+            .filter(|active| active.executable == executable);
+        let (port, secret) = if let Some(active) = reuse {
+            (active.port, active.secret.clone())
+        } else {
+            (free_port()?, secret()?)
+        };
+        let (config, owners) = config_builder::build_with_owners(snapshot, port, &secret)?;
+        let managed_geo = config["mode"] == "rule"
+            && config["geodata-mode"] == true
+            && config["geo-auto-update"] != true
+            && config["geox-url"]
+                == config_builder::geo_urls(&snapshot.desktop_settings.geo_source_mirror)
+            && config["rules"].as_array().is_some_and(|rules| {
+                ["GEOSITE,", "GEOIP,"].iter().all(|prefix| {
+                    rules
+                        .iter()
+                        .any(|rule| rule.as_str().is_some_and(|rule| rule.contains(prefix)))
+                })
+            });
+        let desired_ports = inbound_ports(&config);
+        let current_ports = state.active.as_ref().map(|active| &active.inbound_ports);
+        if let Some(&port) = desired_ports.iter().find(|&&candidate| {
+            candidate == port
+                || (!current_ports.is_some_and(|ports| ports.contains(&candidate))
+                    && TcpListener::bind((
+                        if snapshot.app_settings.allow_lan {
+                            Ipv4Addr::UNSPECIFIED
+                        } else {
+                            Ipv4Addr::LOCALHOST
+                        },
+                        candidate,
+                    ))
+                    .is_err())
+        }) {
+            return Err(Error::ProxyPortUnavailable(port));
+        }
+        let new_file = write_config(&self.directory, &config)?;
+        cancel
+            .run_until_cancelled(validate(&executable, &self.directory, &new_file.0))
+            .await
+            .ok_or(Error::Cancelled)??;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Once configuration is applied, finish the transaction and keep the active state in sync.
+        let mut reloaded = false;
+        if let Some(active) = state
+            .active
+            .as_mut()
+            .filter(|active| active.executable == executable)
+        {
+            if active.controller.reload(&new_file.0).await.is_ok() {
+                *active.redactor.write().await = Redactor::from_config(&config);
+                active.config = new_file;
+                active.inbound_ports = desired_ports;
+                reloaded = true;
+            } else {
+                // A process that failed the reload probe can be restarted with the validated file.
+                let port = free_port()?;
+                let secret = self::secret()?;
+                let config = config_builder::build(snapshot, port, &secret)?;
+                let fallback_file = write_config(&self.directory, &config)?;
+                terminate(state.active.take()).await;
+                new_active(
+                    self,
+                    &mut state,
+                    executable,
+                    fallback_file,
+                    config,
+                    port,
+                    secret,
+                )
+                .await?;
+            }
+        } else {
+            terminate(state.active.take()).await;
+            new_active(self, &mut state, executable, new_file, config, port, secret).await?;
+        }
+        let server = snapshot
+            .store
+            .selected_id
+            .as_ref()
+            .and_then(|id| snapshot.store.servers.iter().find(|node| &node.id == id));
+        state.status.active_server_id = server.map(|node| node.id.clone());
+        state.status.active_server_name = server.map(|node| node.name.clone());
+        state.status.tun_enabled = snapshot.desktop_settings.tun_enabled;
+        state.status.last_error = None;
+        if let Some(active) = state.active.as_mut() {
+            active.managed_geo = managed_geo;
+        }
+        state.owners = Arc::new(owners);
+        self.log(
+            "info",
+            if reloaded {
+                "Mihomo configuration reloaded"
+            } else {
+                "Mihomo is ready"
+            }
+            .into(),
+        );
+        Ok(state.status.clone())
+    }
+
+    pub async fn controller(&self) -> Result<Controller> {
+        self.state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .map(|active| active.controller.clone())
+            .ok_or(Error::CoreUnavailable)
+    }
+
+    pub async fn geo_controller(&self) -> Option<Controller> {
+        self.state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .filter(|active| active.managed_geo)
+            .map(|active| active.controller.clone())
+    }
+
+    pub async fn proxy_owners(&self) -> Arc<config_builder::ProxyOwners> {
+        self.state.lock().await.owners.clone()
+    }
+
+    pub async fn stop(&self) -> RuntimeStatus {
+        let mut state = self.state.lock().await;
+        terminate(state.active.take()).await;
+        state.status.running = false;
+        state.status.tun_enabled = false;
+        state.status.controller_port = None;
+        state.status.clone()
+    }
+}
+
+fn inbound_ports(config: &Value) -> HashSet<u16> {
+    ["mixed-port", "port", "socks-port"]
+        .into_iter()
+        .map(|key| &config[key])
+        .chain(
+            config["listeners"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|listener| &listener["port"]),
+        )
+        .filter_map(Value::as_u64)
+        .filter_map(|port| u16::try_from(port).ok())
+        .filter(|&port| port > 0)
+        .collect()
+}
+
+async fn new_active(
+    manager: &CoreManager,
+    state: &mut CoreState,
+    executable: PathBuf,
+    config_file: ConfigFile,
+    config: Value,
+    port: u16,
+    secret: Arc<str>,
+) -> Result<()> {
+    state.status.running = false;
+    state.status.tun_enabled = false;
+    state.status.controller_port = None;
+    let controller = Controller::new(port, secret.clone())?;
+    let mut child = command(&executable, &manager.directory, &config_file.0).spawn()?;
+    #[cfg(windows)]
+    let job = Job::attach(&child)?;
+    let ready = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(Error::CoreStartFailed);
+            }
+            if let Ok(version) = controller.version().await {
+                return Ok(version);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::CoreStartFailed)??;
+    let cancel = CancellationToken::new();
+    let redactor = Arc::new(RwLock::new(Redactor::from_config(&config)));
+    streams::start(
+        controller.clone(),
+        cancel.clone(),
+        manager.events.clone(),
+        redactor.clone(),
+        manager.show_connections.clone(),
+    );
+    state.active = Some(Active {
+        child,
+        managed_geo: false,
+        #[cfg(windows)]
+        _job: job,
+        executable,
+        config: config_file,
+        controller,
+        port,
+        secret,
+        cancel,
+        redactor,
+        inbound_ports: inbound_ports(&config),
+    });
+    state.status.running = true;
+    state.status.core_ready = true;
+    state.status.core_version = Some(ready);
+    state.status.controller_port = Some(port);
+    Ok(())
+}
+
+async fn terminate(active: Option<Active>) {
+    if let Some(mut active) = active {
+        active.cancel.cancel();
+        let _ = active.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), active.child.wait()).await;
+    }
+}
+
+pub fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port())
+}
+
+pub fn secret() -> Result<Arc<str>> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Error::CoreStartFailed)?;
+    Ok(bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .into())
+}
+
+fn write_config(directory: &Path, config: &Value) -> Result<ConfigFile> {
+    use std::io::Write;
+    let data = serde_yaml_ng::to_string(config).map_err(|_| Error::InvalidYaml)?;
+    let path = directory.join(format!("runtime-config-{}.yaml", new_id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    let config = ConfigFile(path);
+    file.write_all(data.as_bytes())?;
+    Ok(config)
+}
+
+fn command(executable: &Path, directory: &Path, config: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("-d")
+        .arg(directory)
+        .arg("-f")
+        .arg(config)
+        .current_dir(directory)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
+async fn validate(executable: &Path, directory: &Path, config: &Path) -> Result<()> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        command(executable, directory, config).arg("-t").status(),
+    )
+    .await
+    .map_err(|_| Error::CoreConfigRejected)??;
+    if !result.success() {
+        return Err(Error::CoreConfigRejected);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct Job(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Job {
+    fn attach(child: &Child) -> Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let process = child.raw_handle().ok_or(Error::CoreStartFailed)?;
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let job = Self(std::os::windows::io::OwnedHandle::from_raw_handle(handle));
+            use std::os::windows::io::AsRawHandle;
+            let handle = job.0.as_raw_handle();
+            if SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(handle, process) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    #[ignore = "requires a downloaded official Mihomo binary and Geo assets"]
+    async fn real_mihomo_geo_refresh_replaces_live_rules_and_rejects_invalid_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let core = CoreManager::new(directory.path().into(), resources.clone()).unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let valid = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let valid = valid.clone();
+            async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    socket.read_line(&mut request).await.unwrap();
+                    loop {
+                        let mut header = String::new();
+                        if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    assert!(request.starts_with("GET /geosite.dat "));
+                    // GeoSiteList with one CN entry and one suffix domain (update.test).
+                    let body: &[u8] = if valid.load(Ordering::Relaxed) {
+                        b"\x0a\x15\x0a\x02CN\x12\x0f\x08\x02\x12\x0bupdate.test"
+                    } else {
+                        b"invalid GeoSite data"
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                }
+            }
+        });
+        let config = serde_json::json!({
+            "mode": "rule",
+            "geodata-mode": true,
+            "geodata-loader": "standard",
+            "geox-url": {"geosite": format!("http://{upstream}/geosite.dat")},
+            "rules": ["GEOSITE,cn,DIRECT", "MATCH,DIRECT"],
+        });
+        core.start_test(resources.join(CORE), config).await.unwrap();
+        let api = core.controller().await.unwrap();
+        let mut logs = core.subscribe();
+        let cn_count = || async {
+            let rules: Value = api.json(&["rules"], &[]).await.unwrap();
+            assert_eq!(rules["rules"][0]["payload"], "cn");
+            rules["rules"][0]["size"].as_u64().unwrap()
+        };
+        let bundled_count = cn_count().await;
+        assert!(bundled_count > 1);
+        assert!(api.refresh_geo().await.is_err());
+        assert_eq!(cn_count().await, bundled_count);
+        valid.store(true, Ordering::Relaxed);
+        if let Err(error) = api.refresh_geo().await {
+            while let Ok(event) = logs.try_recv() {
+                if let StreamEvent::Log(lines) = event {
+                    for line in lines {
+                        eprintln!("{line:?}");
+                    }
+                }
+            }
+            panic!("Geo refresh failed: {error}");
+        }
+        assert_eq!(cn_count().await, 1);
+        core.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a downloaded official Mihomo binary and Geo assets"]
+    async fn real_mihomo_start_hot_reload_and_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        assert!(
+            resources.join(CORE).is_file(),
+            "Run the Mihomo fetch script first"
+        );
+        let core = CoreManager::new(directory.path().into(), resources).unwrap();
+        let mut snapshot = Snapshot::default();
+        let first = crate::parser::share_links::parse("socks5://127.0.0.1:4567#Test").unwrap();
+        snapshot.app_settings.socks_port = free_port().unwrap();
+        snapshot.store.selected_id = Some(first.id.clone());
+        snapshot.store.servers.push(first);
+        let occupied =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, snapshot.app_settings.socks_port)).unwrap();
+        assert!(
+            matches!(core.start(&snapshot).await, Err(Error::ProxyPortUnavailable(port)) if port == snapshot.app_settings.socks_port)
+        );
+        drop(occupied);
+        let started = core.start(&snapshot).await.unwrap();
+        assert!(started.running);
+        assert!(!core
+            .controller()
+            .await
+            .unwrap()
+            .version()
+            .await
+            .unwrap()
+            .is_empty());
+        snapshot.desktop_settings.active_routing_profile_id = "direct".into();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            core.start_cancellable(&snapshot, &cancel).await,
+            Err(Error::Cancelled)
+        ));
+        let api = core.controller().await.unwrap();
+        let config: Value = api.json(&["configs"], &[]).await.unwrap();
+        assert_eq!(config["mode"], "rule");
+        let reloaded = core.start(&snapshot).await.unwrap();
+        assert_eq!(started.controller_port, reloaded.controller_port);
+        let config: Value = api.json(&["configs"], &[]).await.unwrap();
+        assert_eq!(config["mode"], "direct");
+        assert!(!core.stop().await.running);
+        assert!(api.version().await.is_err());
+    }
+}

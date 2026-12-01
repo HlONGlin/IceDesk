@@ -1,0 +1,57 @@
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { Activity, AlertCircle, LoaderCircle, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import MainWorkspace from './components/layout/MainWorkspace';
+import StatusBar from './components/layout/StatusBar';
+import TopMenuBar from './components/layout/TopMenuBar';
+import { Button, Empty, IconButton } from './components/ui';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useTauriEvents } from './hooks/useTauriEvents';
+import './i18n';
+import { desktop, isTauri } from './lib/tauri';
+import { watchTheme } from './lib/theme';
+import { useWorkspace } from './stores/workspace';
+
+const WorkspaceModals = lazy(() => import('./components/modals/WorkspaceModals'));
+
+export default function App() {
+  const { t, i18n } = useTranslation();
+  const data = useWorkspace(state => state.data);
+  const runtime = useWorkspace(state => state.runtime);
+  const toasts = useWorkspace(state => state.toasts);
+  const busy = useWorkspace(state => state.busy);
+  const modalOpen = useWorkspace(state => Boolean(state.modal || state.imports.length));
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const native = isTauri();
+  useKeyboardShortcuts();
+  useTauriEvents();
+  useEffect(() => {
+    if (!native) return;
+    let mounted = true;
+    void desktop.bootstrap().then(value => { if (mounted) useWorkspace.getState().setData(value); }).catch(() => { if (mounted) setFailed(true); });
+    return () => { mounted = false; };
+  }, [native, retry]);
+  const theme = data?.appSettings.theme ?? 'LIGHT_BLUE';
+  const nightMode = data?.appSettings.nightMode ?? 'FOLLOW_SYSTEM';
+  const textSize = data?.appSettings.textSize ?? 'MEDIUM';
+  const language = data?.appSettings.language ?? 'zh-CN';
+  const syncNativeTheme = native && data?.platform === 'windows';
+  useEffect(() => { void i18n.changeLanguage(language); }, [language, i18n]);
+  useEffect(() => watchTheme({ theme, nightMode, textSize, language }, syncNativeTheme ? mode => {
+    void getCurrentWindow().setTheme(mode).catch(() => {});
+  } : undefined), [theme, nightMode, textSize, language, syncNativeTheme]);
+  if (!data) return <div className="boot-shell"><Empty icon={native && !failed ? <LoaderCircle size={26} className="spinning" /> : <Activity size={26} />} title={t(!native ? 'browser' : failed ? 'loadFailed' : 'starting')}>
+    {failed && <Button onClick={() => { setFailed(false); setRetry(old => old + 1); }}>{t('retry')}</Button>}
+  </Empty></div>;
+  return <div className="app-shell">
+    <TopMenuBar data={data} />
+    {busy > 0 && <div className="busy-line" role="progressbar" aria-label={t('status')} />}
+    {runtime?.lastError && <div className="runtime-error" role="status"><AlertCircle size={15} />{runtime.lastError}</div>}
+    <MainWorkspace data={data} />
+    <StatusBar data={data} />
+    {modalOpen && <Suspense fallback={null}><WorkspaceModals data={data} /></Suspense>}
+    <div className="toast-stack" aria-live="polite">{toasts.map(toast => <div key={toast.id} className="toast" data-level={toast.level}><div><strong>{t(toast.title)}</strong>{toast.detail && <p>{toast.detail}</p>}</div><IconButton label={t('close')} onClick={() => useWorkspace.setState(state => ({ toasts: state.toasts.filter(item => item.id !== toast.id) }))}><X size={15} /></IconButton></div>)}</div>
+  </div>;
+}

@@ -1,0 +1,550 @@
+use std::{collections::HashMap, sync::OnceLock};
+
+#[cfg(windows)]
+#[path = "tray_popup.rs"]
+pub mod popup;
+
+#[cfg(not(windows))]
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+use tauri::{
+    image::Image,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State,
+};
+
+use crate::{
+    commands::{core, import_export, routing, settings, subscriptions},
+    error::{Error, Result},
+    mihomo::process::RuntimeStatus,
+    models::{
+        AppSettings, DesktopSettings, Language, RoutingProfile, ServerProfile, ServerStore,
+        SystemProxyMode,
+    },
+    state::AppState,
+    storage::db::Snapshot,
+};
+
+const TRAY: &str = "icedesk";
+const QUICK_NODES: usize = 24;
+const MODES: [(SystemProxyMode, &str, &str); 3] = [
+    (SystemProxyMode::Clear, "proxy-clear", "trayClearProxy"),
+    (SystemProxyMode::Auto, "proxy-auto", "trayAutoProxy"),
+    (
+        SystemProxyMode::Unchanged,
+        "proxy-unchanged",
+        "trayUnchangedProxy",
+    ),
+];
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    id: String,
+    label: String,
+    enabled: bool,
+    checked: Option<bool>,
+    current: Option<String>,
+    items: Vec<Entry>,
+}
+
+impl Entry {
+    fn item(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled,
+            checked: None,
+            current: None,
+            items: Vec::new(),
+        }
+    }
+
+    fn check(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+
+    fn children(mut self, items: Vec<Self>) -> Self {
+        self.items = items;
+        self
+    }
+
+    fn selection(mut self, current: impl Into<String>) -> Self {
+        self.current = Some(current.into());
+        self
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayMenu {
+    groups: Vec<Vec<Entry>>,
+    language: Language,
+    theme: crate::models::Theme,
+    night_mode: crate::models::NightMode,
+    text_size: crate::models::TextSize,
+}
+
+fn labels(language: Language) -> &'static HashMap<String, String> {
+    static ZH_CN: OnceLock<HashMap<String, String>> = OnceLock::new();
+    static ZH_TW: OnceLock<HashMap<String, String>> = OnceLock::new();
+    static EN: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let (locale, json) = match language {
+        Language::ZhCn => (&ZH_CN, include_str!("../../../src/i18n/locales/zh-CN.json")),
+        Language::ZhTw => (&ZH_TW, include_str!("../../../src/i18n/locales/zh-TW.json")),
+        Language::En => (&EN, include_str!("../../../src/i18n/locales/en.json")),
+    };
+    locale.get_or_init(|| {
+        serde_json::from_str(json).expect("IceDesk locale must be a string dictionary")
+    })
+}
+
+#[cfg(not(windows))]
+fn native_label(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut label: String = chars
+        .by_ref()
+        .take(42)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if chars.next().is_some() {
+        label.push('…');
+    }
+    label
+}
+
+fn route_label<'a>(route: &'a RoutingProfile, dictionary: &'a HashMap<String, String>) -> &'a str {
+    let key = match (route.id.as_str(), route.name.as_str(), route.is_builtin) {
+        ("default", "绕过大陆", Some(true)) => "routeBypassChina",
+        ("global", "全局代理", Some(true)) => "routeGlobal",
+        ("direct", "全局直连", Some(true)) => "routeDirect",
+        ("blocklist", "黑名单模式", Some(true)) => "routeBlocklist",
+        _ => return &route.name,
+    };
+    dictionary
+        .get(key)
+        .map_or(route.name.as_str(), String::as_str)
+}
+
+fn group_of(node: &ServerProfile) -> Option<&str> {
+    node.subscription_id.as_deref().or(node.group_id.as_deref())
+}
+
+fn profile_groups(store: &ServerStore) -> impl Iterator<Item = (&str, &str)> {
+    store
+        .local_groups
+        .iter()
+        .map(|group| (group.id.as_str(), group.name.as_str()))
+        .chain(
+            store
+                .subscriptions
+                .iter()
+                .map(|group| (group.id.as_str(), group.name.as_str())),
+        )
+}
+
+fn selected_group(store: &ServerStore) -> Option<(&str, &str)> {
+    let selected = store.selected_group_id.as_deref()?;
+    profile_groups(store).find(|&(id, _)| id == selected)
+}
+
+fn image(status: &RuntimeStatus) -> tauri::Result<Image<'static>> {
+    if !status.running {
+        Image::from_bytes(include_bytes!("../../icons/tray-idle.png"))
+    } else if status.tun_enabled {
+        Image::from_bytes(include_bytes!("../../icons/tray-tun.png"))
+    } else if matches!(
+        status.system_proxy_mode,
+        SystemProxyMode::Auto | SystemProxyMode::Pac
+    ) {
+        Image::from_bytes(include_bytes!("../../icons/tray-proxy.png"))
+    } else {
+        Image::from_bytes(include_bytes!("../../icons/tray-running.png"))
+    }
+}
+
+pub fn sync_window(app: &AppHandle, settings: &DesktopSettings) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window
+            .is_always_on_top()
+            .is_ok_and(|pinned| pinned != settings.always_on_top)
+        {
+            let _ = window.set_always_on_top(settings.always_on_top);
+        }
+    }
+}
+
+pub fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        crate::platform::set_webview_background(&window, false);
+        let _ = window.set_focus();
+    }
+}
+
+pub fn hide_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.hide().is_ok() {
+            crate::platform::set_webview_background(&window, true);
+        }
+    }
+}
+
+pub fn toggle_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+            hide_window(app);
+        } else {
+            show_window(app);
+        }
+    }
+}
+
+fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
+    let desk = &snapshot.desktop_settings;
+    let store = &snapshot.store;
+    let AppSettings {
+        language,
+        theme,
+        night_mode,
+        text_size,
+        ..
+    } = snapshot.app_settings;
+    let dictionary = labels(language);
+    let label = |key: &'static str| dictionary.get(key).map_or(key, String::as_str);
+    let item = |id, key, enabled| Entry::item(id, label(key), enabled);
+
+    let proxy = MODES
+        .iter()
+        .map(|&(mode, id, key)| {
+            item(id, key, status.running || mode != SystemProxyMode::Auto)
+                .check(status.system_proxy_mode == mode)
+        })
+        .collect();
+
+    let current_route = desk
+        .routing_profiles
+        .iter()
+        .find(|route| route.id == desk.active_routing_profile_id);
+    let routes = item("routes", "routing", !desk.routing_profiles.is_empty())
+        .selection(current_route.map_or("—", |route| route_label(route, dictionary)))
+        .children(
+            desk.routing_profiles
+                .iter()
+                .map(|route| {
+                    Entry::item(
+                        format!("route:{}", route.id),
+                        route_label(route, dictionary),
+                        true,
+                    )
+                    .check(route.id == desk.active_routing_profile_id)
+                })
+                .collect(),
+        );
+
+    let group = selected_group(store);
+    let group_id = group.map(|(id, _)| id);
+    let order: HashMap<_, _> = store
+        .group_order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let mut groups: Vec<_> = profile_groups(store).collect();
+    groups.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
+    let mut group_choices = vec![item("group:", "all", true).check(group_id.is_none())];
+    group_choices.extend(groups.into_iter().map(|(id, name)| {
+        Entry::item(format!("group:{id}"), name, true).check(group_id == Some(id))
+    }));
+    let group_picker = item("groups", "group", group_choices.len() > 1)
+        .selection(group.map_or_else(|| label("all"), |(_, name)| name))
+        .children(group_choices);
+
+    let selected = status
+        .active_server_id
+        .as_ref()
+        .filter(|_| status.running)
+        .or(store.selected_id.as_ref());
+    let in_group = |node: &&ServerProfile| group_id.is_none() || group_of(node) == group_id;
+    let current = store
+        .servers
+        .iter()
+        .filter(in_group)
+        .find(|node| Some(&node.id) == selected);
+    let mut quick: Vec<_> = store
+        .servers
+        .iter()
+        .filter(in_group)
+        .take(QUICK_NODES)
+        .collect();
+    if let Some(current) =
+        current.filter(|node| !quick.iter().any(|candidate| candidate.id == node.id))
+    {
+        quick.pop();
+        quick.insert(0, current);
+    }
+    let current_profile = match current {
+        Some(node) => node.name.as_str(),
+        None if quick.is_empty() && group_id.is_some() => label("emptyGroup"),
+        None if quick.is_empty() => label("emptyNodes"),
+        None => label("trayChooseNode"),
+    };
+    let mut choices: Vec<_> = quick
+        .into_iter()
+        .map(|node| {
+            Entry::item(format!("node:{}", node.id), &node.name, status.core_ready)
+                .check(Some(&node.id) == selected)
+        })
+        .collect();
+    choices.push(item("choose-node", "trayChooseNode", true));
+    let profiles = item("profiles", "trayProfile", true)
+        .selection(current_profile)
+        .children(choices);
+
+    let has_subscriptions = store
+        .subscriptions
+        .iter()
+        .any(|sub| sub.enabled.unwrap_or(true));
+    let terminal_available = super::terminal::available(snapshot);
+    let imports = vec![
+        item("paste", "paste", true),
+        item("scan", "scanScreen", true),
+        item("refresh-direct", "updateAll", has_subscriptions),
+        item(
+            "refresh-proxy",
+            "updateAllProxy",
+            has_subscriptions && status.running && terminal_available,
+        ),
+    ];
+    let tools = vec![
+        item("terminal", "copyTerminalProxy", terminal_available).children(vec![
+            Entry::item("terminal:powershell", "PowerShell", true),
+            Entry::item("terminal:cmd", "CMD", true),
+            Entry::item("terminal:bash", "Bash", true),
+        ]),
+        item("settings", "settings", true).children(vec![
+            item("pin", "alwaysOnTop", true).check(desk.always_on_top),
+            item("autostart", "startOnBoot", cfg!(windows)).check(desk.start_on_boot),
+            item(
+                "reload",
+                "reloadCore",
+                store.selected_id.is_some() && status.core_ready,
+            ),
+            item("stop", "stopCore", status.running),
+        ]),
+    ];
+    TrayMenu {
+        groups: vec![
+            proxy,
+            vec![routes, group_picker, profiles],
+            imports,
+            tools,
+            vec![item("exit", "exit", true)],
+        ],
+        language,
+        theme,
+        night_mode,
+        text_size,
+    }
+}
+
+#[cfg(not(windows))]
+fn native_menu(app: &AppHandle, content: &TrayMenu) -> tauri::Result<Menu<tauri::Wry>> {
+    fn populate(
+        app: &AppHandle,
+        entries: &[Entry],
+        append: &dyn Fn(&dyn tauri::menu::IsMenuItem<tauri::Wry>) -> tauri::Result<()>,
+    ) -> tauri::Result<()> {
+        for entry in entries {
+            let label = native_label(&entry.label);
+            if !entry.items.is_empty() {
+                let title = entry.current.as_ref().map_or(label.clone(), |value| {
+                    format!("{label} · {}", native_label(value))
+                });
+                let submenu = Submenu::new(app, title, entry.enabled)?;
+                populate(app, &entry.items, &|child| submenu.append(child))?;
+                append(&submenu)?;
+            } else if let Some(checked) = entry.checked {
+                append(&CheckMenuItem::with_id(
+                    app,
+                    &entry.id,
+                    label,
+                    entry.enabled,
+                    checked,
+                    None::<&str>,
+                )?)?;
+            } else {
+                append(&MenuItem::with_id(
+                    app,
+                    &entry.id,
+                    label,
+                    entry.enabled,
+                    None::<&str>,
+                )?)?;
+            }
+        }
+        Ok(())
+    }
+
+    let menu = Menu::new(app)?;
+    for (index, entries) in content.groups.iter().enumerate() {
+        if index > 0 {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        populate(app, entries, &|entry| menu.append(entry))?;
+    }
+    Ok(menu)
+}
+
+pub fn install(app: &AppHandle, snapshot: &Snapshot) -> tauri::Result<()> {
+    let status = RuntimeStatus::default();
+    let content = menu_content(snapshot, &status);
+    #[cfg(windows)]
+    popup::install(app, content)?;
+    let builder = TrayIconBuilder::with_id(TRAY)
+        .icon(image(&status)?)
+        .tooltip("IceDesk")
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            let app = tray.app_handle();
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    #[cfg(windows)]
+                    popup::dismiss(app);
+                    toggle_window(app);
+                }
+                #[cfg(windows)]
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } => {
+                    if let Err(_error) = popup::show(app, position) {
+                        app.state::<AppState>()
+                            .core
+                            .log("warning", "Could not open the tray menu".into());
+                    }
+                }
+                _ => {}
+            }
+        });
+    #[cfg(not(windows))]
+    let builder = builder
+        .menu(&native_menu(app, &content)?)
+        .on_menu_event(|app, event| {
+            dispatch(app, event.id().as_ref().to_owned());
+        });
+    builder.build(app)?;
+    Ok(())
+}
+
+pub fn refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) -> tauri::Result<()> {
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        tray.set_icon(Some(image(status)?))?;
+        let content = menu_content(snapshot, status);
+        #[cfg(windows)]
+        popup::update(app, content);
+        #[cfg(not(windows))]
+        tray.set_menu(Some(native_menu(app, &content)?))?;
+    }
+    Ok(())
+}
+
+fn dispatch(app: &AppHandle, id: String) {
+    match id.as_str() {
+        "choose-node" => {
+            show_window(app);
+            let _ = app.emit_to("main", "tray://choose-node", ());
+        }
+        "exit" => app.exit(0),
+        _ => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = action(&app, &id).await {
+                    let state = app.state::<AppState>();
+                    state.core.log("warning", error.to_string());
+                    if let (Ok(snapshot), Ok(status)) =
+                        (state.database.base_snapshot(), state.runtime().await)
+                    {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            let _ = refresh(&handle, &snapshot, &status);
+                        });
+                    }
+                    show_window(&app);
+                    let _ = app.emit("app://toast", serde_json::json!({"level":"error", "title":"failed", "detail":error.to_string()}));
+                }
+            });
+        }
+    }
+}
+
+async fn action(app: &AppHandle, id: &str) -> Result<()> {
+    let state = app.state::<AppState>();
+    if let Some(node) = id.strip_prefix("node:") {
+        state.activate(app, node).await?;
+    } else if let Some(route) = id.strip_prefix("route:") {
+        routing::set_route(app, &state, route).await?;
+    } else if let Some(group) = id.strip_prefix("group:") {
+        state
+            .select_group(app, Some(group).filter(|id| !id.is_empty()))
+            .await?;
+    } else if let Some(shell) = id.strip_prefix("terminal:") {
+        super::terminal::copy(app, &state.database.base_snapshot()?, shell)?;
+        let _ = app.emit(
+            "app://toast",
+            serde_json::json!({"level":"success", "title":"copied"}),
+        );
+    } else if let Some((mode, _, _)) = MODES.iter().find(|(_, action, _)| *action == id) {
+        core::set_proxy(app, &state, *mode).await?;
+    } else {
+        handle_action(app, state, id).await?;
+    }
+    Ok(())
+}
+
+async fn handle_action(app: &AppHandle, state: State<'_, AppState>, id: &str) -> Result<()> {
+    match id {
+        "reload" => {
+            state.reload(app).await?;
+        }
+        "stop" => {
+            state.stop(app).await?;
+        }
+        "pin" => {
+            state
+                .save(app, false, |snapshot| {
+                    let desktop = &mut snapshot.desktop_settings;
+                    desktop.always_on_top = !desktop.always_on_top;
+                    Ok(())
+                })
+                .await?;
+        }
+        "autostart" => {
+            let mut desktop = state.database.desktop_settings()?;
+            desktop.start_on_boot = !desktop.start_on_boot;
+            settings::save_desktop_settings(app.clone(), state, desktop).await?;
+        }
+        "paste" | "scan" => {
+            let kind = if id == "paste" {
+                import_export::ImportKind::Clipboard
+            } else {
+                import_export::ImportKind::Screen
+            };
+            import_export::import_from_tray(app, kind).await?;
+        }
+        "refresh-direct" | "refresh-proxy" => {
+            subscriptions::update_subscriptions(app.clone(), state, None, id == "refresh-proxy")
+                .await?;
+        }
+        _ => return Err(Error::NotFound),
+    }
+    Ok(())
+}

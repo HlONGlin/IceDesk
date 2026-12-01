@@ -1,0 +1,69 @@
+import { Folder, FolderPlus, Globe, Layers3, List, Pencil, RefreshCcw } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import { desktop } from '../../lib/tauri';
+import { changeStore } from '../../lib/workspaceActions';
+import { groupId, groupsInOrder } from '../../lib/profiles';
+import { bytes, dateTime, safeHost } from '../../lib/format';
+import { attempt, useWorkspace } from '../../stores/workspace';
+import type { ServerStore } from '../../types/models';
+import { Button, ContextMenu, IconButton, Menu } from '../ui';
+
+export default function GroupPillBar({ store }: { store: ServerStore }) {
+  const { t } = useTranslation();
+  const current = useWorkspace(state => state.group);
+  const list = useRef<HTMLDivElement>(null);
+  const select = (id: string) => void attempt(() => desktop.selectGroup(id || null), false);
+  const open = useWorkspace(state => state.open);
+  const groups = groupsInOrder(store);
+  const counts = new Map<string, number>();
+  for (const node of store.servers) { const key = groupId(node); counts.set(key, (counts.get(key) ?? 0) + 1); }
+  useEffect(() => {
+    const viewport = list.current;
+    if (!viewport || !current) return;
+    const reveal = () => {
+      const active = viewport.querySelector('[aria-pressed="true"]');
+      if (!active) return;
+      const visible = viewport.getBoundingClientRect();
+      const pill = active.getBoundingClientRect();
+      if (pill.left < visible.left) viewport.scrollLeft += pill.left - visible.left;
+      else if (pill.right > visible.right) viewport.scrollLeft += pill.right - visible.right;
+    };
+    reveal();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(reveal);
+      observer.observe(viewport);
+      return () => observer.disconnect();
+    }
+  }, [current]);
+  return <div className="group-row">
+    <Button className={'group-pill' + (!current ? ' is-selected' : '')} aria-pressed={!current} onClick={() => select('')}><Layers3 size={14} />{t('all')}<span>{store.servers.length}</span></Button>
+    <div ref={list} className="group-list" role="group" aria-label={t('group')}>{groups.map(group => {
+      const tooltip = [group.name, ...(group.subscription ? [safeHost(group.url), dateTime(group.updatedAt), group.totalBytes ? bytes(group.uploadBytes + group.downloadBytes) + ' / ' + bytes(group.totalBytes) : '', group.expireAt ? dateTime(group.expireAt * 1000) : ''] : [])].filter(Boolean).join(' · ');
+      return <ContextMenu key={group.id} actions={[
+        { label: t('edit'), run: () => open({ name: 'groups', id: group.id }) },
+        { label: t('newGroup'), run: () => open({ name: 'groups', id: '' }) },
+        ...(group.subscription ? [{ label: t('refresh'), icon: <RefreshCcw size={14} />, run: () => void changeStore(() => desktop.updateSubscriptions(group.id, false)) }] : []),
+        { label: t('delete'), run: () => open({ name: 'confirm', text: t('delete') + ' “' + group.name + '”?', confirm: async () => { useWorkspace.getState().setStore(await (group.subscription ? desktop.deleteSubscription(group.id) : desktop.deleteLocalGroup(group.id))); } }) },
+      ]}><button type="button" className={'button group-pill' + (current === group.id ? ' is-selected' : '')} aria-pressed={current === group.id} title={tooltip}
+        draggable onDragStart={event => event.dataTransfer.setData('application/x-icedesk-group', group.id)} onDragOver={event => event.preventDefault()}
+        onDrop={event => {
+          event.preventDefault();
+          const id = event.dataTransfer.getData('application/x-icedesk-group');
+          if (!id || id === group.id || !groups.some(item => item.id === id)) return;
+          const order = groups.map(item => item.id).filter(item => item !== id);
+          order.splice(order.indexOf(group.id), 0, id);
+          void changeStore(() => desktop.reorderGroups(order));
+        }} onClick={() => select(group.id)}>{group.subscription ? <Globe size={13} /> : <Folder size={13} />}<span className="group-name">{group.name}</span><span>{counts.get(group.id) ?? 0}</span></button></ContextMenu>;
+    })}</div>
+    <div className="group-actions">
+      {groups.length > 0 && <Menu label={t('allGroups')} icon={<List size={16} />} className="compact-menu" contentClassName="group-menu" align="end" arrow={false} actions={groups.map(group => ({
+        label: (current === group.id ? '✓ ' : '') + group.name,
+        icon: group.subscription ? <Globe size={14} /> : <Folder size={14} />,
+        run: () => select(group.id),
+      }))} />}
+      <IconButton label={t('newGroup')} onClick={() => open({ name: 'groups', id: '' })}><FolderPlus size={16} /></IconButton>
+      <IconButton label={t('manageGroups')} onClick={() => open({ name: 'groups', id: current })}><Pencil size={14} /></IconButton>
+    </div>
+  </div>;
+}

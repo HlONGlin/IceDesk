@@ -1,0 +1,86 @@
+import type { TFunction } from 'i18next';
+import { desktop } from '../../lib/tauri';
+import { changeStore, changeWorkspace, exportYaml, shareLinks } from '../../lib/workspaceActions';
+import { reorder, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
+import { attempt, useWorkspace } from '../../stores/workspace';
+import type { TestKind } from '../../types/ipc';
+import type { MenuAction } from '../ui';
+
+export const testLabels: Record<TestKind, string> = { tcp: 'tcp', delay: 'realDelay', udp: 'udpTest', download: 'downloadTest', combined: 'combinedTest', exitIp: 'ipLookup' };
+
+export async function runTest(type: TestKind, ids: string[]) {
+  const state = useWorkspace.getState();
+  const first = ids[0];
+  if (!first || state.testBusy || (state.test && !state.test.done)) return;
+  useWorkspace.setState({ testBusy: true });
+  const actions = { tcp: desktop.tcping, delay: desktop.delay, udp: desktop.udp, download: desktop.speed, combined: desktop.combined };
+  try {
+    await changeStore(async () => {
+      const visible = visibleProfileColumns(useWorkspace.getState().data?.desktopSettings.visibleColumns);
+      const columns = type === 'exitIp' ? ['exitIp'] : type === 'download' || type === 'combined' ? ['latency', 'speed'] : ['latency'];
+      const missing = columns.filter(column => !visible.includes(column));
+      if (missing.length) await changeWorkspace({ visibleColumns: [...visible, ...missing] });
+      return type === 'exitIp' ? desktop.exitIp(first) : actions[type](ids);
+    });
+  } finally {
+    useWorkspace.setState({ testBusy: false, testCancelling: false });
+  }
+}
+
+export async function cancelTest() {
+  const state = useWorkspace.getState();
+  if (!state.test || state.test.done || state.testCancelling) return;
+  useWorkspace.setState({ testCancelling: true });
+  await attempt(desktop.cancelTests, false);
+}
+
+export function testActions(t: TFunction, selected: string[], all: string[]): MenuAction[] {
+  const state = useWorkspace.getState();
+  const busy = state.testBusy || Boolean(state.test && !state.test.done);
+  const entries: [TestKind, string?, string?][] = [
+    ['tcp', 'Ctrl+O'], ['delay', 'Ctrl+R'], ['udp'], ['download', 'Ctrl+T'],
+    ['combined', 'Ctrl+E', 'testAllCombined'], ['exitIp'],
+  ];
+  return entries.map(([kind, shortcut, label]) => {
+    const ids = kind === 'combined' ? all : selected;
+    return {
+      label: t(label ?? testLabels[kind]), shortcut,
+      disabled: busy || !ids.length || (kind !== 'tcp' && !state.runtime?.coreReady),
+      run: () => void runTest(kind, ids),
+    };
+  });
+}
+
+export function profileActions(t: TFunction, ids: string[], visibleIds?: string[]): MenuAction[] {
+  const state = useWorkspace.getState();
+  const disabled = ids.length === 0;
+  const id = ids[0];
+  const selectedGroup = state.data?.store;
+  const scopeIds = visibleIds ?? (selectedGroup ? visibleProfiles(selectedGroup, state.group, state.search, state.sort).map(node => node.id) : []);
+  const inView = () => scopeIds;
+  const run = (callback: () => Promise<unknown>) => () => { void attempt(callback); };
+  const sort = (direction: 'top' | 'up' | 'down' | 'bottom') => () => void changeStore(() => desktop.reorderServers(reorder(inView(), ids, direction)));
+  const action = (label: string, run: MenuAction['run'], shortcut?: string, blocked = disabled): MenuAction => ({ label: t(label), run, shortcut, disabled: blocked });
+  const removeFailed = () => {
+    const scope = new Set(ids.length ? ids : inView());
+    const failed = selectedGroup?.servers.filter(node => scope.has(node.id) && !node.composition && node.customRawYaml == null && (node.latencyMs ?? 0) < 0).map(node => node.id) ?? [];
+    if (!failed.length) { state.toast({ level: 'info', title: 'noFailedTests' }); return; }
+    state.open({ name: 'confirm', text: t('confirmDelete', { count: failed.length }), confirm: async () => state.setStore(await desktop.removeInvalid(failed)) });
+  };
+  return [
+    action('activate', () => { if (id) void changeStore(() => desktop.activate(id)); }, 'Enter', !id || !state.runtime?.coreReady),
+    action('edit', () => state.open({ name: 'node', id }), 'Ctrl+D'),
+    action('clone', () => void changeStore(() => desktop.cloneServers(ids))),
+    action('delete', () => state.open({ name: 'confirm', text: t('confirmDelete', { count: ids.length }), confirm: async () => state.setStore(await desktop.deleteServers(ids)) }), 'Del'),
+    { label: '', divider: true },
+    ...testActions(t, ids, inView()),
+    { label: t('sort'), children: [action('top', sort('top'), 'T'), action('up', sort('up'), 'U'), action('down', sort('down'), 'D'), action('bottom', sort('bottom'), 'B'),
+      action('sortByTest', () => useWorkspace.setState({ sort: 'LATENCY' }), undefined, false)] },
+    action('selectAll', () => useWorkspace.setState({ selected: inView() }), 'Ctrl+A', false),
+    action('move', () => state.open({ name: 'move', ids })), action('dedupe', () => void changeStore(() => desktop.deduplicate(ids.length ? ids : inView())), undefined, false),
+    action('invalidNodes', removeFailed, undefined, state.testBusy), { label: '', divider: true },
+    { label: t('share'), disabled, children: [action('share', () => state.open({ name: 'share', ids }), 'Ctrl+F'), action('copyLink', run(() => shareLinks(ids, false)), 'Ctrl+C'), action('copyBase64', run(() => shareLinks(ids, true))), action('exportYaml', run(() => id ? exportYaml(id, false) : Promise.resolve())), action('copyYaml', run(() => id ? exportYaml(id, true) : Promise.resolve()))] },
+    action('chain', () => state.open({ name: 'node', mode: 'chain', ids }), undefined, ids.length < 2),
+    action('balance', () => state.open({ name: 'node', mode: 'balance', ids }), undefined, ids.length < 2),
+  ];
+}

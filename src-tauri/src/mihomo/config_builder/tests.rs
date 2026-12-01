@@ -1,0 +1,230 @@
+use super::*;
+
+fn raw(value: Value) -> Object {
+    value.as_object().unwrap().clone()
+}
+
+fn snapshot() -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    let node = share_links::parse("socks://localhost:9876#Test").unwrap();
+    snapshot.store.selected_id = Some(node.id.clone());
+    snapshot.store.servers.push(node);
+    snapshot
+}
+
+#[test]
+fn strips_ipv6_brackets() {
+    let mut node = raw(json!({"type":"socks5","server":"[2001:db8::1]"}));
+    normalize_proxy(&mut node).unwrap();
+    assert_eq!(node["server"], "2001:db8::1");
+}
+
+#[test]
+fn removes_anytls_boolean_tls_only() {
+    let mut node = raw(json!({"type":"anytls","tls":false,"foo":"retained"}));
+    normalize_proxy(&mut node).unwrap();
+    assert!(!node.contains_key("tls"));
+    assert_eq!(node["foo"], "retained");
+}
+
+#[test]
+fn maps_httpupgrade_only_for_supported_protocols() {
+    let mut node = raw(json!({"type":"vless","network":"httpupgrade","ws-opts":{"path":"/foo"}}));
+    normalize_proxy(&mut node).unwrap();
+    assert_eq!(node["network"], "ws");
+    assert_eq!(node["ws-opts"]["path"], "/foo");
+    assert_eq!(node["ws-opts"]["v2ray-http-upgrade"], true);
+    let mut node = raw(json!({"type":"ss","network":"httpupgrade"}));
+    assert!(normalize_proxy(&mut node).is_err());
+}
+
+#[test]
+fn merges_legacy_vless_websocket_headers() {
+    let mut node = raw(
+        json!({"type":"vless","ws-headers":{"Host":"legacy","X-Custom":"value"},"ws-opts":{"headers":{"Host":"native"}}}),
+    );
+    normalize_proxy(&mut node).unwrap();
+    assert!(!node.contains_key("ws-headers"));
+    assert_eq!(
+        node["ws-opts"]["headers"],
+        json!({"Host":"native","X-Custom":"value"})
+    );
+}
+
+#[test]
+fn migrates_wireguard_peer_configuration() {
+    let mut node = raw(
+        json!({"type":"wireguard","server":"[2001:db8::1]","port":51820,"public-key":"public","pre-shared-key":"psk","allowed-ips":["0.0.0.0/0"],"ip":"10.0.0.2"}),
+    );
+    normalize_proxy(&mut node).unwrap();
+    assert_eq!(node["peers"][0]["server"], "2001:db8::1");
+    assert_eq!(node["peers"][0]["pre-shared-key"], "psk");
+    assert_eq!(node["ip"], "10.0.0.2");
+    assert!(!node.contains_key("allowed-ips"));
+}
+
+#[test]
+fn only_root_spider_x_is_accepted() {
+    for (path, valid) in [
+        ("", true),
+        ("/", true),
+        ("/private", false),
+        ("/?q=x", false),
+    ] {
+        let mut node = raw(json!({"type":"vless","reality-opts":{"spiderX":path}}));
+        assert_eq!(normalize_proxy(&mut node).is_ok(), valid);
+    }
+}
+
+#[test]
+fn rejects_legacy_vmess_alter_id() {
+    let mut node = raw(json!({"type":"vmess","alterId":4}));
+    assert!(normalize_proxy(&mut node).is_err());
+    node.insert("alterId".into(), json!(0));
+    assert!(normalize_proxy(&mut node).is_ok());
+}
+
+#[test]
+fn builds_chain_and_rejects_repeated_or_cyclic_hops() {
+    let mut snapshot = snapshot();
+    let first_id = snapshot.store.servers[0].id.clone();
+    let second = share_links::parse("socks://localhost:8765#Second").unwrap();
+    let second_id = second.id.clone();
+    let combined = ServerProfile {
+        name: "Chain".into(),
+        composition: Some(ProxyComposition {
+            server_ids: vec![first_id.clone(), second_id],
+            ..ProxyComposition::default()
+        }),
+        ..ServerProfile::default()
+    };
+    snapshot.store.selected_id = Some(combined.id.clone());
+    snapshot.store.servers.extend([second, combined]);
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(
+        config["proxies"][1]["dialer-proxy"],
+        config["proxies"][0]["name"]
+    );
+    snapshot.store.servers[2]
+        .composition
+        .as_mut()
+        .unwrap()
+        .server_ids
+        .push(first_id);
+    assert!(build(&snapshot, 22022, "secret").is_err());
+    let id = snapshot.store.servers[2].id.clone();
+    snapshot.store.servers[2]
+        .composition
+        .as_mut()
+        .unwrap()
+        .server_ids = vec![id];
+    assert!(build(&snapshot, 22022, "secret").is_err());
+}
+
+#[test]
+fn lan_listener_requires_credentials() {
+    let mut snapshot = snapshot();
+    snapshot.app_settings.allow_lan = true;
+    assert!(build(&snapshot, 22022, "secret").is_err());
+    snapshot.app_settings.socks_username = "node".into();
+    snapshot.app_settings.socks_password = "pass".into();
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(config["authentication"], json!(["node:pass"]));
+}
+
+#[test]
+fn names_proxy_owners_and_emits_configured_subscription_policy() {
+    let mut snapshot = snapshot();
+    let subscription = Subscription {
+        name: "Region".into(),
+        balance_strategy: Some(LoadBalanceStrategy::StickySessions),
+        ..Subscription::default()
+    };
+    snapshot.store.servers[0].subscription_id = Some(subscription.id.clone());
+    let second = ServerProfile {
+        subscription_id: Some(subscription.id.clone()),
+        ..share_links::parse("socks5://localhost:8765#Second").unwrap()
+    };
+    snapshot.store.servers.push(second);
+    snapshot.store.subscriptions.push(subscription);
+    let (config, owners) = build_with_owners(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(config["proxy-groups"][1]["strategy"], "sticky-sessions");
+    for (index, node) in config["proxies"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            owners[node["name"].as_str().unwrap()],
+            snapshot.store.servers[index].id
+        );
+    }
+}
+
+#[test]
+fn custom_yaml_preserves_rules_and_seals_control_plane() {
+    let mut snapshot = snapshot();
+    snapshot.store.servers[0].custom_raw_yaml = Some("external-controller: 0.0.0.0:99\nexternal-controller-pipe: bad\nsecret: override\nallow-lan: true\nrules: ['DOMAIN,example.test,DIRECT', 'MATCH,DIRECT']\nproxies: []\n".into());
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(config["external-controller"], "127.0.0.1:22022");
+    assert_eq!(config["secret"], "secret");
+    assert!(config.get("external-controller-pipe").is_none());
+    assert_eq!(config["allow-lan"], false);
+    assert_eq!(config["rules"][0], "DOMAIN,example.test,DIRECT");
+}
+
+#[test]
+fn mainland_bypass_checks_domains_before_address_rules() {
+    let config = build(&snapshot(), 22022, "secret").unwrap();
+    assert_eq!(
+        config["rules"],
+        json!([
+            "GEOSITE,cn,DIRECT",
+            "GEOIP,private,DIRECT",
+            "GEOIP,cn,DIRECT",
+            "MATCH,PROXY"
+        ])
+    );
+    assert_eq!(
+        config["dns"]["nameserver-policy"]["geosite:cn"],
+        json!(["223.5.5.5#DIRECT"])
+    );
+}
+
+#[test]
+fn routing_compiles_or_lists_and_and_dimensions() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.routing_profiles[0].rules = vec![RoutingRule {
+        domains: vec!["full:example.test".into(), "domain:example.net".into()],
+        ips: vec!["2001:db8::1".into()],
+        port: "80,443".into(),
+        action: RouteAction::Direct,
+        ..RoutingRule::default()
+    }];
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(config["rules"][0], "AND,((OR,((DOMAIN,example.test),(DOMAIN-SUFFIX,example.net))),(IP-CIDR6,2001:db8::1/128),(DST-PORT,80/443)),DIRECT");
+    assert_eq!(
+        config["dns"]["nameserver-policy"]["+.example.net"][0],
+        "223.5.5.5#DIRECT"
+    );
+}
+
+#[test]
+fn merges_user_overrides_and_protects_controller() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.config_override_yaml_enabled = true;
+    snapshot.desktop_settings.config_override_yaml =
+        "secret: malicious\nprofile: {store-fake-ip: false}\nexternal-controller-unix: hidden"
+            .into();
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(config["secret"], "secret");
+    assert!(config.get("external-controller-unix").is_none());
+    assert_eq!(
+        config["profile"],
+        json!({"store-selected":false,"store-fake-ip":false})
+    );
+}
+
+#[test]
+fn custom_native_dialer_cycle_is_rejected() {
+    let mut snapshot = snapshot();
+    snapshot.store.servers[0].custom_raw_yaml =
+        Some("proxies: [{name: A, dialer-proxy: B}, {name: B, dialer-proxy: A}]".into());
+    assert!(build(&snapshot, 22022, "secret").is_err());
+}

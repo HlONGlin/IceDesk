@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="rimBg" x1="24" y1="12" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7FBFF"/>
+      <stop offset="50%" stop-color="#E6F0FB"/>
+      <stop offset="100%" stop-color="#D4E4F7"/>
+    </linearGradient>
+    <linearGradient id="tileBg" x1="20" y1="18" x2="236" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F4F9FF"/>
+      <stop offset="100%" stop-color="#E1EFFF"/>
+    </linearGradient>
+    <linearGradient id="navyD" x1="78" y1="54" x2="196" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#284AA3"/>
+      <stop offset="48%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#132661"/>
+    </linearGradient>
+    <linearGradient id="pillTop" x1="45" y1="103" x2="152" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5FAFF" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#D7EBFF" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#B9DCFF" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="pillBot" x1="45" y1="135" x2="137" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#89C4FF" stop-opacity="0.92"/>
+      <stop offset="50%" stop-color="#4A93F8" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#6DB2FF" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="dartLight" x1="34" y1="53" x2="71" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8C52"/>
+      <stop offset="100%" stop-color="#FF6B35"/>
+    </linearGradient>
+    <linearGradient id="dartDark" x1="49" y1="62" x2="71" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4E1D"/>
+      <stop offset="100%" stop-color="#FF6B35"/>
+    </linearGradient>
+    <filter id="dShadow" x="-15%" y="-15%" width="135%" height="140%">
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#0F1F4D" flood-opacity="0.22"/>
+    </filter>
+    <filter id="pillShadow" x="-15%" y="-25%" width="130%" height="165%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.2" flood-color="#2563EB" flood-opacity="0.2"/>
+    </filter>
+    <filter id="dartShadow" x="-30%" y="-30%" width="170%" height="180%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#FF6B35" flood-opacity="0.32"/>
+    </filter>
+    <filter id="frostBlur" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="4.5"/>
+    </filter>
+    <clipPath id="clipTop">
+      <rect x="45" y="103" width="107" height="21" rx="10.5"/>
+    </clipPath>
+    <clipPath id="clipBot">
+      <rect x="45" y="135" width="92" height="21" rx="10.5"/>
+    </clipPath>
+  </defs>
+
+  <!-- Glacial rounded squircle outer glass rim -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#rimBg)" stroke="#BDD2E8" stroke-width="2"/>
+  <rect x="15" y="15" width="226" height="226" rx="48" fill="url(#tileBg)" stroke="#FFFFFF" stroke-opacity="0.95" stroke-width="2"/>
+
+  <!-- Sculpted Deep Navy D -->
+  <path
+    fill="url(#navyD)"
+    fill-rule="evenodd"
+    filter="url(#dShadow)"
+    d="M91 53H134C181 53 214 82 214 128C214 174 181 203 134 203H91C77.5 203 69 194.5 69 181V75C69 61.5 77.5 53 91 53ZM108 83C103 83 100 86 100 91V165C100 170 103 173 108 173H133C162.5 173 182 156 182 128C182 100 162.5 83 133 83H108Z"
+  />
+  <path
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-opacity="0.22"
+    stroke-width="1.5"
+    d="M91 54H134C180.5 54 213 82.5 213 128C213 173.5 180.5 202 134 202H91C78 202 70 194 70 181V75C70 62 78 54 91 54Z"
+  />
+
+  <!-- Upper frosted glass flow pill -->
+  <g filter="url(#pillShadow)">
+    <rect x="45" y="103" width="107" height="21" rx="10.5" fill="url(#pillTop)"/>
+    <g clip-path="url(#clipTop)">
+      <rect x="69" y="96" width="31" height="35" fill="#1E3A8A" fill-opacity="0.46" filter="url(#frostBlur)"/>
+      <rect x="46" y="104" width="105" height="9" rx="4.5" fill="#FFFFFF" fill-opacity="0.38"/>
+    </g>
+    <rect x="45.6" y="103.6" width="105.8" height="19.8" rx="9.9" stroke="#8FBCEE" stroke-opacity="0.82" stroke-width="1.2"/>
+  </g>
+
+  <!-- Lower frosted ice-blue flow pill -->
+  <g filter="url(#pillShadow)">
+    <rect x="45" y="135" width="92" height="21" rx="10.5" fill="url(#pillBot)"/>
+    <g clip-path="url(#clipBot)">
+      <rect x="69" y="128" width="31" height="35" fill="#172E70" fill-opacity="0.48" filter="url(#frostBlur)"/>
+      <rect x="46" y="136" width="90" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.22"/>
+    </g>
+    <rect x="45.6" y="135.6" width="90.8" height="19.8" rx="9.9" stroke="#4F96F5" stroke-opacity="0.9" stroke-width="1.2"/>
+  </g>
+
+  <!-- Folded vibrant orange paper-plane dart -->
+  <g filter="url(#dartShadow)">
+    <path d="M34 54L71 42L50 63L34 54Z" fill="url(#dartLight)"/>
+    <path d="M71 42L59 77L50 63L71 42Z" fill="url(#dartDark)"/>
+  </g>
+</svg>
