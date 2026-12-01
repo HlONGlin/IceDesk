@@ -17,18 +17,17 @@
   <a href="docs/README.md">开发文档</a>
 </p>
 
+## 界面预览
+
 <p align="center">
   <a href="docs/screenshots/workspace.png"><img src="docs/screenshots/workspace.png" alt="IceDesk 工作台，节点表格在同一列展示 TCP 或 UDP 延迟，下方为运行日志" width="100%"></a>
 </p>
 
 <p align="center"><sub>IceDesk 上下分栏工作台，节点与测速数值为演示数据。</sub></p>
 
-<details>
-<summary>查看订阅与分组管理界面</summary>
-
 ![IceDesk 分组管理窗口，右侧可设置分组类型、订阅地址、前置和落地节点](docs/screenshots/groups.png)
 
-</details>
+<p align="center"><sub>订阅与本地分组管理，节点和订阅地址均为合成演示数据。</sub></p>
 
 ## 安装与上手
 
@@ -39,11 +38,14 @@
 | `*_x64-setup.exe` | 运行安装向导，适合日常使用 |
 | `*.msi` | 使用 Windows Installer 安装 |
 | `*_x64-portable.exe` | 直接运行 |
+| `*_x64-portable.zip` | 解压后运行 `IceDesk.exe`，并保留同级 `resources` 文件夹 |
 | `SHA256SUMS.txt` | 核对下载文件的 SHA‑256 |
 
 1. 打开 IceDesk，在顶部提示点击「下载内核」，或选择已有的 Mihomo 可执行文件。应用内下载会一并准备 Geo 分流数据。
 2. 从「服务器」导入分享链接、订阅、Clash YAML、SIP008 或二维码。已有 v2rayN 数据可直接导入备份。
 3. 选中节点后按 <kbd>Enter</kbd> 连接，再通过状态栏或托盘调整系统代理和路由。启用 TUN 需要管理员权限及匹配系统架构的 Wintun。
+
+ZIP 便携版已附带 Mihomo、Geo 分流数据和 Wintun。请完整解压后运行 `IceDesk.exe`，不要单独移动该文件。压缩包内含第三方组件许可和来源说明。
 
 ## 主要功能
 
@@ -86,6 +88,10 @@
 | IceDesk 桌面 ZIP | 同时恢复工作台布局、列宽、全局热键、路由方案和覆盖模板。 |
 
 IceFlow JSON 和 IceDesk ZIP 恢复时会替换当前数据并停止连接。备份文件含节点凭据和订阅链接，请保存在可信位置。v2rayN 迁移完成后，新订阅可手动刷新，路由、DNS 和内核设置可在 IceDesk 中配置。
+
+## 第三方组件
+
+便携 ZIP 随附 Mihomo、Geo 规则数据和 Wintun 的许可文本、版本与来源，详见 [`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md)。
 
 ## Windows 开发与构建
 
