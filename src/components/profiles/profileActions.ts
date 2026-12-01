@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import { desktop } from '../../lib/tauri';
-import { changeStore, changeWorkspace, exportYaml, shareLinks } from '../../lib/workspaceActions';
+import { changeAppearance, changeStore, changeWorkspace, exportYaml, shareLinks } from '../../lib/workspaceActions';
 import { reorder, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
 import { attempt, useWorkspace } from '../../stores/workspace';
 import type { TestKind } from '../../types/ipc';
@@ -20,6 +20,9 @@ export async function runTest(type: TestKind, ids: string[]) {
       const columns = type === 'exitIp' ? ['exitIp'] : type === 'download' || type === 'combined' ? ['latency', 'speed'] : ['latency'];
       const missing = columns.filter(column => !visible.includes(column));
       if (missing.length) await changeWorkspace({ visibleColumns: [...visible, ...missing] });
+      if (columns.includes('latency') && useWorkspace.getState().data?.appSettings.showNodeLatency === false) {
+        await changeAppearance({ showNodeLatency: true });
+      }
       return type === 'exitIp' ? desktop.exitIp(first) : actions[type](ids);
     });
   } finally {

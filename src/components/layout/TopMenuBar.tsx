@@ -1,17 +1,20 @@
-import { Bell, ChevronDown, CircleHelp, ClipboardPaste, ExternalLink, LayoutGrid, Moon, Power, RefreshCcw, Settings2, Sun, Terminal, Upload } from 'lucide-react';
+import * as Dropdown from '@radix-ui/react-dropdown-menu';
+import { Bell, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Moon, Palette, Power, RefreshCcw, Rows2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { save } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { desktop } from '../../lib/tauri';
 import { changeAppearance, changeCore, changeStore, changeWorkspace, chooseCore, clipboardImport, fileImport, screenImport } from '../../lib/workspaceActions';
-import { nightModes, themeNames } from '../../lib/theme';
+import { nightModes } from '../../lib/theme';
 import { protocolLabels, protocols } from '../../lib/profiles';
 import { attempt, useWorkspace, type ModalName } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
 import type { LayoutMode, NightMode } from '../../types/models';
 import { Button, Menu, ThemeCards, ThemeSwatch, type MenuAction } from '../ui';
+import WindowControls, { customTitleBar } from './WindowControls';
 
 const layoutNames: Record<LayoutMode, string> = { HORIZONTAL: 'horizontal', VERTICAL: 'vertical', LIST_ONLY: 'listOnly' };
+const layoutIcons: Record<LayoutMode, LucideIcon> = { HORIZONTAL: Columns2, VERTICAL: Rows2, LIST_ONLY: TableProperties };
 const divider = { label: '', divider: true };
 
 export default function TopMenuBar({ data }: { data: Bootstrap }) {
@@ -50,31 +53,40 @@ export default function TopMenuBar({ data }: { data: Bootstrap }) {
     { label: t('homepage'), icon: <ExternalLink size={14} />, run: run(() => openUrl('https://github.com/HlONGlin/IceDesk')) },
     { label: t('about'), run: open('about'), icon: <CircleHelp size={14} /> },
   ];
-  const cycleLayout = () => {
-    const choices = Object.keys(layoutNames) as LayoutMode[];
-    const layoutMode = choices[(choices.indexOf(data.desktopSettings.layoutMode) + 1) % choices.length];
-    if (layoutMode) void attempt(() => changeWorkspace({ layoutMode }));
-  };
   return <>
-    <header className="app-header">
+    <header className={'app-header' + (customTitleBar ? ' has-caption' : '')} data-tauri-drag-region>
+      <div className="brand" data-tauri-drag-region><img src="/icedesk.svg" alt="" draggable={false} /><span data-tauri-drag-region>IceDesk</span></div>
       <nav className="main-nav" aria-label={t('workspace')}>
         <Menu label={t('servers')} actions={server} />
         <Menu label={t('subscriptions')} actions={groupActions} />
         <Menu label={t('settings')} actions={settings} />
-        <Button variant="ghost" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || !runtime.coreReady} title="F5"><RefreshCcw size={14} />{t('reload')}</Button>
         <Menu label={t('help')} actions={help} />
+        <span className="nav-rule" aria-hidden="true" />
+        <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || !runtime.coreReady} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>
       </nav>
+      <div className="header-drag" data-tauri-drag-region />
       <div className="header-tools">
         {release && <Button className="update-badge" variant="ghost" onClick={open('about')}><Bell size={14} />{t('available', { version: release.version })}</Button>}
-        <Button className="layout-button" variant="ghost" title={t('layout')} aria-label={t('layout')} onClick={cycleLayout}><LayoutGrid size={15} /><span>{t(layoutNames[data.desktopSettings.layoutMode])}</span></Button>
-        <details className="theme-picker"><summary aria-label={t('theme')} className="button ghost"><ThemeSwatch theme={data.appSettings.theme} /><span>{t(themeNames[data.appSettings.theme])}</span><ChevronDown size={12} /></summary>
-          <div className="theme-flyout"><ThemeCards value={data.appSettings.theme} onChange={theme => void attempt(() => changeAppearance({ theme }))} /></div>
-        </details>
-        <Menu label={t('nightMode')} className="mode-menu" icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={Object.entries(nightModes).map(([mode, label]) => ({ label: (mode === data.appSettings.nightMode ? '✓ ' : '') + t(label), run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
+        <span className={'core-pill' + (runtime.running ? ' is-on' : '')} title={runtime.activeServerName ?? t(runtime.running ? 'running' : 'stopped')}><i />{t(runtime.running ? 'running' : 'stopped')}</span>
+        <div className="layout-switch" role="group" aria-label={t('layout')}>
+          {(Object.keys(layoutNames) as LayoutMode[]).map(mode => {
+            const Icon = layoutIcons[mode];
+            return <button key={mode} type="button" aria-pressed={data.desktopSettings.layoutMode === mode} title={t(layoutNames[mode])} aria-label={t(layoutNames[mode])} onClick={() => { if (data.desktopSettings.layoutMode !== mode) void attempt(() => changeWorkspace({ layoutMode: mode })); }}><Icon size={15} /></button>;
+          })}
+        </div>
+        <Dropdown.Root>
+          <Dropdown.Trigger asChild><Button variant="ghost" className="theme-trigger" title={t('theme')} aria-label={t('theme')}><ThemeSwatch theme={data.appSettings.theme} /><ChevronDown size={12} /></Button></Dropdown.Trigger>
+          <Dropdown.Portal><Dropdown.Content className="ice-menu theme-flyout" align="end" sideOffset={8}>
+            <div className="flyout-title"><Palette size={14} />{t('theme')}</div>
+            <ThemeCards value={data.appSettings.theme} onChange={theme => void attempt(() => changeAppearance({ theme }))} />
+          </Dropdown.Content></Dropdown.Portal>
+        </Dropdown.Root>
+        <Menu label={t('nightMode')} className="mode-menu compact-menu" arrow={false} icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={Object.entries(nightModes).map(([mode, label]) => ({ label: (mode === data.appSettings.nightMode ? '✓ ' : '') + t(label), run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
         <Button className="exit-button" variant="ghost" title={t('exit')} aria-label={t('exit')} onClick={run(desktop.exit)}><Power size={15} /></Button>
       </div>
+      <WindowControls />
     </header>
-    {!runtime.coreReady && <div className="core-banner" role="status"><Terminal size={18} /><strong>{t('mihomoMissing')}</strong><div><Button onClick={run(async () => set.setSnapshot(await desktop.installCore()))}><Upload size={14} />{t('downloadCore')}</Button><Button variant="ghost" onClick={run(chooseCore)}>{t('chooseCore')}</Button></div></div>}
+    {!runtime.coreReady && <div className="core-banner" role="status"><span className="banner-icon"><Terminal size={16} /></span><strong>{t('mihomoMissing')}</strong><div><Button variant="primary" onClick={run(async () => set.setSnapshot(await desktop.installCore()))}><Upload size={14} />{t('downloadCore')}</Button><Button variant="ghost" onClick={run(chooseCore)}>{t('chooseCore')}</Button></div></div>}
   </>;
 }
 

@@ -28,6 +28,10 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_denylist(&["tray-menu"])
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        .difference(tauri_plugin_window_state::StateFlags::DECORATIONS),
+                )
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
@@ -130,7 +134,11 @@ pub fn run() {
                 .iter()
                 .find(|window| window.label == "main")
                 .ok_or("Missing main window configuration")?;
-            WebviewWindowBuilder::from_config(app.handle(), main_window)?.build()?;
+            // Windows draws its own title bar inside the web UI.
+            WebviewWindowBuilder::from_config(app.handle(), main_window)?
+                .decorations(!cfg!(windows))
+                .shadow(true)
+                .build()?;
             services::tray::sync_window(app.handle(), &snapshot.desktop_settings);
             services::tray::install(app.handle(), &snapshot)?;
             let _ = commands::settings::register_hotkeys(

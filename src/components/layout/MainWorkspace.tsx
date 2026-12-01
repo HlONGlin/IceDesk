@@ -1,4 +1,3 @@
-import { GripVertical } from 'lucide-react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { attempt, useWorkspace } from '../../stores/workspace';
@@ -35,6 +34,6 @@ export default function MainWorkspace({ data }: { data: Bootstrap }) {
       resizeTimers.current[ratioKey] = setTimeout(() => void attempt(() => changeWorkspace({ [ratioKey]: ratio }), false), 200);
     }
   }}><Panel minSize={28} defaultSize={defaultRatio * 100}>{profiles}</Panel>
-    <PanelResizeHandle aria-label={t('resizePanels')} className={'split-handle' + (stacked ? ' stacked' : '')}>{!stacked && <GripVertical size={15} />}</PanelResizeHandle><Panel minSize={24} defaultSize={(1 - defaultRatio) * 100}>{monitor}</Panel>
+    <PanelResizeHandle aria-label={t('resizePanels')} className={'split-handle' + (stacked ? ' stacked' : '')}><i aria-hidden="true" /></PanelResizeHandle><Panel minSize={24} defaultSize={(1 - defaultRatio) * 100}>{monitor}</Panel>
   </PanelGroup>}</main>;
 }

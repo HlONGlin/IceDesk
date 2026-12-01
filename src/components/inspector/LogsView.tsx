@@ -33,7 +33,7 @@ export default function LogsView() {
         { label: (scrolling ? '✓ ' : '') + t('autoScroll'), run: () => setScrolling(!scrolling) },
       ]} />
     </div>
-    {!visible.length ? <Empty icon={<SquareTerminal size={25} />} title={t(term || level ? 'noResults' : 'noLogs')} hint={t('noLogsHint')} /> : <div ref={ref} className="log-output" aria-label={t('logs')} tabIndex={0} onMouseUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }} onKeyUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }}>{visible.map((log, index) => <div key={index} data-level={log.level}>{format(log)}</div>)}</div>}
+    {!visible.length ? <Empty icon={<SquareTerminal size={25} />} title={t(term || level ? 'noResults' : 'noLogs')} hint={t('noLogsHint')} /> : <div ref={ref} className="log-output" aria-label={t('logs')} tabIndex={0} onMouseUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }} onKeyUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }}>{visible.map((log, index) => <div key={index} className="log-line" data-level={log.level}><span className="log-time">{log.timestamp}</span>{' '}<span className="log-badge">{log.level}</span>{' '}<span className="log-source">{log.source}</span>{' '}<span className="log-msg">{log.message}</span></div>)}</div>}
     {!scrolling && visible.length > 0 && <div className="inspector-toolbar"><Button onClick={() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }}>{t('scrollBottom')}</Button></div>}
   </div>;
 }

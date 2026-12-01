@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { Activity, AlertCircle, LoaderCircle, X } from 'lucide-react';
+import { Activity, AlertCircle, CircleCheck, Info, LoaderCircle, TriangleAlert, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import MainWorkspace from './components/layout/MainWorkspace';
 import StatusBar from './components/layout/StatusBar';
 import TopMenuBar from './components/layout/TopMenuBar';
+import WindowControls, { customTitleBar } from './components/layout/WindowControls';
 import { Button, Empty, IconButton } from './components/ui';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useTauriEvents } from './hooks/useTauriEvents';
@@ -42,7 +43,7 @@ export default function App() {
   useEffect(() => watchTheme({ theme, nightMode, textSize, language }, syncNativeTheme ? mode => {
     void getCurrentWindow().setTheme(mode).catch(() => {});
   } : undefined), [theme, nightMode, textSize, language, syncNativeTheme]);
-  if (!data) return <div className="boot-shell"><Empty icon={native && !failed ? <LoaderCircle size={26} className="spinning" /> : <Activity size={26} />} title={t(!native ? 'browser' : failed ? 'loadFailed' : 'starting')}>
+  if (!data) return <div className="boot-shell">{customTitleBar && <div className="boot-titlebar" data-tauri-drag-region><WindowControls /></div>}<Empty icon={native && !failed ? <LoaderCircle size={26} className="spinning" /> : <Activity size={26} />} title={t(!native ? 'browser' : failed ? 'loadFailed' : 'starting')}>
     {failed && <Button onClick={() => { setFailed(false); setRetry(old => old + 1); }}>{t('retry')}</Button>}
   </Empty></div>;
   return <div className="app-shell">
@@ -52,6 +53,9 @@ export default function App() {
     <MainWorkspace data={data} />
     <StatusBar data={data} />
     {modalOpen && <Suspense fallback={null}><WorkspaceModals data={data} /></Suspense>}
-    <div className="toast-stack" aria-live="polite">{toasts.map(toast => <div key={toast.id} className="toast" data-level={toast.level}><div><strong>{t(toast.title)}</strong>{toast.detail && <p>{toast.detail}</p>}</div><IconButton label={t('close')} onClick={() => useWorkspace.setState(state => ({ toasts: state.toasts.filter(item => item.id !== toast.id) }))}><X size={15} /></IconButton></div>)}</div>
+    <div className="toast-stack" aria-live="polite">{toasts.map(toast => {
+      const Icon = toast.level === 'error' ? AlertCircle : toast.level === 'warning' ? TriangleAlert : toast.level === 'success' ? CircleCheck : Info;
+      return <div key={toast.id} className="toast" data-level={toast.level}><span className="toast-icon"><Icon size={16} /></span><div className="toast-text"><strong>{t(toast.title)}</strong>{toast.detail && <p>{toast.detail}</p>}</div><IconButton label={t('close')} onClick={() => useWorkspace.setState(state => ({ toasts: state.toasts.filter(item => item.id !== toast.id) }))}><X size={14} /></IconButton></div>;
+    })}</div>
   </div>;
 }
