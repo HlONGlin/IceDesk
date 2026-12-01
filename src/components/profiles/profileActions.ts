@@ -2,7 +2,7 @@ import type { TFunction } from 'i18next';
 import { desktop } from '../../lib/tauri';
 import { changeAppearance, changeStore, changeWorkspace, exportYaml, shareLinks } from '../../lib/workspaceActions';
 import { reorder, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
-import { attempt, useWorkspace } from '../../stores/workspace';
+import { attempt, useWorkspace, withTestMeasurements } from '../../stores/workspace';
 import type { TestKind } from '../../types/ipc';
 import type { MenuAction } from '../ui';
 
@@ -59,7 +59,7 @@ export function profileActions(t: TFunction, ids: string[], visibleIds?: string[
   const disabled = ids.length === 0;
   const id = ids[0];
   const selectedGroup = state.data?.store;
-  const scopeIds = visibleIds ?? (selectedGroup ? visibleProfiles(selectedGroup, state.group, state.search, state.sort).map(node => node.id) : []);
+  const scopeIds = visibleIds ?? (selectedGroup ? visibleProfiles(withTestMeasurements(selectedGroup, state.sort === 'LATENCY' ? state.testMeasurements : undefined), state.group, state.search, state.sort).map(node => node.id) : []);
   const inView = () => scopeIds;
   const run = (callback: () => Promise<unknown>) => () => { void attempt(callback); };
   const sort = (direction: 'top' | 'up' | 'down' | 'bottom') => () => void changeStore(() => desktop.reorderServers(reorder(inView(), ids, direction)));

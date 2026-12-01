@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { Bootstrap, Connections, ImportPreview, LogEntry, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic } from '../types/ipc';
-import type { DesktopSettings, GroupSort, Protocol, ServerStore } from '../types/models';
+import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
 export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
 export interface Modal { name: ModalName; id?: string; ids?: string[]; protocol?: Protocol; mode?: 'chain' | 'balance' | 'custom'; tab?: string; text?: string; confirm?: () => Promise<unknown> }
@@ -8,6 +8,15 @@ export type InspectorTab = 'logs' | 'proxies' | 'connections';
 export type TestColumn = 'latency' | 'udpLatency' | 'speed' | 'exitIp';
 export interface TestCell { outcome: 'running' | 'failed' | 'skipped'; speedMbps?: number | null }
 type TestRow = Partial<Record<TestColumn, TestCell>>;
+type TestMeasurement = Partial<Pick<ServerProfile, 'latencyMs' | 'udpLatencyMs' | 'lastLatencyKind' | 'speedMbps' | 'exitIpInfo'>>;
+
+export function withTestMeasurements(store: ServerStore, measurements?: ReadonlyMap<string, TestMeasurement>): ServerStore {
+  if (!measurements?.size) return store;
+  return { ...store, servers: store.servers.map(node => {
+    const result = measurements.get(node.id);
+    return result ? { ...node, ...result } : node;
+  }) };
+}
 
 interface Workspace {
   data?: Bootstrap;
@@ -19,7 +28,8 @@ interface Workspace {
   testBusy: boolean;
   testCancelling: boolean;
   testCells: Record<string, TestRow>;
-  updateTest: (progress: TestProgress) => void;
+  testMeasurements: ReadonlyMap<string, TestMeasurement>;
+  updateTest: (progress: TestProgress[]) => void;
   subscription?: SubscriptionProgress;
   coreOperation?: 'reload' | 'tun';
   release?: Release;
@@ -53,47 +63,65 @@ function groupSelection(store: ServerStore, current: Workspace) {
 
 export const useWorkspace = create<Workspace>((set) => ({
   logs: [], group: '', search: '', sort: 'ORIGINAL', selected: [], tab: 'logs', imports: [], toasts: [], busy: 0,
-  testBusy: false, testCancelling: false, testCells: {},
-  updateTest: test => set(state => {
+  testBusy: false, testCancelling: false, testCells: {}, testMeasurements: new Map(),
+  updateTest: progress => set(state => {
+    const test = progress.at(-1);
+    if (!test) return state;
     const testCells = { ...state.testCells };
-    if (test.targetIds) {
-      const columns: TestColumn[] = test.operation === 'udp' ? ['udpLatency'] : test.operation === 'exitIp' ? ['exitIp'] : ['latency'];
-      if (test.operation === 'download' || test.operation === 'combined') columns.push('speed');
-      if (test.operation !== 'tcp' && columns.includes('latency') && state.data?.desktopSettings.visibleColumns.includes('exitIp') && state.data.desktopSettings.ipLookupUrl.trim()) columns.push('exitIp');
-      for (const id of test.targetIds) {
-        const cells = { ...testCells[id] };
-        for (const column of columns) cells[column] = { outcome: 'running' };
-        testCells[id] = cells;
+    const measurements = new Map(state.testMeasurements);
+    for (const item of progress) {
+      if (item.targetIds) {
+        measurements.clear();
+        const columns: TestColumn[] = item.operation === 'udp' ? ['udpLatency'] : item.operation === 'exitIp' ? ['exitIp'] : ['latency'];
+        if (item.operation === 'download' || item.operation === 'combined') columns.push('speed');
+        if (item.operation !== 'tcp' && columns.includes('latency') && state.data?.desktopSettings.visibleColumns.includes('exitIp') && state.data.desktopSettings.ipLookupUrl.trim()) columns.push('exitIp');
+        for (const id of item.targetIds) {
+          const cells = { ...testCells[id] };
+          for (const column of columns) cells[column] = { outcome: 'running' };
+          testCells[id] = cells;
+        }
+        continue;
       }
-      return { test, testCells };
-    }
-    if (test.done) {
-      for (const [id, row] of Object.entries(testCells)) {
-        const cells = Object.fromEntries(Object.entries(row).filter(([, value]) => value.outcome !== 'running'));
-        if (Object.keys(cells).length) testCells[id] = cells;
-        else delete testCells[id];
+      if (item.done) {
+        for (const [id, row] of Object.entries(testCells)) {
+          const cells = Object.fromEntries(Object.entries(row).filter(([, value]) => value.outcome !== 'running'));
+          if (Object.keys(cells).length) testCells[id] = cells;
+          else delete testCells[id];
+        }
+        continue;
       }
-      return { test, testCells, testCancelling: false };
+      if (!state.data || !item.serverId) continue;
+      const column = item.kind === 'udp' ? 'udpLatency' : item.kind === 'download' ? 'speed' : item.kind === 'exitIp' ? 'exitIp' : 'latency';
+      const row = { ...testCells[item.serverId] };
+      if (item.outcome === 'result' || ((column === 'latency' || column === 'udpLatency') && item.outcome === 'failed')) delete row[column];
+      else row[column] = { outcome: item.outcome, speedMbps: item.speedMbps };
+      if (Object.keys(row).length) testCells[item.serverId] = row;
+      else delete testCells[item.serverId];
+      if (item.outcome === 'running') continue;
+
+      const measurement = { ...measurements.get(item.serverId) };
+      switch (column) {
+        case 'latency': measurement.latencyMs = item.latencyMs; measurement.lastLatencyKind = 'tcp'; break;
+        case 'udpLatency': measurement.udpLatencyMs = item.latencyMs; measurement.lastLatencyKind = 'udp'; break;
+        case 'speed': measurement.speedMbps = item.speedMbps; break;
+        case 'exitIp': measurement.exitIpInfo = item.exitIpInfo; break;
+      }
+      measurements.set(item.serverId, measurement);
     }
-    if (!state.data || !test.serverId) return { test };
-    const column = test.kind === 'udp' ? 'udpLatency' : test.kind === 'download' ? 'speed' : test.kind === 'exitIp' ? 'exitIp' : 'latency';
-    const row = { ...testCells[test.serverId] };
-    if (test.outcome === 'result' || (column === 'latency' || column === 'udpLatency') && test.outcome === 'failed') delete row[column];
-    else row[column] = { outcome: test.outcome, speedMbps: test.speedMbps };
-    if (Object.keys(row).length) testCells[test.serverId] = row;
-    else delete testCells[test.serverId];
-    if (test.outcome === 'running') return { test, testCells };
-    const measurement = {
-      latency: { latencyMs: test.latencyMs, lastLatencyKind: 'tcp' as const },
-      udpLatency: { udpLatencyMs: test.latencyMs, lastLatencyKind: 'udp' as const },
-      speed: { speedMbps: test.speedMbps },
-      exitIp: { exitIpInfo: test.exitIpInfo },
-    }[column];
-    const { store } = state.data;
-    return { test, testCells, data: { ...state.data, store: { ...store, servers: store.servers.map(node => node.id === test.serverId ? { ...node, ...measurement } : node) } } };
+    if (!test.done) return { test, testCells, testMeasurements: measurements };
+    const next = { test, testCells, testMeasurements: new Map<string, TestMeasurement>(), testCancelling: false };
+    if (!state.data || !measurements.size) return next;
+    return { ...next, data: { ...state.data, store: withTestMeasurements(state.data.store, measurements) } };
   }),
   setData: data => set(current => ({ data, runtime: data.runtimeStatus, ...groupSelection(data.store, current) })),
-  setStore: store => set(current => ({ data: current.data && { ...current.data, store }, selected: current.selected.filter(id => store.servers.some(node => node.id === id)), ...groupSelection(store, current) })),
+  setStore: store => set(current => {
+    const group = groupSelection(store, current);
+    if (group.group !== undefined || !current.selected.length) {
+      return { data: current.data && { ...current.data, store }, ...group };
+    }
+    const ids = new Set(store.servers.map(node => node.id));
+    return { data: current.data && { ...current.data, store }, selected: current.selected.filter(id => ids.has(id)) };
+  }),
   setSnapshot: snapshot => set(current => ({ data: current.data && { ...current.data, ...snapshot }, ...groupSelection(snapshot.store, current) })),
   setDesktop: desktopSettings => set(({ data }) => ({ data: data && { ...data, desktopSettings } })),
   open: modal => set({ modal }),

@@ -190,7 +190,7 @@ IceDesk/
 | `runtime://traffic` | `{ proxyUp, proxyDown, directUp, directDown, sessionUp, sessionDown }` | 每秒 1 次，驱动底部状态栏网速 |
 | `monitor://log` | `{ timestamp, level, source: "mihomo"\|"app", message }` | 批量节流（每 100ms 聚合成数组推送），防高频刷新卡顿 |
 | `monitor://connections` | `{ downloadTotal, uploadTotal, connections: ClashConnection[] }` | 每秒 1 次（仅当副面板“实时连接”页可见时高频推送） |
-| `test://progress` | `{ taskId, kind, completed, total, serverId, latencyMs?, speedMbps?, exitIpInfo? }` | 每测完 1 个节点立即更新表格行与 `BulkTestOverlay` |
+| `test://progress` | `TestProgress[]` | 开始时发送目标节点，测量结果每 50 ms 或累计 128 条时批量发送，结束时发送剩余结果和结束状态 |
 | `import://deeplink` | `ImportPreviewResult` | 外部深链接拉起时自动弹出 `ImportConfirmModal` |
 | `app://toast` | `{ level: "info"\|"success"\|"warning"\|"error", title, detail? }` | 后台订阅更新、核心重载或错误提醒 |
 

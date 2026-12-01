@@ -22,9 +22,10 @@ export function useTauriEvents() {
       onEvent('runtime://traffic', traffic => useWorkspace.setState({ traffic })),
       onEvent('monitor://log', entries => useWorkspace.setState(state => ({ logs: appendLogs(state.logs, entries) }))),
       onEvent('monitor://connections', connections => useWorkspace.setState({ connections })),
-      onEvent('test://progress', test => {
-        set.updateTest(test);
-        if (test.done && (test.cancelled || test.completed === test.total)) set.toast({ level: 'info', title: test.cancelled ? 'testCancelled' : 'testFinished' });
+      onEvent('test://progress', progress => {
+        set.updateTest(progress);
+        const test = progress.at(-1);
+        if (test?.done && (test.cancelled || test.completed === test.total)) set.toast({ level: 'info', title: test.cancelled ? 'testCancelled' : 'testFinished' });
       }),
       onEvent('subscription://progress', subscription => useWorkspace.setState({ subscription })),
       onEvent('data://changed', update), onEvent('workspace://changed', set.setDesktop),

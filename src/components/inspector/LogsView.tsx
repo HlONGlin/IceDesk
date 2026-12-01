@@ -1,12 +1,26 @@
 import { FolderOpen, Search, SquareTerminal } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
 import { copy } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
+import type { LogEntry } from '../../types/ipc';
 import { Button, Empty, IconButton, Menu } from '../ui';
 
 const levels = ['debug', 'info', 'warning', 'error'];
+const logKeys = new WeakMap<LogEntry, number>();
+let nextLogKey = 0;
+
+function logKey(log: LogEntry) {
+  const key = logKeys.get(log);
+  if (key !== undefined) return key;
+  logKeys.set(log, nextLogKey);
+  return nextLogKey++;
+}
+
+const LogLine = memo(function LogLine({ log }: { log: LogEntry }) {
+  return <div className="log-line" data-level={log.level}><span className="log-time">{log.timestamp}</span>{' '}<span className="log-badge">{log.level}</span>{' '}<span className="log-source">{log.source}</span>{' '}<span className="log-msg">{log.message}</span></div>;
+});
 
 export default function LogsView() {
   const { t } = useTranslation();
@@ -17,7 +31,12 @@ export default function LogsView() {
   const [scrolling, setScrolling] = useState(true);
   const ref = useRef<HTMLDivElement>(null);
   const selected = useRef('');
-  const visible = useMemo(() => (frozen ?? logs).filter(log => (!level || level === log.level) && (log.source + ' ' + log.message).toLowerCase().includes(term.trim().toLowerCase())), [logs, frozen, level, term]);
+  const source = frozen ?? logs;
+  const query = term.trim().toLowerCase();
+  const visible = useMemo(() => level || query ? source.filter(log =>
+    (!level || level === log.level) && (!query || (log.source + ' ' + log.message).toLowerCase().includes(query))
+  ) : source, [source, level, query]);
+  const lines = useMemo(() => visible.map(log => <LogLine key={logKey(log)} log={log} />), [visible]);
   const format = (log: (typeof logs)[number]) => log.timestamp + ' [' + log.level + '] [' + log.source + '] ' + log.message;
   useEffect(() => { if (scrolling && ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [visible, scrolling]);
   return <div className="inspector-body">
@@ -33,7 +52,7 @@ export default function LogsView() {
         { label: (scrolling ? '✓ ' : '') + t('autoScroll'), run: () => setScrolling(!scrolling) },
       ]} />
     </div>
-    {!visible.length ? <Empty icon={<SquareTerminal size={25} />} title={t(term || level ? 'noResults' : 'noLogs')} hint={t('noLogsHint')} /> : <div ref={ref} className="log-output" aria-label={t('logs')} tabIndex={0} onMouseUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }} onKeyUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }}>{visible.map((log, index) => <div key={index} className="log-line" data-level={log.level}><span className="log-time">{log.timestamp}</span>{' '}<span className="log-badge">{log.level}</span>{' '}<span className="log-source">{log.source}</span>{' '}<span className="log-msg">{log.message}</span></div>)}</div>}
+    {!visible.length ? <Empty icon={<SquareTerminal size={25} />} title={t(term || level ? 'noResults' : 'noLogs')} hint={t('noLogsHint')} /> : <div ref={ref} className="log-output" aria-label={t('logs')} tabIndex={0} onMouseUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }} onKeyUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }}>{lines}</div>}
     {!scrolling && visible.length > 0 && <div className="inspector-toolbar"><Button onClick={() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }}>{t('scrollBottom')}</Button></div>}
   </div>;
 }

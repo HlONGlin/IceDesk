@@ -8,6 +8,8 @@ use std::{
 
 const PROBE_BATCH_SIZE: usize = 64;
 const DOWNLOAD_LIMIT: usize = 64 * 1024 * 1024;
+const REPORT_INTERVAL: Duration = Duration::from_millis(50);
+const REPORT_BATCH_SIZE: usize = 128;
 
 use futures_util::{stream, StreamExt};
 use serde::Serialize;
@@ -66,77 +68,115 @@ enum Outcome {
     Skipped,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Progress<'a> {
-    task_id: &'a str,
+struct Progress {
+    task_id: String,
     operation: Kind,
     kind: Kind,
     completed: usize,
     total: usize,
-    server_id: &'a str,
+    server_id: String,
     #[serde(flatten)]
-    result: &'a Measurement,
+    result: Measurement,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target_ids: Option<&'a [&'a str]>,
+    target_ids: Option<Vec<String>>,
     done: bool,
     cancelled: bool,
 }
 
 pub type Results = HashMap<String, Vec<(Kind, Measurement)>>;
 
+#[derive(Default)]
+struct ReportState {
+    completed: usize,
+    results: Results,
+    pending: Vec<Progress>,
+}
+
 struct Report<'a> {
     app: &'a AppHandle,
     task: String,
     operation: Kind,
     total: usize,
-    state: Mutex<(usize, Results)>,
+    state: Mutex<ReportState>,
 }
 
 impl Report<'_> {
-    fn boundary(&self, completed: usize, targets: Option<&[&str]>, cancelled: bool) {
-        let _ = self.app.emit(
-            "test://progress",
-            Progress {
-                task_id: &self.task,
-                operation: self.operation,
-                kind: self.operation,
-                completed,
-                total: self.total,
-                server_id: "",
-                result: &Measurement::default(),
-                outcome: Outcome::Running,
-                target_ids: targets,
-                done: targets.is_none(),
-                cancelled,
-            },
-        );
+    fn boundary(
+        &self,
+        completed: usize,
+        target_ids: Option<Vec<String>>,
+        cancelled: bool,
+    ) -> Progress {
+        Progress {
+            task_id: self.task.clone(),
+            operation: self.operation,
+            kind: self.operation,
+            completed,
+            total: self.total,
+            server_id: String::new(),
+            result: Measurement::default(),
+            outcome: Outcome::Running,
+            done: target_ids.is_none(),
+            target_ids,
+            cancelled,
+        }
+    }
+
+    fn emit(&self, progress: &[Progress]) {
+        if !progress.is_empty() {
+            let _ = self.app.emit("test://progress", progress);
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            self.emit(&state.pending);
+            state.pending.clear();
+        }
+    }
+
+    fn finish(&self, cancelled: bool) -> Result<Results> {
+        let mut state = self.state.lock().map_err(|_| Error::Busy)?;
+        let completed = state.completed;
+        state
+            .pending
+            .push(self.boundary(completed, None, cancelled));
+        self.emit(&state.pending);
+        Ok(std::mem::take(&mut state.results))
     }
 
     fn node(&self, id: &str, kind: Kind, result: Measurement, outcome: Outcome, finished: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.0 += usize::from(finished);
-        let _ = self.app.emit(
-            "test://progress",
-            Progress {
-                task_id: &self.task,
-                operation: self.operation,
-                kind,
-                completed: state.0,
-                total: self.total,
-                server_id: id,
-                result: &result,
-                outcome,
-                target_ids: None,
-                done: false,
-                cancelled: false,
-            },
-        );
+        state.completed += usize::from(finished);
+        let completed = state.completed;
         if !matches!(outcome, Outcome::Running) {
-            state.1.entry(id.into()).or_default().push((kind, result));
+            state
+                .results
+                .entry(id.into())
+                .or_default()
+                .push((kind, result.clone()));
+        }
+        state.pending.push(Progress {
+            task_id: self.task.clone(),
+            operation: self.operation,
+            kind,
+            completed,
+            total: self.total,
+            server_id: id.into(),
+            result,
+            outcome,
+            target_ids: None,
+            done: false,
+            cancelled: false,
+        });
+        if state.pending.len() == REPORT_BATCH_SIZE {
+            self.emit(&state.pending);
+            state.pending.clear();
         }
     }
 }
@@ -262,7 +302,7 @@ pub async fn run(
         return Err(Error::NoNodes);
     }
     let options = TestOptions::new(snapshot, kind)?;
-    let targets: Vec<_> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let targets = nodes.iter().map(|node| node.id.clone()).collect();
     let concurrency = if matches!(kind, Kind::Download) {
         1
     } else {
@@ -275,9 +315,34 @@ pub async fn run(
         total: nodes.len(),
         state: Mutex::default(),
     };
-    report.boundary(0, Some(&targets), false);
-    let result = if matches!(kind, Kind::Tcp) {
-        let report = &report;
+    report.emit(&[report.boundary(0, Some(targets), false)]);
+    let measurements = measure_nodes(&report, nodes, options, concurrency, core, snapshot, token);
+    tokio::pin!(measurements);
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + REPORT_INTERVAL,
+        REPORT_INTERVAL,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = loop {
+        tokio::select! {
+            result = &mut measurements => break result,
+            _ = tick.tick() => report.flush(),
+        }
+    };
+    Ok((report.finish(token.is_cancelled())?, result.err()))
+}
+
+async fn measure_nodes(
+    report: &Report<'_>,
+    nodes: Vec<&ServerProfile>,
+    options: TestOptions,
+    concurrency: usize,
+    core: &CoreManager,
+    snapshot: &Snapshot,
+    token: &CancellationToken,
+) -> Result<()> {
+    let kind = report.operation;
+    if matches!(kind, Kind::Tcp) {
         let timeout = options.timeout;
         let jobs: Vec<_> = nodes
             .into_iter()
@@ -317,7 +382,7 @@ pub async fn run(
                 }
                 Err(Error::NoNodes | Error::CoreConfigRejected | Error::CoreStartFailed) => {
                     for node in batch {
-                        failed_probe(&report, kind, &node.id);
+                        failed_probe(report, kind, &node.id);
                     }
                     continue;
                 }
@@ -328,7 +393,7 @@ pub async fn run(
             };
             let jobs: Vec<_> = batch
                 .iter()
-                .map(|node| probe.measure(node, &options, &report))
+                .map(|node| probe.measure(node, &options, report))
                 .collect();
             token
                 .run_until_cancelled(
@@ -340,10 +405,7 @@ pub async fn run(
             probe.core.stop().await;
         }
         status
-    };
-    let mut state = report.state.lock().map_err(|_| Error::Busy)?;
-    report.boundary(state.0, None, token.is_cancelled());
-    Ok((std::mem::take(&mut state.1), result.err()))
+    }
 }
 
 fn failed_probe(report: &Report<'_>, kind: Kind, id: &str) {

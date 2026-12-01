@@ -21,12 +21,15 @@ export function profileLatencyOrder(node: ServerProfile) {
   return latencyOrder(profileLatencyKind(node) === 'udp' ? node.udpLatencyMs : node.latencyMs);
 }
 
+const compareNames = new Intl.Collator(undefined, { numeric: true }).compare;
+
 export function visibleProfiles(store: ServerStore, group: string, search: string, sort: GroupSort) {
   const term = search.trim().toLocaleLowerCase();
-  const names = groupNames(store);
+  if (!group && !term && sort === 'ORIGINAL') return store.servers;
+  const names = term ? groupNames(store) : undefined;
   const nodes = store.servers.filter(node => (!group || groupId(node) === group) && (!term ||
-    [node.name, node.address, node.protocol, showProtocol(node), names.get(groupId(node)) ?? ''].some(value => value.toLocaleLowerCase().includes(term))));
-  if (sort === 'NAME') nodes.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    [node.name, node.address, node.protocol, showProtocol(node), names?.get(groupId(node)) ?? ''].some(value => value.toLocaleLowerCase().includes(term))));
+  if (sort === 'NAME') nodes.sort((a, b) => compareNames(a.name, b.name));
   if (sort === 'LATENCY') nodes.sort((a, b) => profileLatencyOrder(a) - profileLatencyOrder(b));
   return nodes;
 }

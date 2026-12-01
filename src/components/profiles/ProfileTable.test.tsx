@@ -49,22 +49,29 @@ it('replaces TCP and UDP results in the same cell as each test runs', async () =
     taskId: 'udp-test', operation: 'udp', kind: 'udp', completed: 0, total: 1, serverId: 'edge',
     latencyMs: null, speedMbps: null, exitIpInfo: null, outcome: 'running', done: false, cancelled: false,
   };
-  act(() => useWorkspace.getState().updateTest({ ...progress, targetIds: ['edge'] }));
+  act(() => useWorkspace.getState().updateTest([{ ...progress, targetIds: ['edge'] }]));
   expect(values.textContent).toBe('UDP 测试中…');
 
-  act(() => useWorkspace.getState().updateTest({ ...progress, completed: 1, outcome: 'failed', latencyMs: -1 }));
+  act(() => useWorkspace.getState().updateTest([{ ...progress, completed: 1, outcome: 'failed', latencyMs: -1 }]));
   expect(values.textContent).toBe('UDP 超时');
+  expect(useWorkspace.getState().data).toBe(data);
+  act(() => useWorkspace.setState({ sort: 'LATENCY' }));
+  expect(screen.getAllByRole('row')[1]?.textContent).toContain('Other');
+  act(() => useWorkspace.getState().updateTest([{ ...progress, completed: 1, done: true }]));
   expect(useWorkspace.getState().data!.store.servers[0]).toMatchObject({ latencyMs: 42, udpLatencyMs: -1, lastLatencyKind: 'udp' });
 
   const tcp = { ...progress, taskId: 'tcp-test', operation: 'tcp' as const, kind: 'tcp' as const };
-  act(() => useWorkspace.getState().updateTest({ ...tcp, targetIds: ['edge'] }));
+  act(() => useWorkspace.getState().updateTest([{ ...tcp, targetIds: ['edge'] }]));
   expect(values.textContent).toBe('TCP 测试中…');
-  act(() => useWorkspace.getState().updateTest({ ...tcp, done: true, cancelled: true }));
+  act(() => useWorkspace.getState().updateTest([{ ...tcp, done: true, cancelled: true }]));
   expect(values.textContent).toBe('UDP 超时');
 
   const retry = { ...tcp, taskId: 'tcp-retry' };
-  act(() => useWorkspace.getState().updateTest({ ...retry, targetIds: ['edge'] }));
-  act(() => useWorkspace.getState().updateTest({ ...retry, completed: 1, outcome: 'result', latencyMs: 56 }));
+  act(() => useWorkspace.getState().updateTest([{ ...retry, targetIds: ['edge', 'other'] }]));
+  act(() => useWorkspace.getState().updateTest([
+    { ...retry, completed: 1, outcome: 'result', latencyMs: 56 },
+    { ...retry, completed: 1, done: true, cancelled: true },
+  ]));
   expect(values.textContent).toBe('TCP 56 ms');
   expect(useWorkspace.getState().data!.store.servers[0]).toMatchObject({ latencyMs: 56, udpLatencyMs: -1, lastLatencyKind: 'tcp' });
   expect(screen.getByTitle('UDP 90 ms')).toBeDefined();

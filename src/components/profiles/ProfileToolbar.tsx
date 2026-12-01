@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { changeWorkspace } from '../../lib/workspaceActions';
 import { columnIds, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
-import { attempt, useWorkspace } from '../../stores/workspace';
+import { attempt, useWorkspace, withTestMeasurements } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
 import type { GroupSort } from '../../types/models';
 import { Button, IconButton, Menu } from '../ui';
@@ -16,9 +16,10 @@ export default function ProfileToolbar({ data, onFit }: { data: Bootstrap; onFit
   const selected = useWorkspace(state => state.selected);
   const group = useWorkspace(state => state.group);
   const testBusy = useWorkspace(state => state.testBusy || Boolean(state.test && !state.test.done));
+  const sortMeasurements = useWorkspace(state => state.sort === 'LATENCY' ? state.testMeasurements : undefined);
   const coreReady = useWorkspace(state => state.runtime?.coreReady);
   const visible = visibleProfileColumns(data.desktopSettings.visibleColumns);
-  const ids = useMemo(() => visibleProfiles(data.store, group, search, sort).map(node => node.id), [data.store, group, search, sort]);
+  const ids = useMemo(() => visibleProfiles(withTestMeasurements(data.store, sortMeasurements), group, search, sort).map(node => node.id), [data.store, group, search, sort, sortMeasurements]);
   const selection = useMemo(() => {
     const inView = new Set(ids);
     return selected.filter(id => inView.has(id));

@@ -52,7 +52,7 @@ export interface Events {
   'runtime://traffic': Traffic;
   'monitor://log': LogEntry[];
   'monitor://connections': Connections;
-  'test://progress': TestProgress;
+  'test://progress': TestProgress[];
   'subscription://progress': SubscriptionProgress;
   'import://deeplink': null;
   'tray://choose-node': null;
