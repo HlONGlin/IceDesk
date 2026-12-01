@@ -29,6 +29,14 @@
 
 <p align="center"><sub>订阅与本地分组管理，节点和订阅地址均为合成演示数据。</sub></p>
 
+![IceDesk 路由设置，依次展示路由方案、规则列表和选中规则的编辑项](docs/screenshots/routing.png)
+
+<p align="center"><sub>在同一个窗口切换路由方案、调整规则顺序和编辑匹配条件。</sub></p>
+
+![IceDesk 代理链编辑器，左侧可按分组搜索节点，右侧可调整代理链顺序](docs/screenshots/chain.png)
+
+<p align="center"><sub>从可用节点中批量添加成员，再调整前置与落地节点的顺序。</sub></p>
+
 ## 安装与上手
 
 从 [最新发行版](https://github.com/HlONGlin/IceDesk/releases/latest) 下载 Windows x64 版本。
