@@ -207,8 +207,9 @@ export interface RemoteRoutingRuleSet {
    - `logLevel: "debug" | "info" | "warning" | "error" | "silent"`（默认 `"info"`）
    - `activeRoutingProfileId: string`（当前选中的路由方案 ID）
    - `routingProfiles: RoutingProfile[]`
-   - `layoutMode: "HORIZONTAL" | "VERTICAL" | "LIST_ONLY"`（默认 `"HORIZONTAL"`）
-   - `splitRatio: number`（默认 `0.58`）
+   - `layoutMode: "HORIZONTAL" | "VERTICAL" | "LIST_ONLY"`（默认 `"VERTICAL"`，上方为节点列表，下方为监控面板）
+   - `splitRatio: number`（左右分栏中节点列表的比例，默认 `0.58`）
+   - `verticalSplitRatio: number`（上下分栏中节点列表的比例，默认 `0.68`）
    - `windowBounds: { width: number; height: number; x?: number; y?: number; maximized: boolean }`
    - `visibleColumns: string[]` & `columnWidths: Record<string, number>`
    - `startOnBoot: boolean`, `autoHideOnStart: boolean`, `closeToTray: boolean`（默认 `true`）

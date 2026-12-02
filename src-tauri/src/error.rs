@@ -6,6 +6,10 @@ pub enum Error {
     NeedElevation,
     #[error("TunNeedsElevation")]
     TunNeedsElevation,
+    #[error("TunApplyFailed")]
+    TunApplyFailed,
+    #[error("TunStartupTimeout")]
+    TunStartupTimeout,
     #[cfg(windows)]
     #[error("AutostartCancelled")]
     AutostartCancelled,
@@ -59,6 +63,18 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("Invalid JSON data")]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    pub fn is_tun_setup_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::TunNeedsElevation
+                | Self::WintunMissing
+                | Self::TunApplyFailed
+                | Self::TunStartupTimeout
+        )
+    }
 }
 
 impl Serialize for Error {

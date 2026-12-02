@@ -17,10 +17,7 @@ use crate::{
     commands::{core, import_export, routing, subscriptions},
     error::{Error, Result},
     mihomo::process::RuntimeStatus,
-    models::{
-        AppSettings, DesktopSettings, Language, RoutingProfile, ServerProfile, ServerStore,
-        SystemProxyMode,
-    },
+    models::{AppSettings, Language, RoutingProfile, ServerProfile, ServerStore, SystemProxyMode},
     state::AppState,
     storage::db::Snapshot,
 };
@@ -164,13 +161,13 @@ fn image(status: &RuntimeStatus) -> tauri::Result<Image<'static>> {
     }
 }
 
-pub fn sync_window(app: &AppHandle, settings: &DesktopSettings) {
+pub fn sync_window(app: &AppHandle, always_on_top: bool) {
     if let Some(window) = app.get_webview_window("main") {
         if window
             .is_always_on_top()
-            .is_ok_and(|pinned| pinned != settings.always_on_top)
+            .is_ok_and(|pinned| pinned != always_on_top)
         {
-            let _ = window.set_always_on_top(settings.always_on_top);
+            let _ = window.set_always_on_top(always_on_top);
         }
     }
 }
@@ -445,16 +442,25 @@ pub fn install(app: &AppHandle, snapshot: &Snapshot) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) -> tauri::Result<()> {
-    if let Some(tray) = app.tray_by_id(TRAY) {
-        tray.set_icon(Some(image(status)?))?;
-        let content = menu_content(snapshot, status);
-        #[cfg(windows)]
-        popup::update(app, content);
-        #[cfg(not(windows))]
-        tray.set_menu(Some(native_menu(app, &content)?))?;
-    }
-    Ok(())
+pub fn schedule_refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {
+    let always_on_top = snapshot.desktop_settings.always_on_top;
+    let content = menu_content(snapshot, status);
+    let icon = image(status).ok();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        sync_window(&handle, always_on_top);
+        if let Some(tray) = handle.tray_by_id(TRAY) {
+            if let Some(icon) = icon {
+                let _ = tray.set_icon(Some(icon));
+            }
+            #[cfg(windows)]
+            popup::update(&handle, content);
+            #[cfg(not(windows))]
+            if let Ok(menu) = native_menu(&handle, &content) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+    });
 }
 
 fn dispatch(app: &AppHandle, id: String) {
@@ -473,10 +479,7 @@ fn dispatch(app: &AppHandle, id: String) {
                     if let (Ok(snapshot), Ok(status)) =
                         (state.database.base_snapshot(), state.runtime().await)
                     {
-                        let handle = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            let _ = refresh(&handle, &snapshot, &status);
-                        });
+                        schedule_refresh(&app, &snapshot, &status);
                     }
                     show_window(&app);
                     let _ = app.emit("app://toast", serde_json::json!({"level":"error", "title":"failed", "detail":error.to_string()}));

@@ -1,5 +1,5 @@
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tauri::State;
 
 use crate::{
@@ -39,16 +39,12 @@ pub async fn select_clash_proxy(
     group: String,
     name: String,
 ) -> Result<()> {
+    let _guard = state.changes.lock().await;
     state
         .core
         .controller()
         .await?
-        .change(
-            Method::PUT,
-            &["proxies", &group],
-            &[],
-            Some(&json!({"name":name})),
-        )
+        .select_proxy(&group, &name)
         .await
 }
 

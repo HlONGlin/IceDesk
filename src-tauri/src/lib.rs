@@ -40,6 +40,7 @@ pub fn run() {
             #[cfg(windows)]
             services::tray::popup::tray_menu_action,
             commands::system::bootstrap_state,
+            commands::system::get_node_traffic_totals,
             commands::system::open_config_dir,
             commands::system::open_log_dir,
             commands::system::restart_as_admin,
@@ -122,7 +123,7 @@ pub fn run() {
         ])
         .setup(|app| {
             let state = state::AppState::open(app.handle())?;
-            let snapshot = state.database.snapshot()?;
+            let snapshot = state.database.startup_snapshot()?;
             let events = state.core.subscribe();
             app.manage(state);
 
@@ -139,7 +140,7 @@ pub fn run() {
                 .decorations(!cfg!(windows))
                 .shadow(true)
                 .build()?;
-            services::tray::sync_window(app.handle(), &snapshot.desktop_settings);
+            services::tray::sync_window(app.handle(), snapshot.desktop_settings.always_on_top);
             services::tray::install(app.handle(), &snapshot)?;
             let _ = commands::settings::register_hotkeys(
                 app.handle(),
@@ -242,6 +243,7 @@ fn forward_core_events(
     tauri::async_runtime::spawn(async move {
         let state = app.state::<state::AppState>();
         let mut traffic = services::traffic::Tracker::default();
+        let mut logs = services::logs::LogWriter::default();
         let mut refresh = std::time::Instant::now();
         let mut changed = false;
         loop {
@@ -255,11 +257,15 @@ fn forward_core_events(
                     let _ = app.emit("runtime://traffic", traffic.rates(&payload));
                 }
                 StreamEvent::Log(entries) => {
-                    services::logs::persist(&state, &entries);
-                    let _ = app.emit("monitor://log", entries);
+                    let _ = app.emit("monitor://log", &entries);
+                    logs.persist(&state, &entries);
                 }
-                StreamEvent::Connections { payload, visible } => {
-                    changed |= traffic.record(&state, &payload).await;
+                StreamEvent::Connections {
+                    port,
+                    payload,
+                    visible,
+                } => {
+                    changed |= traffic.record(&state, port, &payload);
                     if changed && refresh.elapsed().as_secs() >= 3 {
                         let _ = app.emit_to("main", "traffic://totals-changed", ());
                         refresh = std::time::Instant::now();
@@ -277,18 +283,10 @@ fn forward_core_events(
 fn watch_core(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<state::AppState>();
-        let mut last = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
-            if let Ok(status) = state.runtime().await {
-                if last.as_ref() != Some(&status) {
-                    if let Ok(snapshot) = state.database.snapshot() {
-                        state::publish(&app, &snapshot, &status);
-                    }
-                    last = Some(status);
-                }
-            }
+            let _ = state.poll_runtime(&app).await;
         }
     });
 }

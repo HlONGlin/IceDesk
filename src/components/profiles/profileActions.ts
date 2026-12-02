@@ -37,6 +37,18 @@ export async function cancelTest() {
   await attempt(desktop.cancelTests, false);
 }
 
+let activating = false;
+
+export async function activateProfile(id?: string) {
+  if (!id || activating || !useWorkspace.getState().runtime?.coreReady) return;
+  activating = true;
+  try {
+    await attempt(() => desktop.activate(id));
+  } finally {
+    activating = false;
+  }
+}
+
 export function testActions(t: TFunction, selected: string[], all: string[]): MenuAction[] {
   const state = useWorkspace.getState();
   const busy = state.testBusy || Boolean(state.test && !state.test.done);
@@ -71,7 +83,7 @@ export function profileActions(t: TFunction, ids: string[], visibleIds?: string[
     state.open({ name: 'confirm', text: t('confirmDelete', { count: failed.length }), confirm: async () => state.setStore(await desktop.removeInvalid(failed)) });
   };
   return [
-    action('activate', () => { if (id) void changeStore(() => desktop.activate(id)); }, 'Enter', !id || !state.runtime?.coreReady),
+    action('activate', () => void activateProfile(id), 'Enter', !id || activating || !state.runtime?.coreReady),
     action('edit', () => state.open({ name: 'node', id }), 'Ctrl+D'),
     action('clone', () => void changeStore(() => desktop.cloneServers(ids))),
     action('delete', () => state.open({

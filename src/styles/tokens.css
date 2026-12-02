@@ -1,158 +1,110 @@
-/* Neutral greys follow Apple system colors; themes only swap the accent. */
+/* Pure Apple iOS / macOS system greys; themes only swap the accent color. */
 :root,
 :root[data-theme="light-blue"], .theme-preview[data-color="light-blue"] {
-  --ice-bg: #F5F5F7;
-  --ice-surface: #FFFFFF;
-  --ice-surface-2: #F5F5F7;
-  --ice-shell: #F0F0F3;
   --ice-primary: #007AFF;
-  --ice-primary-soft: #E6F0FF;
   --ice-secondary: #5856D6;
-  --ice-secondary-soft: #EEEEFB;
-  --ice-text-primary: #1D1D1F;
-  --ice-text-secondary: #6E6E73;
-  --ice-text-tertiary: #8E8E93;
-  --ice-border: #D2D2D7;
-  --ice-border-subtle: #E8E8ED;
-  --ice-success: #34C759;
-  --ice-warning: #FF9500;
-  --ice-error: #FF3B30;
-  --ice-info: #007AFF;
+  --ice-primary-text: #0062CC;
+  --ice-button: #007AFF;
 }
-
 :root[data-theme="mint-green"], .theme-preview[data-color="mint-green"] {
-  --ice-bg: #F5F5F7;
-  --ice-surface: #FFFFFF;
-  --ice-surface-2: #F5F5F7;
-  --ice-shell: #F0F0F3;
-  --ice-primary: #00A67E;
-  --ice-primary-soft: #E1F5EE;
+  --ice-primary: #00B386;
   --ice-secondary: #007AFF;
-  --ice-secondary-soft: #E6F0FF;
-  --ice-text-primary: #1D1D1F;
-  --ice-text-secondary: #6E6E73;
-  --ice-text-tertiary: #8E8E93;
-  --ice-border: #D2D2D7;
-  --ice-border-subtle: #E8E8ED;
-  --ice-success: #34C759;
-  --ice-warning: #FF9500;
-  --ice-error: #FF3B30;
-  --ice-info: #007AFF;
+  --ice-primary-text: #008060;
+  --ice-button: #00A67E;
 }
-
 :root[data-theme="sakura-pink"], .theme-preview[data-color="sakura-pink"] {
-  --ice-bg: #F5F5F7;
-  --ice-surface: #FFFFFF;
-  --ice-surface-2: #F5F5F7;
-  --ice-shell: #F0F0F3;
-  --ice-primary: #F0306A;
-  --ice-primary-soft: #FDE7EE;
+  --ice-primary: #F0457D;
   --ice-secondary: #AF52DE;
-  --ice-secondary-soft: #F5EAFB;
-  --ice-text-primary: #1D1D1F;
-  --ice-text-secondary: #6E6E73;
-  --ice-text-tertiary: #8E8E93;
-  --ice-border: #D2D2D7;
-  --ice-border-subtle: #E8E8ED;
-  --ice-success: #34C759;
-  --ice-warning: #FF9500;
-  --ice-error: #FF3B30;
-  --ice-info: #007AFF;
+  --ice-primary-text: #C8235B;
+  --ice-button: #E83872;
 }
-
 :root[data-theme="peach-orange"], .theme-preview[data-color="peach-orange"] {
-  --ice-bg: #F5F5F7;
-  --ice-surface: #FFFFFF;
-  --ice-surface-2: #F5F5F7;
-  --ice-shell: #F0F0F3;
-  --ice-primary: #F26B1D;
-  --ice-primary-soft: #FDEDE2;
+  --ice-primary: #FF7A2F;
   --ice-secondary: #5E5CE6;
-  --ice-secondary-soft: #EEEEFC;
-  --ice-text-primary: #1D1D1F;
-  --ice-text-secondary: #6E6E73;
-  --ice-text-tertiary: #8E8E93;
-  --ice-border: #D2D2D7;
-  --ice-border-subtle: #E8E8ED;
-  --ice-success: #34C759;
-  --ice-warning: #FF9500;
-  --ice-error: #FF3B30;
-  --ice-info: #007AFF;
+  --ice-primary-text: #C95210;
+  --ice-button: #F26B1D;
 }
 
-:root[data-mode="dark"], :root[data-theme="obsidian-black"], .theme-preview[data-color="obsidian-black"] {
-  --ice-bg: #161618;
-  --ice-surface: #1C1C1E;
-  --ice-surface-2: #2C2C2E;
-  --ice-shell: #161618;
-  --ice-secondary-soft: #2C2C3A;
-  --ice-text-primary: #F5F5F7;
-  --ice-text-secondary: #AEAEB2;
-  --ice-text-tertiary: #7C7C80;
-  --ice-border: #3A3A3C;
-  --ice-border-subtle: #2C2C2E;
-  --ice-success: #30D158;
-  --ice-warning: #FF9F0A;
-  --ice-error: #FF453A;
-  --ice-info: #0A84FF;
-}
-:root[data-mode="dark"] { color-scheme: dark; }
-
-:root[data-theme="light-blue"][data-mode="dark"] {
+:root[data-mode="dark"][data-theme="light-blue"],
+:root[data-mode="dark"] .theme-preview[data-color="light-blue"] {
   --ice-primary: #0A84FF;
-  --ice-primary-soft: rgb(10 132 255 / 18%);
+  --ice-secondary: #5E5CE6;
+  --ice-primary-text: #5AC8FA;
+  --ice-button: #0A84FF;
 }
-:root[data-theme="mint-green"][data-mode="dark"] {
-  --ice-primary: #30D39E;
-  --ice-primary-soft: rgb(48 211 158 / 16%);
+:root[data-mode="dark"][data-theme="mint-green"],
+:root[data-mode="dark"] .theme-preview[data-color="mint-green"] {
+  --ice-primary: #28CD99;
+  --ice-secondary: #0A84FF;
+  --ice-primary-text: #56E0B5;
+  --ice-button: #12B080;
 }
-:root[data-theme="sakura-pink"][data-mode="dark"] {
-  --ice-primary: #FF4F80;
-  --ice-primary-soft: rgb(255 79 128 / 17%);
+:root[data-mode="dark"][data-theme="sakura-pink"],
+:root[data-mode="dark"] .theme-preview[data-color="sakura-pink"] {
+  --ice-primary: #FF5588;
+  --ice-secondary: #BF5AF2;
+  --ice-primary-text: #FF85AA;
+  --ice-button: #E83E74;
 }
-:root[data-theme="peach-orange"][data-mode="dark"] {
+:root[data-mode="dark"][data-theme="peach-orange"],
+:root[data-mode="dark"] .theme-preview[data-color="peach-orange"] {
   --ice-primary: #FF8A3D;
-  --ice-primary-soft: rgb(255 138 61 / 17%);
+  --ice-secondary: #5E5CE6;
+  --ice-primary-text: #FFA86B;
+  --ice-button: #EA6E24;
 }
 :root[data-theme="obsidian-black"], .theme-preview[data-color="obsidian-black"] {
-  color-scheme: dark;
-  --ice-bg: #000000;
-  --ice-surface: #1C1C1E;
-  --ice-surface-2: #2C2C2E;
-  --ice-shell: #0B0B0C;
   --ice-primary: #E5E5EA;
-  --ice-primary-soft: rgb(229 229 234 / 12%);
   --ice-secondary: #8E8E93;
+  --ice-primary-text: #F5F5F7;
+  --ice-button: #E5E5EA;
 }
 
 :root {
-  --ice-surface-raised: var(--ice-surface);
-  --ice-fill: rgb(120 120 128 / 11%);
-  --ice-fill-strong: rgb(120 120 128 / 18%);
-  --ice-surface-hover: rgb(120 120 128 / 9%);
-  --ice-line: rgb(0 0 0 / 9%);
-  --ice-material: rgb(255 255 255 / 78%);
+  --ice-bg: #F2F2F7;
+  --ice-shell: #F2F2F7;
+  --ice-surface: #FFFFFF;
+  --ice-surface-2: #F5F5F7;
+  --ice-surface-elevated: #FFFFFF;
+  --ice-primary-soft: color-mix(in srgb, var(--ice-primary) 11%, var(--ice-surface));
+  --ice-secondary-soft: color-mix(in srgb, var(--ice-secondary) 11%, var(--ice-surface));
+  --ice-text-primary: #1D1D1F;
+  --ice-text-secondary: #6E6E73;
+  --ice-text-tertiary: #8E8E93;
+  --ice-border: #D1D1D6;
+  --ice-border-subtle: #E5E5EA;
+  --ice-line: rgb(60 60 67 / 12%);
   --ice-highlight: transparent;
   --ice-canvas-glow: none;
-  --ice-contrast: #FFFFFF;
-  --ice-primary-text: color-mix(in srgb, var(--ice-primary) 88%, var(--ice-text-primary));
-  --ice-success-text: color-mix(in srgb, var(--ice-success) 72%, var(--ice-text-primary));
-  --ice-warning-text: color-mix(in srgb, var(--ice-warning) 74%, var(--ice-text-primary));
-  --ice-error-text: color-mix(in srgb, var(--ice-error) 86%, var(--ice-text-primary));
-  --ice-button: var(--ice-primary);
+  --ice-success: #34C759;
+  --ice-warning: #FF9500;
+  --ice-error: #FF3B30;
+  --ice-info: #007AFF;
+  --ice-success-text: #248A3D;
+  --ice-warning-text: #C96A00;
+  --ice-error-text: #D70015;
+  --ice-info-text: #0062CC;
+  --ice-fill: rgb(118 118 128 / 11%);
+  --ice-fill-strong: rgb(118 118 128 / 19%);
+  --ice-surface-hover: rgb(118 118 128 / 8%);
+  --ice-material: rgb(255 255 255 / 78%);
   --ice-button-text: #FFFFFF;
-  --ice-ring: color-mix(in srgb, var(--ice-primary) 32%, transparent);
-  --ice-overlay: rgb(0 0 0 / 22%);
-  --ice-shadow: 0 0 0 .5px rgb(0 0 0 / 10%), 0 12px 32px rgb(0 0 0 / 12%), 0 2px 6px rgb(0 0 0 / 5%);
-  --ice-card-shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 2px 10px -4px rgb(0 0 0 / 6%);
+  --ice-button-hover: color-mix(in srgb, var(--ice-button) 88%, #000000);
+  --ice-ring: color-mix(in srgb, var(--ice-primary) 28%, transparent);
+  --ice-pill-ring: color-mix(in srgb, var(--ice-primary) 24%, transparent);
+  --ice-overlay: rgb(0 0 0 / 24%);
+  --ice-shadow: 0 0 0 .5px rgb(0 0 0 / 9%), 0 12px 32px rgb(0 0 0 / 12%), 0 2px 6px rgb(0 0 0 / 5%);
+  --ice-card-shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 2px 8px -4px rgb(0 0 0 / 6%);
   --ice-pill-shadow: 0 1px 2px rgb(0 0 0 / 10%), 0 0 0 .5px rgb(0 0 0 / 5%);
   --ice-dialog-bg: #F2F2F7;
   --ice-dialog-group: #FFFFFF;
-  --ice-dialog-rail: #E8E8ED;
-  --ice-dialog-line: #E5E5EA;
-  --ice-dialog-hover: #F2F2F7;
+  --ice-dialog-rail: #E5E5EA;
+  --ice-dialog-line: rgb(60 60 67 / 12%);
+  --ice-dialog-hover: rgb(118 118 128 / 8%);
   --ice-qr-dark: #1D1D1F;
   --ice-qr-light: #FFFFFF;
+  --ice-switch-thumb: #FFFFFF;
+  --ice-switch-thumb-on: #FFFFFF;
   --ice-radius-chip: 6px;
   --ice-radius-control: 8px;
   --ice-radius-row: 10px;
@@ -175,31 +127,65 @@
 :root[data-text="large"] { --ice-base: 15px; }
 
 :root[data-mode="dark"], :root[data-theme="obsidian-black"] {
-  --ice-fill: rgb(118 118 128 / 22%);
-  --ice-fill-strong: rgb(118 118 128 / 32%);
+  color-scheme: dark;
+  --ice-bg: #161618;
+  --ice-shell: #141416;
+  --ice-surface: #1C1C1E;
+  --ice-surface-2: #2C2C2E;
+  --ice-surface-elevated: #3A3A3C;
+  --ice-primary-soft: color-mix(in srgb, var(--ice-primary) 17%, var(--ice-surface));
+  --ice-secondary-soft: color-mix(in srgb, var(--ice-secondary) 17%, var(--ice-surface));
+  --ice-text-primary: #F5F5F7;
+  --ice-text-secondary: #AEAEB2;
+  --ice-text-tertiary: #8E8E93;
+  --ice-border: #3A3A3C;
+  --ice-border-subtle: #2C2C2E;
+  --ice-line: rgb(255 255 255 / 10%);
+  --ice-success: #30D158;
+  --ice-warning: #FF9F0A;
+  --ice-error: #FF453A;
+  --ice-info: #0A84FF;
+  --ice-success-text: #30D158;
+  --ice-warning-text: #FF9F0A;
+  --ice-error-text: #FF6961;
+  --ice-info-text: #409CFF;
+  --ice-fill: rgb(118 118 128 / 24%);
+  --ice-fill-strong: rgb(118 118 128 / 36%);
   --ice-surface-hover: rgb(118 118 128 / 18%);
-  --ice-line: rgb(255 255 255 / 9%);
-  --ice-material: rgb(36 36 38 / 80%);
-  --ice-overlay: rgb(0 0 0 / 48%);
+  --ice-material: rgb(28 28 30 / 80%);
+  --ice-button-text: #FFFFFF;
+  --ice-button-hover: color-mix(in srgb, var(--ice-button) 86%, #FFFFFF);
+  --ice-ring: color-mix(in srgb, var(--ice-primary) 34%, transparent);
+  --ice-pill-ring: color-mix(in srgb, var(--ice-primary) 30%, transparent);
+  --ice-overlay: rgb(0 0 0 / 50%);
   --ice-shadow: 0 0 0 .5px rgb(255 255 255 / 10%), 0 16px 40px rgb(0 0 0 / 50%), 0 2px 8px rgb(0 0 0 / 30%);
-  --ice-card-shadow: 0 0 0 .5px rgb(255 255 255 / 4%), 0 2px 10px -4px rgb(0 0 0 / 40%);
-  --ice-pill-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 0 0 .5px rgb(255 255 255 / 6%);
+  --ice-card-shadow: 0 0 0 .5px rgb(255 255 255 / 5%), 0 2px 10px -4px rgb(0 0 0 / 40%);
+  --ice-pill-shadow: 0 1px 2px rgb(0 0 0 / 36%), 0 0 0 .5px rgb(255 255 255 / 7%);
   --ice-dialog-bg: #1C1C1E;
   --ice-dialog-group: #2C2C2E;
-  --ice-dialog-rail: #2C2C2E;
-  --ice-dialog-line: #3A3A3C;
-  --ice-dialog-hover: #3A3A3C;
-  --ice-primary-text: color-mix(in srgb, var(--ice-primary) 86%, #FFFFFF);
-  --ice-success-text: color-mix(in srgb, var(--ice-success) 84%, #FFFFFF);
-  --ice-warning-text: color-mix(in srgb, var(--ice-warning) 84%, #FFFFFF);
-  --ice-error-text: color-mix(in srgb, var(--ice-error) 84%, #FFFFFF);
+  --ice-dialog-rail: #141416;
+  --ice-dialog-line: rgb(255 255 255 / 10%);
+  --ice-dialog-hover: rgb(118 118 128 / 18%);
+  --ice-switch-thumb: #FFFFFF;
+  --ice-switch-thumb-on: #FFFFFF;
 }
 
 :root[data-theme="obsidian-black"] {
-  --ice-button: #E5E5EA;
+  --ice-bg: #000000;
+  --ice-shell: #000000;
+  --ice-surface: #161618;
+  --ice-surface-2: #242426;
+  --ice-surface-elevated: #3A3A3C;
+  --ice-primary-soft: rgb(229 229 234 / 13%);
+  --ice-border: #3A3A3C;
+  --ice-border-subtle: #262629;
+  --ice-material: rgb(22 22 24 / 82%);
   --ice-button-text: #000000;
-  --ice-primary-text: #F5F5F7;
-  --ice-ring: rgb(229 229 234 / 26%);
+  --ice-button-hover: #FFFFFF;
+  --ice-switch-thumb-on: #000000;
+  --ice-dialog-bg: #141416;
+  --ice-dialog-group: #222225;
+  --ice-dialog-rail: #0B0B0C;
 }
 
 @media (prefers-reduced-motion: reduce) {

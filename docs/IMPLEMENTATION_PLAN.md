@@ -172,7 +172,7 @@ IceDesk/
 | :--- | :--- | :--- |
 | **初始化** | `bootstrap_state` | 返回 `{ store, appSettings, desktopSettings, runtimeStatus, isAdmin, platform }` |
 | **节点管理** | `save_server` / `delete_servers` / `clone_servers` / `move_servers_to_group` / `reorder_servers` / `deduplicate_servers` / `remove_invalid_servers` | 全部返回最新 `ServerStore` 或增量变更，持久化至 SQLite |
-| **活动连接** | `set_active_server(serverId)` / `reload_core()` / `stop_core()` | 生成 `runtime-config.yaml` → 校验 → 优先热重载或启动 Mihomo → 更新托盘与状态 |
+| **活动连接** | `set_active_server(serverId)` / `reload_core()` / `stop_core()` | 同组普通节点在规则模式下通过策略组接口直接切换。需要变更配置时生成并校验 YAML，再热重载或启动 Mihomo。 |
 | **分组与订阅** | `save_local_group` / `delete_local_group` / `save_subscription` / `delete_subscription` / `reorder_groups` / `update_subscriptions({ scope, viaProxy })` | 拉取订阅并保留 `manuallyAdded` 节点，推送更新进度 |
 | **导入导出** | `parse_import_preview({ kind, payload })` / `commit_import({ request, targetGroupId })` / `scan_screen_qr()` / `scan_image_qr(path)` / `export_share_urls(ids)` / `export_mihomo_yaml(serverId)` | 强制两阶段：**先预览，确认后再入库** |
 | **备份恢复** | `export_iceflow_backup(path)` / `import_iceflow_backup(path)` / `export_desktop_snapshot(path)` / `import_desktop_snapshot(path)` | 完整兼容 IceFlow v1 JSON 格式 |

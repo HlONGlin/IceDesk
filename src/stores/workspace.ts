@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Bootstrap, Connections, ImportPreview, LogEntry, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic } from '../types/ipc';
+import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic } from '../types/ipc';
 import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
 export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
@@ -11,7 +11,7 @@ export interface TestCell { outcome: 'running' | 'failed' | 'skipped'; speedMbps
 export type TestRow = Partial<Record<TestColumn, TestCell>>;
 type TestMeasurement = Partial<Pick<ServerProfile, 'latencyMs' | 'udpLatencyMs' | 'lastLatencyKind' | 'speedMbps' | 'exitIpInfo'>>;
 
-export function withTestMeasurements(store: ServerStore, measurements?: ReadonlyMap<string, TestMeasurement>): ServerStore {
+export function withTestMeasurements<T extends Pick<ServerStore, 'servers'>>(store: T, measurements?: ReadonlyMap<string, TestMeasurement>): T {
   if (!measurements?.size) return store;
   return { ...store, servers: store.servers.map(node => {
     const result = measurements.get(node.id);
@@ -23,6 +23,7 @@ interface Workspace {
   data?: Bootstrap;
   runtime?: RuntimeStatus;
   traffic?: Traffic;
+  trafficTotals?: NodeTraffic;
   logs: LogEntry[];
   connections?: Connections;
   test?: TestProgress;
@@ -39,6 +40,7 @@ interface Workspace {
   sort: GroupSort;
   selected: string[];
   anchor?: string;
+  startupNode?: string;
   tab: InspectorTab;
   modal?: Modal;
   imports: PendingImport[];
@@ -117,25 +119,27 @@ export const useWorkspace = create<Workspace>((set) => ({
   }),
   setData: (data, runtimeAtRequest) => set(current => ({
     data,
+    trafficTotals: undefined,
     runtime: runtimeAtRequest !== undefined && current.runtime !== (runtimeAtRequest ?? undefined)
       ? current.runtime ?? data.runtimeStatus
       : data.runtimeStatus,
     ...groupSelection(data.store, current),
+    ...(!current.data && { startupNode: data.store.selectedId ?? undefined }),
   })),
   setGroup: selectedGroupId => set(current => {
     if (!current.data || current.data.store.selectedGroupId === selectedGroupId) return current;
     const store = { ...current.data.store, selectedGroupId };
-    return { data: { ...current.data, store }, ...groupSelection(store, current) };
+    return { data: { ...current.data, store }, ...groupSelection(store, current), startupNode: undefined };
   }),
   setStore: store => set(current => {
     const group = groupSelection(store, current);
     if (group.group !== undefined || !current.selected.length) {
-      return { data: current.data && { ...current.data, store }, ...group };
+      return { data: current.data && { ...current.data, store }, trafficTotals: undefined, ...group };
     }
     const ids = new Set(store.servers.map(node => node.id));
-    return { data: current.data && { ...current.data, store }, selected: current.selected.filter(id => ids.has(id)) };
+    return { data: current.data && { ...current.data, store }, trafficTotals: undefined, selected: current.selected.filter(id => ids.has(id)) };
   }),
-  setSnapshot: snapshot => set(current => ({ data: current.data && { ...current.data, ...snapshot }, ...groupSelection(snapshot.store, current) })),
+  setSnapshot: snapshot => set(current => ({ data: current.data && { ...current.data, ...snapshot }, trafficTotals: undefined, ...groupSelection(snapshot.store, current) })),
   setDesktop: desktopSettings => set(({ data }) => ({ data: data && { ...data, desktopSettings } })),
   open: modal => set({ modal }),
   addImport: preview => set(state => ({ imports: state.imports.some(item => item.token === preview.token) ? state.imports : [...state.imports, preview] })),
@@ -147,7 +151,20 @@ export const useWorkspace = create<Workspace>((set) => ({
   },
 }));
 
-export function appendLogs(buffer: LogEntry[], logs: LogEntry[]) { return buffer.concat(logs).slice(-2000); }
+/**
+ * 优化版日志追加 - 使用更高效的数组操作
+ * 相比之前的 concat().slice()，减少临时数组创建和内存复制
+ *
+ * 注意：当需要更多精细控制时，可以升级为环形缓冲区
+ */
+export function appendLogs(buffer: LogEntry[], logs: LogEntry[]): LogEntry[] {
+  const combined = buffer.concat(logs);
+  // 只保留最后 2000 条，避免无限增长
+  if (combined.length > 2000) {
+    return combined.slice(combined.length - 2000);
+  }
+  return combined;
+}
 
 export async function attempt<T>(operation: () => Promise<T>, track = true): Promise<T | undefined> {
   if (track) useWorkspace.setState(state => ({ busy: state.busy + 1 }));

@@ -13,33 +13,64 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('lets a standard user disable saved TUN with the core stopped and no active node', async () => {
-  const runtime: RuntimeStatus = {
-    running: false, coreReady: false, coreVersion: null, activeServerId: null,
-    activeServerName: null, systemProxyMode: 'UNCHANGED', tunEnabled: false,
-    controllerPort: null, lastError: null,
-  };
+const stopped: RuntimeStatus = {
+  running: false, coreReady: false, coreVersion: null, activeServerId: null,
+  activeServerName: null, systemProxyMode: 'UNCHANGED', tunEnabled: false,
+  controllerPort: null, lastError: null,
+};
+const running: RuntimeStatus = { ...stopped, running: true, coreReady: true, activeServerId: 'one' };
+
+function renderStatus(runtime: RuntimeStatus, savedTun: boolean, isAdmin: boolean) {
   const data = {
-    store: { servers: [], subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL' },
+    store: { servers: [], subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL', selectedId: runtime.activeServerId },
     appSettings: { socksPort: 10808, socksEnabled: true },
-    desktopSettings: { tunEnabled: true, routingProfiles: [] },
-    runtimeStatus: runtime, isAdmin: false, wintunReady: false, platform: 'windows', version: 'test',
+    desktopSettings: { tunEnabled: savedTun, routingProfiles: [] },
+    runtimeStatus: runtime, isAdmin, wintunReady: false, platform: 'windows', version: 'test',
   } as unknown as Bootstrap;
-  const setTun = vi.spyOn(desktop, 'setTun').mockResolvedValue(runtime);
-  const restart = vi.spyOn(desktop, 'restartElevated');
   useWorkspace.getState().setData(data);
   function ConnectedStatusBar() {
     return <StatusBar data={useWorkspace(state => state.data)!} />;
   }
   render(<ConnectedStatusBar />);
+  return screen.getByRole<HTMLButtonElement>('switch', { name: 'TUN' });
+}
 
-  const toggle = screen.getByRole<HTMLButtonElement>('switch', { name: 'TUN' });
-  expect(toggle.getAttribute('aria-checked')).toBe('true');
-  expect(toggle.disabled).toBe(false);
-  fireEvent.click(toggle);
+it('shows TUN as off after startup fails and lets a standard user clear the saved setting', async () => {
+  const setTun = vi.spyOn(desktop, 'setTun').mockResolvedValue(stopped);
+  const restart = vi.spyOn(desktop, 'restartElevated');
+  const toggle = renderStatus({ ...stopped, lastError: 'TunStartupTimeout' }, true, false);
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  expect(toggle.disabled).toBe(true);
+  fireEvent.keyDown(screen.getByRole('button', { name: 'TUN' }), { key: 'Enter' });
+  fireEvent.click(await screen.findByRole('menuitem', { name: '关闭已保存的 TUN 设置' }));
 
   expect(setTun).toHaveBeenCalledExactlyOnceWith(false);
-  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
-  expect(toggle.disabled).toBe(true);
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'TUN' })).toBeNull());
   expect(restart).not.toHaveBeenCalled();
+});
+
+it('uses the backend result to enable TUN even when bootstrap reports no elevation or Wintun', async () => {
+  const setTun = vi.spyOn(desktop, 'setTun').mockResolvedValue({ ...running, tunEnabled: true });
+  const restart = vi.spyOn(desktop, 'restartElevated');
+  const toggle = renderStatus(running, true, false);
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(toggle);
+
+  expect(setTun).toHaveBeenCalledExactlyOnceWith(true);
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+  expect(useWorkspace.getState().modal).toBeUndefined();
+  expect(restart).not.toHaveBeenCalled();
+});
+
+it('requests Windows elevation when the backend reports it is needed', async () => {
+  vi.spyOn(desktop, 'setTun').mockRejectedValue('TunNeedsElevation');
+  const restart = vi.spyOn(desktop, 'restartElevated').mockResolvedValue(undefined);
+  const toggle = renderStatus(running, false, true);
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(useWorkspace.getState().modal?.name).toBe('confirm'));
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  expect(restart).not.toHaveBeenCalled();
+  await useWorkspace.getState().modal?.confirm?.();
+  expect(restart).toHaveBeenCalledExactlyOnceWith(true);
 });

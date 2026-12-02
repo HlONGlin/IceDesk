@@ -56,9 +56,9 @@ pub enum Language {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum LayoutMode {
     #[serde(rename = "HORIZONTAL")]
-    #[default]
     Horizontal,
     #[serde(rename = "VERTICAL")]
+    #[default]
     Vertical,
     #[serde(rename = "LIST_ONLY")]
     ListOnly,

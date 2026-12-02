@@ -3,12 +3,14 @@ import type { GroupSort, LatencyKind, Protocol, ServerProfile, ServerStore } fro
 export const protocols: Protocol[] = ['VMESS', 'VLESS', 'TROJAN', 'SHADOWSOCKS', 'HYSTERIA', 'HYSTERIA2', 'TUIC', 'WIREGUARD', 'SHADOWSOCKSR', 'HTTP', 'SOCKS', 'MIERU', 'ANYTLS', 'SUDOKU'];
 export const protocolLabels: Record<Protocol, string> = { VMESS: 'VMess', VLESS: 'VLESS', TROJAN: 'Trojan', SHADOWSOCKS: 'SS', HYSTERIA: 'Hysteria', HYSTERIA2: 'Hysteria2', TUIC: 'TUIC', WIREGUARD: 'WireGuard', SHADOWSOCKSR: 'SSR', HTTP: 'HTTP', SOCKS: 'SOCKS5', MIERU: 'Mieru', ANYTLS: 'AnyTLS', SUDOKU: 'Sudoku' };
 
-export function groupsInOrder(store: ServerStore) {
+export function groupsInOrder(store: Pick<ServerStore, 'localGroups' | 'subscriptions' | 'groupOrder'>) {
   const groups = [...store.localGroups.map(item => ({ ...item, subscription: false as const })), ...store.subscriptions.map(item => ({ ...item, subscription: true as const }))];
   const order = new Map(store.groupOrder.map((id, index) => [id, index]));
   return groups.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
 }
-export function groupNames(store: ServerStore) { return new Map([...store.localGroups, ...store.subscriptions].map(item => [item.id, item.name])); }
+type ProfileLists = Pick<ServerStore, 'localGroups' | 'subscriptions' | 'servers'>;
+
+export function groupNames(store: Omit<ProfileLists, 'servers'>) { return new Map([...store.localGroups, ...store.subscriptions].map(item => [item.id, item.name])); }
 export function groupId(node: ServerProfile) { return node.subscriptionId ?? node.groupId ?? ''; }
 export function showProtocol(node: ServerProfile) { return node.composition?.kind ?? (node.customRawYaml ? 'YAML' : protocolLabels[node.protocol]); }
 export function latencyOrder(value: number | null | undefined) { return value == null ? Number.MAX_SAFE_INTEGER : value < 0 ? Number.MAX_SAFE_INTEGER - 1 : value; }
@@ -23,7 +25,7 @@ export function profileLatencyOrder(node: ServerProfile) {
 
 const compareNames = new Intl.Collator(undefined, { numeric: true }).compare;
 
-export function visibleProfiles(store: ServerStore, group: string, search: string, sort: GroupSort) {
+export function visibleProfiles(store: ProfileLists, group: string, search: string, sort: GroupSort) {
   const term = search.trim().toLocaleLowerCase();
   if (!group && !term && sort === 'ORIGINAL') return store.servers;
   const names = term ? groupNames(store) : undefined;

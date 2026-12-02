@@ -14,6 +14,10 @@ export default i18n;
 
 export function errorMessage(message: string, t: TFunction) {
   if (message === 'TunNeedsElevation') return t('tunPermissionRequired');
+  if (message === 'TunApplyFailed') return t('tunApplyFailed');
+  if (message === 'TunStartupTimeout') return t('tunStartupTimeout');
+  if (message === 'Mihomo did not start successfully') return t('coreStartFailed');
+  if (message === 'The operation was cancelled') return t('operationCancelled');
   if (message === 'An architecture-matched Wintun DLL is required') return t('tundll');
   if (message === 'No Mihomo executable was found') return t('mihomoMissing');
   if (message === 'NeedElevation') return t('permissionRequired');

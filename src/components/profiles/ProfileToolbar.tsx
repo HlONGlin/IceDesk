@@ -1,15 +1,14 @@
 import { ChevronsLeftRight, Columns3, Gauge, ListOrdered, Search, X, Zap } from 'lucide-react';
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { changeWorkspace } from '../../lib/workspaceActions';
 import { columnIds, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
 import { attempt, useWorkspace, withTestMeasurements } from '../../stores/workspace';
-import type { Bootstrap } from '../../types/ipc';
-import type { GroupSort } from '../../types/models';
+import type { GroupSort, ServerStore } from '../../types/models';
 import { Button, IconButton, Menu } from '../ui';
 import { runTest, testActions } from './profileActions';
 
-export default function ProfileToolbar({ data, onFit }: { data: Bootstrap; onFit: () => void }) {
+export default memo(function ProfileToolbar({ store, columns, onFit }: { store: Pick<ServerStore, 'servers' | 'localGroups' | 'subscriptions'>; columns: string[]; onFit: () => void }) {
   const { t } = useTranslation();
   const search = useWorkspace(state => state.search);
   const sort = useWorkspace(state => state.sort);
@@ -18,8 +17,8 @@ export default function ProfileToolbar({ data, onFit }: { data: Bootstrap; onFit
   const testBusy = useWorkspace(state => state.testBusy || Boolean(state.test && !state.test.done));
   const sortMeasurements = useWorkspace(state => state.sort === 'LATENCY' ? state.testMeasurements : undefined);
   const coreReady = useWorkspace(state => state.runtime?.coreReady);
-  const visible = visibleProfileColumns(data.desktopSettings.visibleColumns);
-  const ids = useMemo(() => visibleProfiles(withTestMeasurements(data.store, sortMeasurements), group, search, sort).map(node => node.id), [data.store, group, search, sort, sortMeasurements]);
+  const visible = visibleProfileColumns(columns);
+  const ids = useMemo(() => visibleProfiles(withTestMeasurements(store, sortMeasurements), group, search, sort).map(node => node.id), [store, group, search, sort, sortMeasurements]);
   const selection = useMemo(() => {
     const inView = new Set(ids);
     return selected.filter(id => inView.has(id));
@@ -33,4 +32,4 @@ export default function ProfileToolbar({ data, onFit }: { data: Bootstrap; onFit
       <IconButton label={t('testAllCombined')} disabled={disabled} onClick={() => void runTest('combined', ids)}><Gauge size={16} /></IconButton>
       <Menu className="compact-menu" label={t('nodeTests')} actions={testActions(t, selection, ids)} />
     </div></div>;
-}
+});

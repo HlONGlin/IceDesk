@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { desktop } from '../lib/tauri';
 import { changeCore, clipboardImport, screenImport } from '../lib/workspaceActions';
 import { attempt, useWorkspace } from '../stores/workspace';
-import { cancelTest, profileActions } from '../components/profiles/profileActions';
+import { activateProfile, cancelTest, profileActions } from '../components/profiles/profileActions';
 
 export function keyboardAction(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>, tableFocused: boolean) {
   if (event.altKey) return undefined;
@@ -34,6 +34,7 @@ export function useKeyboardShortcuts() {
       if (action === 'screen') { void attempt(screenImport); return; }
       if (action === 'options') { state.open({ name: 'options' }); return; }
       if (action === 'reload') { if (state.data.store.selectedId && state.runtime?.coreReady) void changeCore('reload', desktop.reload); return; }
+      if (action === 'Enter') { if (!event.repeat) void activateProfile(state.selected[0]); return; }
       const list = profileActions(t, state.selected);
       const item = list.flatMap(item => item.children ?? [item]).find(item => item.shortcut === action);
       if (item && !item.disabled) item.run?.();

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Stdio,
@@ -7,14 +7,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{broadcast, Mutex, RwLock},
+    sync::{broadcast, oneshot, Mutex, RwLock},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    api::Controller,
+    api::{Controller, TUN_APPLY_TIMEOUT},
     config_builder,
     streams::{self, Redactor, StreamEvent},
 };
@@ -57,13 +58,40 @@ pub struct CoreManager {
     state: Mutex<CoreState>,
     events: broadcast::Sender<StreamEvent>,
     show_connections: Arc<AtomicBool>,
+    traffic: std::sync::RwLock<Option<TrafficContext>>,
+}
+
+#[derive(Clone)]
+pub struct TrafficContext {
+    pub port: u16,
+    pub active_id: Option<String>,
+    pub owners: Arc<config_builder::ProxyOwners>,
 }
 
 #[derive(Default)]
 struct CoreState {
     active: Option<Active>,
     status: RuntimeStatus,
-    owners: Arc<config_builder::ProxyOwners>,
+}
+
+impl CoreState {
+    async fn stop(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            active.cancel.cancel();
+            if self.status.tun_enabled && matches!(active.child.try_wait(), Ok(None)) {
+                // Let Mihomo remove routes and close Wintun before terminating the process.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    active.controller.patch_tun(false),
+                )
+                .await;
+            }
+            stop_child(&mut active.child).await;
+        }
+        self.status.running = false;
+        self.status.tun_enabled = false;
+        self.status.controller_port = None;
+    }
 }
 
 struct Active {
@@ -79,6 +107,18 @@ struct Active {
     redactor: Arc<RwLock<Redactor>>,
     inbound_ports: HashSet<u16>,
     managed_geo: bool,
+    selector_targets: HashMap<String, String>,
+    live_selection: Option<String>,
+}
+
+impl Active {
+    async fn restore_config(&self, uses_tun: bool) -> Result<()> {
+        self.controller.reload(&self.config.0, uses_tun).await?;
+        if let Some(name) = &self.live_selection {
+            self.controller.select_proxy("PROXY", name).await?;
+        }
+        Ok(())
+    }
 }
 
 struct ConfigFile(PathBuf);
@@ -116,6 +156,7 @@ impl CoreManager {
             events,
             state: Mutex::default(),
             show_connections: Arc::new(AtomicBool::new(false)),
+            traffic: std::sync::RwLock::default(),
         })
     }
 
@@ -198,9 +239,7 @@ impl CoreManager {
 
     pub async fn record_startup_error(&self, error: String) {
         let mut state = self.state.lock().await;
-        if !state.status.running {
-            state.status.last_error = Some(error.clone());
-        }
+        state.status.last_error = Some(error.clone());
         self.log("error", error);
     }
 
@@ -259,7 +298,11 @@ impl CoreManager {
         } else {
             (free_port()?, secret()?)
         };
-        let (config, owners) = config_builder::build_with_owners(snapshot, port, &secret)?;
+        let config_builder::RuntimeConfig {
+            config,
+            owners,
+            selector_targets,
+        } = config_builder::compile(snapshot, port, &secret)?;
         let managed_geo = config["mode"] == "rule"
             && config["geodata-mode"] == true
             && config["geo-auto-update"] != true
@@ -299,12 +342,31 @@ impl CoreManager {
         }
         // Once configuration is applied, finish the transaction and keep the active state in sync.
         let mut reloaded = false;
+        let previous_tun = state.status.tun_enabled;
+        let next_tun = snapshot.desktop_settings.tun_enabled;
         if let Some(active) = state
             .active
             .as_mut()
             .filter(|active| active.executable == executable)
         {
-            if active.controller.reload(&new_file.0).await.is_ok() {
+            let uses_tun = previous_tun || next_tun;
+            if active
+                .controller
+                .reload(&new_file.0, uses_tun)
+                .await
+                .is_ok()
+            {
+                // Mihomo can accept a configuration even if opening the TUN adapter fails.
+                if uses_tun {
+                    if let Err(error) = active.controller.verify_tun(next_tun).await {
+                        if active.restore_config(uses_tun).await.is_err()
+                            || active.controller.verify_tun(previous_tun).await.is_err()
+                        {
+                            state.stop().await;
+                        }
+                        return Err(error);
+                    }
+                }
                 *active.redactor.write().await = Redactor::from_config(&config);
                 active.config = new_file;
                 active.inbound_ports = desired_ports;
@@ -315,7 +377,7 @@ impl CoreManager {
                 let secret = self::secret()?;
                 let config = config_builder::build(snapshot, port, &secret)?;
                 let fallback_file = write_config(&self.directory, &config)?;
-                terminate(state.active.take()).await;
+                state.stop().await;
                 new_active(
                     self,
                     &mut state,
@@ -328,7 +390,7 @@ impl CoreManager {
                 .await?;
             }
         } else {
-            terminate(state.active.take()).await;
+            state.stop().await;
             new_active(self, &mut state, executable, new_file, config, port, secret).await?;
         }
         let server = snapshot
@@ -338,12 +400,22 @@ impl CoreManager {
             .and_then(|id| snapshot.store.servers.iter().find(|node| &node.id == id));
         state.status.active_server_id = server.map(|node| node.id.clone());
         state.status.active_server_name = server.map(|node| node.name.clone());
-        state.status.tun_enabled = snapshot.desktop_settings.tun_enabled;
+        state.status.tun_enabled = next_tun;
         state.status.last_error = None;
         if let Some(active) = state.active.as_mut() {
             active.managed_geo = managed_geo;
+            active.selector_targets = selector_targets;
+            active.live_selection = None;
         }
-        state.owners = Arc::new(owners);
+        if let Some(port) = state.status.controller_port {
+            if let Ok(mut traffic) = self.traffic.write() {
+                *traffic = Some(TrafficContext {
+                    port,
+                    active_id: state.status.active_server_id.clone(),
+                    owners: Arc::new(owners),
+                });
+            }
+        }
         self.log(
             "info",
             if reloaded {
@@ -354,6 +426,117 @@ impl CoreManager {
             .into(),
         );
         Ok(state.status.clone())
+    }
+
+    pub async fn switch_server(
+        &self,
+        id: &str,
+        name: &str,
+        tun_enabled: bool,
+        proxy_mode: SystemProxyMode,
+    ) -> Result<Option<RuntimeStatus>> {
+        let mut state = self.state.lock().await;
+        if state.status.tun_enabled != tun_enabled
+            || (matches!(proxy_mode, SystemProxyMode::Auto | SystemProxyMode::Pac)
+                && state.status.system_proxy_mode != proxy_mode)
+        {
+            return Ok(None);
+        }
+        let Some(active) = state.active.as_mut() else {
+            return Ok(None);
+        };
+        let Some(target) = active.selector_targets.get(id) else {
+            return Ok(None);
+        };
+        if !matches!(active.child.try_wait(), Ok(None)) {
+            return Ok(None);
+        }
+        active.controller.select_proxy("PROXY", target).await?;
+        active.live_selection = Some(target.clone());
+        state.status.active_server_id = Some(id.into());
+        state.status.active_server_name = Some(name.into());
+        state.status.last_error = None;
+        if let Ok(mut traffic) = self.traffic.write() {
+            if let Some(traffic) = traffic.as_mut() {
+                traffic.active_id = state.status.active_server_id.clone();
+            }
+        }
+        Ok(Some(state.status.clone()))
+    }
+
+    pub async fn set_routing_mode(&self, mode: crate::models::RoutingMode) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let active = state.active.as_mut().ok_or(Error::CoreUnavailable)?;
+        // An explicit mode change can override the routing mode in the saved configuration.
+        active.selector_targets.clear();
+        active
+            .controller
+            .change(
+                reqwest::Method::PATCH,
+                &["configs"],
+                &[],
+                Some(&serde_json::json!({"mode": config_builder::mode_text(mode)})),
+            )
+            .await
+    }
+
+    pub async fn switch_tun(
+        &self,
+        enabled: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<RuntimeStatus>> {
+        let mut state = cancel
+            .run_until_cancelled(self.state.lock())
+            .await
+            .ok_or(Error::Cancelled)?;
+        let previous = state.status.tun_enabled;
+        let Some(active) = state.active.as_mut() else {
+            return Ok(None);
+        };
+        if !matches!(active.child.try_wait(), Ok(None)) {
+            state.stop().await;
+            return Ok(None);
+        }
+        if previous == enabled {
+            return Ok(Some(state.status.clone()));
+        }
+
+        // Keep the rollback file consistent with the running core after a successful PATCH.
+        let file = std::fs::File::open(&active.config.0)?;
+        let mut config: Value = serde_yaml_ng::from_reader(std::io::BufReader::new(file))
+            .map_err(|_| Error::InvalidYaml)?;
+        config["tun"]["enable"] = Value::Bool(enabled);
+        let new_file = write_config(&self.directory, &config)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let started = Instant::now();
+        match active.controller.patch_tun(enabled).await {
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                // A lost response leaves the change in flight. Stop before restoring the prior mode.
+                state.stop().await;
+                return Err(error);
+            }
+            Ok(true) => {}
+        }
+        if let Err(error) = active.controller.verify_tun(enabled).await {
+            if active.controller.verify_tun(previous).await.is_err() {
+                state.stop().await;
+            }
+            return Err(error);
+        }
+        active.config = new_file;
+        state.status.tun_enabled = enabled;
+        state.status.last_error = None;
+        self.log(
+            "info",
+            format!(
+                "Mihomo TUN enabled={enabled} in {} ms",
+                started.elapsed().as_millis()
+            ),
+        );
+        Ok(Some(state.status.clone()))
     }
 
     pub async fn controller(&self) -> Result<Controller> {
@@ -376,16 +559,18 @@ impl CoreManager {
             .map(|active| active.controller.clone())
     }
 
-    pub async fn proxy_owners(&self) -> Arc<config_builder::ProxyOwners> {
-        self.state.lock().await.owners.clone()
+    pub fn traffic_context(&self, port: u16) -> Option<TrafficContext> {
+        self.traffic
+            .read()
+            .ok()?
+            .as_ref()
+            .filter(|context| context.port == port)
+            .cloned()
     }
 
     pub async fn stop(&self) -> RuntimeStatus {
         let mut state = self.state.lock().await;
-        terminate(state.active.take()).await;
-        state.status.running = false;
-        state.status.tun_enabled = false;
-        state.status.controller_port = None;
+        state.stop().await;
         state.status.clone()
     }
 }
@@ -420,9 +605,32 @@ async fn new_active(
     state.status.tun_enabled = false;
     state.status.controller_port = None;
     let controller = Controller::new(port, secret.clone())?;
-    let mut child = command(&executable, &manager.directory, &config_file.0).spawn()?;
+    let mut command = command(&executable, &manager.directory, &config_file.0);
+    if config["tun"]["enable"] == true {
+        command.stdout(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
     #[cfg(windows)]
     let job = Job::attach(&child)?;
+    let redactor = Arc::new(RwLock::new(Redactor::from_config(&config)));
+    let tun_failure = child.stdout.take().map(|stdout| {
+        let (sender, receiver) = oneshot::channel();
+        let mut sender = Some(sender);
+        let redactor = redactor.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                // Startup errors can occur before the logs WebSocket is connected.
+                if line.contains("level=error") && line.contains("msg=\"Start TUN listening error:")
+                {
+                    if let Some(sender) = sender.take() {
+                        let _ = sender.send(redactor.read().await.redact(&line));
+                    }
+                }
+            }
+        });
+        receiver
+    });
     let ready = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
@@ -434,12 +642,47 @@ async fn new_active(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .map_err(|_| Error::CoreStartFailed)??;
+    .await;
+    let version = match ready {
+        Ok(Ok(version)) => version,
+        _ => {
+            stop_child(&mut child).await;
+            return Err(Error::CoreStartFailed);
+        }
+    };
+    if let Some(tun_failure) = tun_failure {
+        let started = Instant::now();
+        let result = tokio::select! {
+            result = wait_for_tun(&controller) => result,
+            _ = child.wait() => Err(Error::CoreStartFailed),
+            failure = async {
+                match tun_failure.await {
+                    Ok(failure) => failure,
+                    Err(_) => std::future::pending().await,
+                }
+            } => {
+                let _ = manager.events.send(StreamEvent::Log(vec![streams::log_entry(
+                    "error", "mihomo", failure,
+                )]));
+                Err(Error::TunApplyFailed)
+            }
+        };
+        if let Err(error) = result {
+            stop_child(&mut child).await;
+            return Err(error);
+        }
+        manager.log(
+            "info",
+            format!(
+                "Mihomo TUN ready in {} ms after controller startup",
+                started.elapsed().as_millis()
+            ),
+        );
+    }
     let cancel = CancellationToken::new();
-    let redactor = Arc::new(RwLock::new(Redactor::from_config(&config)));
     streams::start(
         controller.clone(),
+        port,
         cancel.clone(),
         manager.events.clone(),
         redactor.clone(),
@@ -458,20 +701,30 @@ async fn new_active(
         cancel,
         redactor,
         inbound_ports: inbound_ports(&config),
+        selector_targets: HashMap::new(),
+        live_selection: None,
     });
     state.status.running = true;
     state.status.core_ready = true;
-    state.status.core_version = Some(ready);
+    state.status.core_version = Some(version);
     state.status.controller_port = Some(port);
     Ok(())
 }
 
-async fn terminate(active: Option<Active>) {
-    if let Some(mut active) = active {
-        active.cancel.cancel();
-        let _ = active.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), active.child.wait()).await;
-    }
+async fn wait_for_tun(controller: &Controller) -> Result<()> {
+    // /version can respond before Mihomo finishes applying the TUN configuration.
+    tokio::time::timeout(TUN_APPLY_TIMEOUT, async {
+        while controller.verify_tun(true).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::TunStartupTimeout)
+}
+
+async fn stop_child(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
 pub fn free_port() -> Result<u16> {
@@ -574,7 +827,45 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tun_readiness_retries_until_the_adapter_is_enabled() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let controller =
+            Controller::new(listener.local_addr().unwrap().port(), secret().unwrap()).unwrap();
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("503 Service Unavailable", ""),
+                ("200 OK", r#"{"tun":{"enable":false}}"#),
+                ("200 OK", r#"{"tun":{"enable":true}}"#),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                socket.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with("GET /configs "));
+                loop {
+                    let mut header = String::new();
+                    if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), wait_for_tun(&controller))
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires a downloaded official Mihomo binary and Geo assets"]
@@ -663,9 +954,17 @@ mod tests {
         let core = CoreManager::new(directory.path().into(), resources).unwrap();
         let mut snapshot = Snapshot::default();
         let first = crate::parser::share_links::parse("socks5://127.0.0.1:4567#Test").unwrap();
+        let second = crate::parser::share_links::parse("socks5://127.0.0.1:4568#Next").unwrap();
         snapshot.app_settings.socks_port = free_port().unwrap();
         snapshot.store.selected_id = Some(first.id.clone());
-        snapshot.store.servers.push(first);
+        snapshot
+            .store
+            .servers
+            .extend([first.clone(), second.clone()]);
+        snapshot.store.servers.extend((4600..4798).map(|port| {
+            crate::parser::share_links::parse(&format!("socks5://127.0.0.1:{port}#Fixture-{port}"))
+                .unwrap()
+        }));
         let occupied =
             TcpListener::bind((Ipv4Addr::LOCALHOST, snapshot.app_settings.socks_port)).unwrap();
         assert!(
@@ -682,6 +981,69 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        let api = core.controller().await.unwrap();
+        let before_config = core
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .config
+            .0
+            .clone();
+        let started_at = Instant::now();
+        let switched = core
+            .switch_server(&second.id, &second.name, false, SystemProxyMode::Unchanged)
+            .await
+            .unwrap()
+            .unwrap();
+        let switch_time = started_at.elapsed();
+        assert_eq!(
+            switched.active_server_id.as_deref(),
+            Some(second.id.as_str())
+        );
+        assert_eq!(switched.controller_port, started.controller_port);
+        let group: Value = api.json(&["proxies", "PROXY"], &[]).await.unwrap();
+        assert!(group["now"].as_str().unwrap().starts_with("Next"));
+        assert_eq!(
+            core.state.lock().await.active.as_ref().unwrap().config.0,
+            before_config
+        );
+
+        // A failed TUN reload restores the live selection along with the previous file.
+        snapshot.desktop_settings.tun_enabled = true;
+        snapshot.desktop_settings.tun_dns_hijack = vec!["invalid-address:53".into()];
+        assert!(matches!(
+            core.start(&snapshot).await,
+            Err(Error::TunApplyFailed)
+        ));
+        let restored: Value = api.json(&["proxies", "PROXY"], &[]).await.unwrap();
+        assert_eq!(restored["now"], group["now"]);
+        snapshot.desktop_settings.tun_enabled = false;
+        snapshot.desktop_settings.tun_dns_hijack = Vec::new();
+
+        core.set_routing_mode(crate::models::RoutingMode::Global)
+            .await
+            .unwrap();
+        assert!(core
+            .switch_server(&first.id, &first.name, false, SystemProxyMode::Unchanged)
+            .await
+            .unwrap()
+            .is_none());
+        snapshot.store.selected_id = Some(second.id.clone());
+        let started_at = Instant::now();
+        core.start(&snapshot).await.unwrap();
+        eprintln!(
+            "200 nodes: selector {switch_time:?}, validated reload {:?}",
+            started_at.elapsed()
+        );
+        assert!(core
+            .switch_server(&first.id, &first.name, false, SystemProxyMode::Unchanged)
+            .await
+            .unwrap()
+            .is_some());
+
         snapshot.desktop_settings.active_routing_profile_id = "direct".into();
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -689,7 +1051,6 @@ mod tests {
             core.start_cancellable(&snapshot, &cancel).await,
             Err(Error::Cancelled)
         ));
-        let api = core.controller().await.unwrap();
         let config: Value = api.json(&["configs"], &[]).await.unwrap();
         assert_eq!(config["mode"], "rule");
         let reloaded = core.start(&snapshot).await.unwrap();
@@ -698,5 +1059,72 @@ mod tests {
         assert_eq!(config["mode"], "direct");
         assert!(!core.stop().await.running);
         assert!(api.version().await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the bundled Mihomo"]
+    async fn real_mihomo_rejected_tun_preserves_the_running_core() {
+        let directory = tempfile::tempdir().unwrap();
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let core = CoreManager::new(directory.path().into(), assets).unwrap();
+        let mut snapshot = Snapshot::default();
+        let node = crate::parser::share_links::parse("socks5://127.0.0.1:4567#Test").unwrap();
+        snapshot.app_settings.socks_port = free_port().unwrap();
+        snapshot.store.selected_id = Some(node.id.clone());
+        snapshot.store.servers.push(node);
+        snapshot.desktop_settings.active_routing_profile_id = "direct".into();
+        snapshot.desktop_settings.tun_auto_route = false;
+        snapshot.desktop_settings.tun_strict_route = false;
+
+        let previous = core.start(&snapshot).await.unwrap();
+        snapshot.desktop_settings.tun_enabled = true;
+        // Listener initialization rejects this before touching a real network adapter.
+        snapshot.desktop_settings.tun_dns_hijack = vec!["invalid-address:53".into()];
+        assert!(matches!(
+            core.start(&snapshot).await,
+            Err(Error::TunApplyFailed)
+        ));
+        assert_eq!(core.status(None).await, previous);
+        core.controller()
+            .await
+            .unwrap()
+            .verify_tun(false)
+            .await
+            .unwrap();
+
+        snapshot.desktop_settings.tun_enabled = false;
+        let before_patch = core.start(&snapshot).await.unwrap();
+        let controller = core.controller().await.unwrap();
+        controller
+            .change(
+                reqwest::Method::PATCH,
+                &["configs"],
+                &[],
+                Some(&serde_json::json!({"mode": "global"})),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            core.switch_tun(true, &CancellationToken::new()).await,
+            Err(Error::TunApplyFailed)
+        ));
+        // A TUN-only toggle preserves live changes made to the current core.
+        assert_eq!(core.status(None).await, before_patch);
+        let config: Value = controller.json(&["configs"], &[]).await.unwrap();
+        assert_eq!(config["mode"], "global");
+        assert_eq!(config["tun"]["enable"], false);
+        core.stop().await;
+
+        snapshot.desktop_settings.tun_enabled = true;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(15), core.start(&snapshot)).await,
+            Ok(Err(Error::TunApplyFailed))
+        ));
+        assert!(!core.status(None).await.running);
+        snapshot.desktop_settings.tun_enabled = false;
+        let recovered = core.start(&snapshot).await.unwrap();
+        assert!(recovered.running);
+        assert!(!recovered.tun_enabled);
+        core.stop().await;
     }
 }

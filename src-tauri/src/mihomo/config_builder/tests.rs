@@ -147,7 +147,7 @@ fn names_proxy_owners_and_emits_configured_subscription_policy() {
     };
     snapshot.store.servers.push(second);
     snapshot.store.subscriptions.push(subscription);
-    let (config, owners) = build_with_owners(&snapshot, 22022, "secret").unwrap();
+    let RuntimeConfig { config, owners, .. } = compile(&snapshot, 22022, "secret").unwrap();
     assert_eq!(config["proxy-groups"][1]["strategy"], "sticky-sessions");
     for (index, node) in config["proxies"].as_array().unwrap().iter().enumerate() {
         assert_eq!(

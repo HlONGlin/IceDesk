@@ -19,6 +19,7 @@ export interface ImportRequest { token: string; importRaw: boolean }
 export interface V2raynPreview { token: string; nodes: number; subscriptions: number; localGroups: number; duplicates: number; skipped: number }
 export interface LogEntry { timestamp: string; level: string; source: 'app' | 'mihomo'; message: string }
 export interface Traffic { proxyUp: number; proxyDown: number; directUp: number; directDown: number; sessionUp: number; sessionDown: number }
+export type NodeTraffic = Record<string, { uploadBytes: number; downloadBytes: number; todayUploadBytes: number; todayDownloadBytes: number }>;
 export interface ClashProxy { name: string; type: string; now?: string; all?: string[]; alive: boolean; history: { time: string; delay: number }[] }
 export interface ClashConnection { id: string; metadata: { host?: string; destinationIP?: string; destinationPort?: string; network: string; type: string; process?: string; processPath?: string; sourceIP?: string }; upload: number; download: number; start: string; chains: string[]; rule: string; rulePayload: string }
 export interface Connections { uploadTotal: number; downloadTotal: number; connections: ClashConnection[] | null }
@@ -58,6 +59,7 @@ export interface Events {
   'import://deeplink': null;
   'tray://choose-node': null;
   'data://changed': null;
+  'server://activated': RuntimeStatus;
   'group://selected': string | null;
   'workspace://changed': DesktopSettings;
   'app://toast': Toast;

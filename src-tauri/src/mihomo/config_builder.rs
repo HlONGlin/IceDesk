@@ -16,6 +16,12 @@ pub type Object = Map<String, Value>;
 pub type TestNodes = HashMap<String, u16>;
 pub type ProxyOwners = HashMap<String, String>;
 
+pub struct RuntimeConfig {
+    pub config: Value,
+    pub owners: ProxyOwners,
+    pub selector_targets: HashMap<String, String>,
+}
+
 pub fn test_config(
     snapshot: &Snapshot,
     nodes: &[(&str, u16)],
@@ -72,14 +78,10 @@ pub fn check_settings(app: &AppSettings, desktop: &DesktopSettings) -> Result<()
 }
 
 pub fn build(snapshot: &Snapshot, port: u16, secret: &str) -> Result<Value> {
-    build_with_owners(snapshot, port, secret).map(|(config, _)| config)
+    compile(snapshot, port, secret).map(|runtime| runtime.config)
 }
 
-pub fn build_with_owners(
-    snapshot: &Snapshot,
-    port: u16,
-    secret: &str,
-) -> Result<(Value, ProxyOwners)> {
+pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeConfig> {
     let active = snapshot
         .store
         .selected_id
@@ -114,7 +116,11 @@ pub fn build_with_owners(
             }
             check_dialers(proxies)?;
         }
-        return Ok((Value::Object(raw), ProxyOwners::new()));
+        return Ok(RuntimeConfig {
+            config: Value::Object(raw),
+            owners: ProxyOwners::new(),
+            selector_targets: HashMap::new(),
+        });
     }
     let mut compiler = Compiler::new(&snapshot.store);
     let active_name = compiler.node(&active.id, None, &mut Vec::new())?;
@@ -128,6 +134,16 @@ pub fn build_with_owners(
     } else {
         active_name
     };
+    let fast_selection = mode == RoutingMode::Rule
+        && !desktop.config_override_yaml_enabled
+        && front.is_none()
+        && landing.is_none()
+        && active.composition.is_none();
+    let mut selector_targets = HashMap::new();
+    if fast_selection {
+        selector_targets.insert(active.id.clone(), active_name.clone());
+    }
+    let mut candidate_names = HashSet::from([active_name.clone()]);
     let mut candidates = vec![active_name];
     let group = active
         .subscription_id
@@ -141,8 +157,14 @@ pub fn build_with_owners(
         // A malformed inactive profile needs repair when explicitly selected. Keep it out of PROXY.
         let checkpoint = (compiler.proxies.len(), compiler.groups.len());
         match compiler.node(&other.id, None, &mut Vec::new()) {
-            Ok(outbound) if !candidates.contains(&outbound) => candidates.push(outbound),
-            Ok(_) => {}
+            Ok(outbound) => {
+                if fast_selection && other.composition.is_none() {
+                    selector_targets.insert(other.id.clone(), outbound.clone());
+                }
+                if candidate_names.insert(outbound.clone()) {
+                    candidates.push(outbound);
+                }
+            }
             Err(_) => compiler.rollback(checkpoint),
         }
     }
@@ -236,7 +258,11 @@ pub fn build_with_owners(
         .into_iter()
         .map(|((id, _), name)| (name, id))
         .collect();
-    Ok((Value::Object(runtime), owners))
+    Ok(RuntimeConfig {
+        config: Value::Object(runtime),
+        owners,
+        selector_targets,
+    })
 }
 
 pub(super) fn geo_urls(mirror: &str) -> Value {

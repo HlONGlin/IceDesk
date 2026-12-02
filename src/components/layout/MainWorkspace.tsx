@@ -8,7 +8,7 @@ import ProfileToolbar from '../profiles/ProfileToolbar';
 import ProfileTable from '../profiles/ProfileTable';
 import BulkTestOverlay from '../profiles/BulkTestOverlay';
 import InspectorPanel from '../inspector/InspectorPanel';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export default function MainWorkspace({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
@@ -18,12 +18,15 @@ export default function MainWorkspace({ data }: { data: Bootstrap }) {
   const defaultRatio = desk[ratioKey];
   const resizeTimers = useRef<Partial<Record<typeof ratioKey, ReturnType<typeof setTimeout>>>>({});
   const [fitRequest, setFitRequest] = useState(0);
+  const requestFit = useCallback(() => setFitRequest(count => count + 1), []);
+  const { servers, subscriptions, localGroups, groupOrder } = data.store;
+  const listData = useMemo(() => ({ servers, subscriptions, localGroups, groupOrder }), [servers, subscriptions, localGroups, groupOrder]);
   useEffect(() => {
     const timers = resizeTimers.current;
     return () => Object.values(timers).forEach(timer => clearTimeout(timer));
   }, []);
   const profiles = <section className="workspace-card profiles-panel" aria-label={t('nodes')}>
-    <GroupPillBar store={data.store} /><ProfileToolbar data={data} onFit={() => setFitRequest(count => count + 1)} /><ProfileTable data={data} fitRequest={fitRequest} compact={stacked} /><BulkTestOverlay />
+    <GroupPillBar store={listData} /><ProfileToolbar store={listData} columns={desk.visibleColumns} onFit={requestFit} /><ProfileTable data={data} fitRequest={fitRequest} compact={stacked} /><BulkTestOverlay />
   </section>;
   const monitor = <InspectorPanel data={data} />;
   return <main className={'workspace-wrap' + (stacked ? ' stacked-workspace' : '')}>{desk.layoutMode === 'LIST_ONLY' ? profiles : <PanelGroup key={desk.layoutMode} direction={stacked ? 'vertical' : 'horizontal'} onLayout={layout => {

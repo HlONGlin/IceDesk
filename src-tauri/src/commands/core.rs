@@ -1,11 +1,9 @@
-use reqwest::Method;
-use serde_json::json;
 use tauri::{AppHandle, State};
 
 use crate::{
     error::{Error, Result},
-    mihomo::{config_builder::mode_text, process::RuntimeStatus},
-    models::{RoutingMode, ServerStore, SystemProxyMode},
+    mihomo::process::RuntimeStatus,
+    models::{RoutingMode, SystemProxyMode},
     state::{publish, AppState},
 };
 
@@ -14,8 +12,8 @@ pub async fn set_active_server(
     app: AppHandle,
     state: State<'_, AppState>,
     server_id: String,
-) -> Result<ServerStore> {
-    Ok(state.activate(&app, &server_id).await?.store)
+) -> Result<()> {
+    state.activate(&app, &server_id).await
 }
 
 #[tauri::command]
@@ -88,15 +86,6 @@ pub async fn set_tun(app: &AppHandle, state: &AppState, enabled: bool) -> Result
 
 #[tauri::command]
 pub async fn set_clash_mode(state: State<'_, AppState>, mode: RoutingMode) -> Result<()> {
-    state
-        .core
-        .controller()
-        .await?
-        .change(
-            Method::PATCH,
-            &["configs"],
-            &[],
-            Some(&json!({"mode":mode_text(mode)})),
-        )
-        .await
+    let _guard = state.changes.lock().await;
+    state.core.set_routing_mode(mode).await
 }

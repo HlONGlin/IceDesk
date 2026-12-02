@@ -13,6 +13,9 @@ use url::Url;
 
 use crate::error::{Error, Result};
 
+// Wintun alone can wait 15 seconds for the Windows interface to appear.
+pub(super) const TUN_APPLY_TIMEOUT: Duration = Duration::from_secs(35);
+
 #[derive(Clone)]
 pub struct Controller {
     client: Client,
@@ -95,14 +98,69 @@ impl Controller {
             .ok_or(Error::CoreUnavailable)
     }
 
-    pub async fn reload(&self, path: &std::path::Path) -> Result<()> {
-        self.change(
-            Method::PUT,
-            &["configs"],
-            &[("force", "true")],
-            Some(&json!({"path":path})),
-        )
-        .await
+    pub async fn select_proxy(&self, group: &str, name: &str) -> Result<()> {
+        self.client
+            .put(self.url("http", &["proxies", group])?)
+            .bearer_auth(&self.secret)
+            .timeout(Duration::from_secs(2))
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| Error::CoreUnavailable)?;
+        Ok(())
+    }
+
+    pub async fn reload(&self, path: &std::path::Path, switching_tun: bool) -> Result<()> {
+        let mut request = self
+            .client
+            .put(self.url("http", &["configs"])?)
+            .bearer_auth(&self.secret)
+            .query(&[("force", "true")])
+            .json(&json!({"path": path}));
+        if switching_tun {
+            request = request.timeout(TUN_APPLY_TIMEOUT);
+        }
+        request
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| Error::CoreUnavailable)?;
+        Ok(())
+    }
+
+    pub async fn verify_tun(&self, enabled: bool) -> Result<()> {
+        let config: Value = self.json(&["configs"], &[]).await?;
+        if config["tun"]["enable"].as_bool() == Some(enabled) {
+            Ok(())
+        } else {
+            Err(Error::TunApplyFailed)
+        }
+    }
+
+    pub(super) async fn patch_tun(&self, enabled: bool) -> Result<bool> {
+        let response = self
+            .client
+            .patch(self.url("http", &["configs"])?)
+            .bearer_auth(&self.secret)
+            .timeout(TUN_APPLY_TIMEOUT)
+            .json(&json!({"tun": {"enable": enabled}}))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    Error::TunStartupTimeout
+                } else {
+                    Error::CoreUnavailable
+                }
+            })?;
+        match response.status() {
+            reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            | reqwest::StatusCode::NOT_IMPLEMENTED => Ok(false),
+            status if status.is_success() => Ok(true),
+            _ => Err(Error::CoreUnavailable),
+        }
     }
 
     pub async fn refresh_geo(&self) -> Result<()> {

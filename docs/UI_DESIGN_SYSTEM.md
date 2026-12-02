@@ -27,45 +27,19 @@
 
 > **强制铁律**：前端代码中**严禁**出现裸写 Hex 色值（除图标品牌色与主题预览卡片外）。所有组件必须统一使用以下 CSS Variables（挂载于 `:root[data-theme][data-mode]`）映射至 Tailwind CSS v4 `@theme` 语义色。
 
-### 2.1 浅色模式（Light Mode）精确色板
+### 2.1 主题强调色
 
-| Token | 浅蓝 `light-blue`（默认） | 薄荷绿 `mint-green` | 樱花粉 `sakura-pink` | 蜜桃橙 `peach-orange` | 曜石黑 `obsidian-black`（强制深色） |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `--ice-bg`（主背景） | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#000000` |
-| `--ice-surface`（面板/卡片） | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#111111` |
-| `--ice-surface-2`（次级表面/表头/工具条） | `#F5F5F7` | `#F4FAF7` | `#FBF5F8` | `#FAF6F2` | `#1F1F1F` |
-| `--ice-primary`（主题主色） | `#007AFF` | `#00C896` | `#FF6B9D` | `#FF9F5A` | `#A6A6A6` |
-| `--ice-primary-soft`（选中态/柔和底色） | `#E5F3FF` | `#E5F9F1` | `#FFE5EE` | `#FFEDD9` | `#2A2A2A` |
-| `--ice-secondary`（辅助强调色） | `#5856D6` | `#007AFF` | `#AF52DE` | `#5E5CE6` | `#8E8E93` |
-| `--ice-secondary-soft` | `#EDEDFF` | `#E5F3FF` | `#F6EBFF` | `#EDEDFF` | `#26262A` |
-| `--ice-text-primary`（主文本） | `#1C1C1E` | `#1A1F1E` | `#1E1A1C` | `#1F1C1A` | `#FFFFFF` |
-| `--ice-text-secondary`（次文本） | `#6B6B6F` | `#5F6B68` | `#6B5F66` | `#6B645F` | `#B3B3B3` |
-| `--ice-text-tertiary`（弱文本/占位符） | `#A0A0A5` | `#9AA59F` | `#A59AA1` | `#A59E9A` | `#808080` |
-| `--ice-border`（边框/分割线） | `#D1D1D6` | `#D1E5DD` | `#E5D1DC` | `#E5DDD1` | `#404040` |
-| `--ice-border-subtle`（表格行细分割线） | `#ECECF0` | `#E6F2EC` | `#F3E6ED` | `#F2ECE4` | `#262626` |
-| `--ice-success` | `#34C759` | `#00C896` | `#2DB87D` | `#30C268` | `#32D74B` |
-| `--ice-warning` | `#FF9500` | `#FFA03A` | `#FF8F3A` | `#FF9F5A` | `#FF9F0A` |
-| `--ice-error` | `#FF3B30` | `#FF4757` | `#FF385C` | `#FF4444` | `#FF453A` |
-| `--ice-info` | `#007AFF` | `#00A8E8` | `#5B9AFF` | `#4A9AFF` | `#9E9E9E` |
+| 主题 | 浅色主色 | 浅色辅助色 | 深色主色 | 深色辅助色 |
+| :--- | :--- | :--- | :--- | :--- |
+| 浅蓝（默认） | `#1765C4` | `#6558B4` | `#79B3FF` | `#AEA2F7` |
+| 薄荷绿 | `#11745E` | `#4268AA` | `#63D5B0` | `#92B7F5` |
+| 樱花粉 | `#AA3C69` | `#7656AE` | `#F791B6` | `#BD9FF5` |
+| 蜜桃橙 | `#A94C23` | `#6957A7` | `#FFAA74` | `#B4A1F4` |
+| 曜石黑（强制深色） | — | — | `#E1E3E7` | `#9299A5` |
 
-### 2.2 深色模式（Dark Mode，纯黑 OLED 质感，对齐 IceFlow `Theme.kt`）
+### 2.2 表面与交互状态
 
-当 `NightMode` 判定为深色（或用户选择 `obsidian-black`）时：
-- `--ice-bg`: `#000000`
-- `--ice-surface`: `#111111`
-- `--ice-surface-2`: `#1F1F1F`
-- `--ice-text-primary`: `#FFFFFF`
-- `--ice-text-secondary`: `#B3B3B3`
-- `--ice-text-tertiary`: `#808080`
-- `--ice-border`: `#404040`
-- `--ice-border-subtle`: `#242424`
-- `--ice-primary`: 保持当前主题 Accent 色（如浅蓝 `#007AFF` / 薄荷绿 `#00C896` / 樱花粉 `#FF6B9D` / 蜜桃橙 `#FF9F5A` / 曜石黑 `#A6A6A6`）
-- `--ice-primary-soft`（对应 IceFlow `primaryContainer` 深色版）：
-  - `light-blue`: `#12324A`
-  - `mint-green`: `#123C31`
-  - `sakura-pink`: `#472333`
-  - `peach-orange`: `#4A2D1A`
-  - `obsidian-black`: `#2A2A2A`
+浅色面板使用白底，窗口底色、表头、边框和日志背景带少量主题色。深色模式使用分层的炭灰色。曜石黑使用更深的中性底色，配银灰强调色。分组、监控标签、选中行和键盘焦点共用主题令牌。主按钮浅色模式配白字，深色模式配深色字。成功、警告、错误和信息使用独立语义色，具体令牌以 `src/styles/tokens.css` 为准。
 
 ### 2.3 语义色规则（延迟与协议芯片）
 
@@ -109,9 +83,11 @@
 
 ---
 
-## 4. 主窗口布局蓝图（完全参考 v2rayN，IceFlow 视觉呈现）
+## 4. 主窗口布局
 
-默认窗口尺寸：`1240 × 800`（最小 `860 × 560`），窗口外围留 `8px` 呼吸感边距，内部各个面板以 `16px` 圆角 + `1px solid var(--ice-border)` 柔和卡片化呈现（告别传统 WinForms 锐利直角线框）。
+默认窗口尺寸为 `1240 × 800`，最小为 `860 × 560`。首次启动使用上下分栏，上方 68% 为节点列表，下方 32% 为监控面板，默认显示日志。上下分栏使用紧凑表格和全宽日志区。用户可在顶部切换布局，分隔线位置按布局分别保存。
+
+左右分栏布局示意
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐

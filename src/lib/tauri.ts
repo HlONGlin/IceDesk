@@ -1,13 +1,18 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { AppSettings, DesktopSettings, LocalGroup, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule, ServerProfile, ServerStore, Subscription, SystemProxyMode } from '../types/models';
-import type { Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, RuntimeStatus, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
+import type { Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, NodeTraffic, RuntimeStatus, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
+import { ipcMerger } from './ipcMerger';
 
 export { isTauri };
 export const onEvent = <K extends keyof Events>(event: K, callback: (data: Events[K]) => void) => listen<Events[K]>(event, ({ payload }) => callback(payload));
 
 export const desktop = {
-  bootstrap: () => invoke<Bootstrap>('bootstrap_state'),
+  // 高频请求 - 使用 IPC 合并器
+  bootstrap: () => ipcMerger.merge('bootstrap', () => invoke<Bootstrap>('bootstrap_state')),
+  trafficTotals: () => ipcMerger.merge('trafficTotals', () => invoke<NodeTraffic>('get_node_traffic_totals')),
+
+  // 普通请求 - 直接调用
   saveServer: (server: ServerProfile, base?: ServerProfile) => invoke<ServerStore>('save_server', { server, base }),
   deleteServers: (ids: string[]) => invoke<ServerStore>('delete_servers', { ids }),
   cloneServers: (ids: string[]) => invoke<ServerStore>('clone_servers', { ids }),
@@ -17,7 +22,7 @@ export const desktop = {
   removeInvalid: (ids: string[]) => invoke<ServerStore>('remove_invalid_servers', { ids }),
   nodeFromYaml: (yaml: string) => invoke<ServerProfile>('node_from_yaml', { yaml }),
   nodeToYaml: (server: ServerProfile, base?: ServerProfile) => invoke<string>('node_to_yaml', { server, base }),
-  activate: (serverId: string) => invoke<ServerStore>('set_active_server', { serverId }),
+  activate: (serverId: string) => invoke<void>('set_active_server', { serverId }),
   reload: () => invoke<RuntimeStatus>('reload_core'),
   copyTerminalProxy: (shell: 'powershell' | 'cmd' | 'bash') => invoke<void>('copy_terminal_proxy', { shell }),
   cancelCoreChange: () => invoke<void>('cancel_core_change'),

@@ -98,8 +98,7 @@ pub async fn save_workspace(
     workspace: WorkspaceSettings,
 ) -> Result<DesktopSettings> {
     let _changes = state.changes.lock().await;
-    let saved = state.database.mutate(|snapshot| {
-        let desk = &mut snapshot.desktop_settings;
+    let saved = state.database.update_desktop(|desk| {
         if let Some(layout) = workspace.layout_mode {
             desk.layout_mode = layout;
         }
@@ -115,10 +114,9 @@ pub async fn save_workspace(
         if let Some(widths) = workspace.column_widths {
             desk.column_widths = widths;
         }
-        Ok(())
     })?;
-    let _ = app.emit("workspace://changed", &saved.desktop_settings);
-    Ok(saved.desktop_settings)
+    let _ = app.emit("workspace://changed", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]

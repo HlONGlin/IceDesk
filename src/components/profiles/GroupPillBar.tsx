@@ -1,5 +1,5 @@
 import { Folder, FolderPlus, Globe, Layers3, List, Pencil, RefreshCcw } from 'lucide-react';
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
 import { changeStore } from '../../lib/workspaceActions';
@@ -9,7 +9,7 @@ import { attempt, useWorkspace } from '../../stores/workspace';
 import type { ServerStore } from '../../types/models';
 import { Button, ContextMenu, IconButton, Menu } from '../ui';
 
-export default function GroupPillBar({ store }: { store: ServerStore }) {
+export default memo(function GroupPillBar({ store }: { store: Pick<ServerStore, 'servers' | 'localGroups' | 'subscriptions' | 'groupOrder'> }) {
   const { t } = useTranslation();
   const current = useWorkspace(state => state.group);
   const list = useRef<HTMLDivElement>(null);
@@ -72,4 +72,4 @@ export default function GroupPillBar({ store }: { store: ServerStore }) {
       <IconButton label={t('manageGroups')} onClick={() => open({ name: 'groups', id: current })}><Pencil size={14} /></IconButton>
     </div>
   </div>;
-}
+});

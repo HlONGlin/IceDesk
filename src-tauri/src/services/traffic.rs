@@ -20,18 +20,17 @@ struct Connection {
 }
 
 impl Tracker {
-    pub async fn record(&mut self, state: &AppState, payload: &Value) -> bool {
-        let Ok(status) = state.runtime().await else {
+    pub fn record(&mut self, state: &AppState, port: u16, payload: &Value) -> bool {
+        let Some(context) = state.core.traffic_context(port) else {
             return false;
         };
-        if self.core_port != status.controller_port {
+        if self.core_port != Some(port) {
             self.previous.clear();
-            self.core_port = status.controller_port;
+            self.core_port = Some(port);
         }
         let mut active = HashMap::new();
         let mut direct = (0u64, 0u64);
         let mut proxy = (0u64, 0u64);
-        let owners = state.core.proxy_owners().await;
         let mut node_totals = HashMap::<String, (u64, u64)>::new();
         for connection in payload["connections"].as_array().into_iter().flatten() {
             let Some(id) = connection["id"].as_str() else {
@@ -55,9 +54,9 @@ impl Tracker {
                             .into_iter()
                             .flatten()
                             .filter_map(Value::as_str)
-                            .find_map(|name| owners.get(name).cloned())
+                            .find_map(|name| context.owners.get(name).cloned())
                     })
-                    .or_else(|| status.active_server_id.clone())
+                    .or_else(|| context.active_id.clone())
             };
             let target = if direct_connection {
                 &mut direct
@@ -80,19 +79,20 @@ impl Tracker {
             payload["uploadTotal"].as_u64().unwrap_or_default(),
             payload["downloadTotal"].as_u64().unwrap_or_default(),
         );
-        let mut changed = false;
-        if !node_totals.is_empty()
+        !node_totals.is_empty()
             && state
                 .database
                 .app_settings()
                 .is_ok_and(|settings| settings.show_traffic_stats)
-        {
-            let date = chrono::Local::now().date_naive();
-            for (id, (up, down)) in node_totals {
-                changed |= state.database.record_traffic(&id, date, up, down).is_ok();
-            }
-        }
-        changed
+            && state
+                .database
+                .record_traffic(
+                    chrono::Local::now().date_naive(),
+                    node_totals
+                        .iter()
+                        .map(|(id, &(up, down))| (id.as_str(), up, down)),
+                )
+                .is_ok()
     }
 
     pub fn rates(&self, payload: &Value) -> Value {

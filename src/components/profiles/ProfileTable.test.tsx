@@ -12,10 +12,14 @@ import WorkspaceModals from '../modals/WorkspaceModals';
 import ProfileTable from './ProfileTable';
 import { runTest } from './profileActions';
 
+const originalScrollTo = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTo');
+
 afterEach(() => {
   cleanup();
   useWorkspace.setState(useWorkspace.getInitialState(), true);
   vi.restoreAllMocks();
+  if (originalScrollTo) Object.defineProperty(Element.prototype, 'scrollTo', originalScrollTo);
+  else Reflect.deleteProperty(Element.prototype, 'scrollTo');
 });
 
 function renderTable(data: Bootstrap, children?: ReactNode) {
@@ -27,6 +31,32 @@ function renderTable(data: Bootstrap, children?: ReactNode) {
   }
   render(<><Table />{children}</>);
 }
+
+it('scrolls the saved node into view once, before the core resumes', async () => {
+  const servers = Array.from({ length: 100 }, (_, index) => ({ id: String(index), name: 'Node ' + index } as ServerProfile));
+  const data = {
+    store: { servers, selectedId: '85', subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL' },
+    desktopSettings: { visibleColumns: ['alias'], columnWidths: {} },
+    appSettings: {},
+    runtimeStatus: { running: false, coreReady: true },
+  } as unknown as Bootstrap;
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(3030);
+  const scrollTo = vi.fn(function (this: Element, options?: ScrollToOptions | number) {
+    if (typeof options === 'object') this.scrollTop = options.top ?? this.scrollTop;
+  });
+  Object.defineProperty(Element.prototype, 'scrollTo', { configurable: true, value: scrollTo });
+  renderTable(data);
+  const viewport = document.querySelector('.profile-scroll')!;
+  expect(viewport.scrollTop).toBeGreaterThan(2400);
+  fireEvent.scroll(viewport);
+  expect((await screen.findByText('Node 85')).closest('[role="row"]')?.getAttribute('aria-selected')).toBe('true');
+  scrollTo.mockClear();
+
+  fireEvent.click(screen.getByText('Node 84'));
+  act(() => useWorkspace.getState().setData({ ...data, runtimeStatus: { ...data.runtimeStatus, running: true, activeServerId: '85' } }));
+  expect(useWorkspace.getState().selected).toEqual(['84']);
+  expect(scrollTo).not.toHaveBeenCalled();
+});
 
 it('opens the clicked node for editing on double-click with the core stopped', async () => {
   await i18n.changeLanguage('zh-CN');
@@ -44,6 +74,30 @@ it('opens the clicked node for editing on double-click with the core stopped', a
   fireEvent.doubleClick(screen.getByText('Other'));
   expect(useWorkspace.getState().modal).toEqual({ name: 'node', id: 'other' });
   expect(activate).not.toHaveBeenCalled();
+});
+
+it('updates and sorts live traffic totals without replacing the workspace data', async () => {
+  await i18n.changeLanguage('en');
+  const data = {
+    store: {
+      servers: [
+        { id: 'edge', name: 'Edge', uploadBytes: 2, downloadBytes: 6 },
+        { id: 'other', name: 'Other', uploadBytes: 4, downloadBytes: 5 },
+      ],
+      subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL',
+    },
+    desktopSettings: { visibleColumns: ['alias', 'total'], columnWidths: {} },
+    appSettings: {},
+  } as unknown as Bootstrap;
+  renderTable(data);
+  expect(screen.getByText('2 B / 6 B')).toBeDefined();
+  fireEvent.click(screen.getByRole('columnheader', { name: i18n.t('total') }).querySelector('button')!);
+  expect(screen.getAllByRole('row')[1]?.textContent).toContain('Other');
+
+  act(() => useWorkspace.setState({ trafficTotals: { edge: { uploadBytes: 12, downloadBytes: 16, todayUploadBytes: 10, todayDownloadBytes: 10 } } }));
+  expect(useWorkspace.getState().data).toBe(data);
+  expect(screen.getAllByRole('row')[1]?.textContent).toContain('Edge');
+  expect(screen.getByText('12 B / 16 B')).toBeDefined();
 });
 
 it('focuses confirmation for Delete, allows Escape, and deletes only the selected nodes on confirmation', async () => {

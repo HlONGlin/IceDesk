@@ -28,7 +28,11 @@ pub struct LogEntry {
 pub enum StreamEvent {
     Traffic(Value),
     Log(Vec<LogEntry>),
-    Connections { payload: Value, visible: bool },
+    Connections {
+        port: u16,
+        payload: Value,
+        visible: bool,
+    },
 }
 
 pub fn log_entry(level: &str, source: &'static str, message: String) -> LogEntry {
@@ -91,17 +95,14 @@ impl Redactor {
         // Replace in one scan so an unusually short credential cannot mutate replacement markers.
         if !self.0.is_empty() {
             let mut safe = String::new();
-            while !original.is_empty() {
-                if let Some(value) = self
-                    .0
-                    .iter()
-                    .find(|value| original.starts_with(value.as_str()))
-                {
+            let mut rest = original.as_str();
+            while !rest.is_empty() {
+                if let Some(value) = self.0.iter().find(|value| rest.starts_with(value.as_str())) {
                     safe.push_str("[redacted]");
-                    original.drain(..value.len());
-                } else if let Some(first) = original.chars().next() {
+                    rest = &rest[value.len()..];
+                } else if let Some(first) = rest.chars().next() {
                     safe.push(first);
-                    original.drain(..first.len_utf8());
+                    rest = &rest[first.len_utf8()..];
                 }
             }
             original = safe;
@@ -121,6 +122,7 @@ impl Redactor {
 
 pub fn start(
     controller: Controller,
+    port: u16,
     cancel: CancellationToken,
     events: broadcast::Sender<StreamEvent>,
     redact: Arc<RwLock<Redactor>>,
@@ -145,12 +147,18 @@ pub fn start(
                 };
                 if let Ok(mut socket) = connected {
                     let mut logs = Vec::new();
-                    let mut tick = tokio::time::interval(Duration::from_millis(100));
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut log_tick = tokio::time::interval(Duration::from_millis(100));
+                    // 流量数据和连接数据的节流 - 使用时间戳而不是 Interval
+                    let mut last_traffic_emit = std::time::Instant::now();
+                    let mut last_connections_emit = std::time::Instant::now();
+
+                    log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
                     loop {
                         tokio::select! {
                             _ = cancel.cancelled() => return,
-                            _ = tick.tick(), if endpoint == "logs" => {
+                            // 日志刷新 - 100ms 批处理
+                            _ = log_tick.tick(), if endpoint == "logs" => {
                                 if !logs.is_empty() { let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs))); }
                             }
                             event = socket.next() => {
@@ -165,8 +173,24 @@ pub fn start(
                                         let message = redact.read().await.redact(payload["payload"].as_str().unwrap_or_default());
                                         logs.push(log_entry(level, "mihomo", message));
                                     }
-                                    "traffic" => { let _ = events.send(StreamEvent::Traffic(payload)); }
-                                    _ => { let _ = events.send(StreamEvent::Connections { payload, visible: show_connections.load(Ordering::Relaxed) }); }
+                                    // 流量数据 - 节流到 10 FPS (100ms)
+                                    "traffic" => {
+                                        let now = std::time::Instant::now();
+                                        if now.duration_since(last_traffic_emit) >= Duration::from_millis(100) {
+                                            let _ = events.send(StreamEvent::Traffic(payload));
+                                            last_traffic_emit = now;
+                                        }
+                                    }
+                                    // 连接数据 - 节流到 2 FPS (500ms)，只在副面板可见时推送
+                                    _ => {
+                                        if show_connections.load(Ordering::Relaxed) {
+                                            let now = std::time::Instant::now();
+                                            if now.duration_since(last_connections_emit) >= Duration::from_millis(500) {
+                                                let _ = events.send(StreamEvent::Connections { port, payload, visible: true });
+                                                last_connections_emit = now;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

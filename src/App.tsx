@@ -3,6 +3,7 @@ import { Activity, AlertCircle, CircleCheck, Info, LoaderCircle, TriangleAlert, 
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import MainWorkspace from './components/layout/MainWorkspace';
+import PerformanceDashboard from './components/PerformanceDashboard';
 import StatusBar from './components/layout/StatusBar';
 import TopMenuBar from './components/layout/TopMenuBar';
 import WindowControls, { customTitleBar } from './components/layout/WindowControls';
@@ -12,6 +13,7 @@ import { useTauriEvents } from './hooks/useTauriEvents';
 import { errorMessage } from './i18n';
 import { desktop, isTauri } from './lib/tauri';
 import { watchTheme } from './lib/theme';
+import { performanceMonitor } from './lib/performanceMonitor';
 import { useWorkspace } from './stores/workspace';
 import type { Bootstrap } from './types/ipc';
 
@@ -87,5 +89,6 @@ export default function App() {
     <StatusBar data={data} />
     <WorkspaceDialogs data={data} />
     <WorkspaceToasts />
+    <PerformanceDashboard />
   </div>;
 }

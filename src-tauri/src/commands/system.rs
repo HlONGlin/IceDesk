@@ -15,7 +15,7 @@ use crate::{
         updater::{self, UpdateInfo},
     },
     state::AppState,
-    storage::db::Snapshot,
+    storage::db::{NodeTraffic, Snapshot},
 };
 
 #[derive(Serialize)]
@@ -54,6 +54,13 @@ pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
 }
 
 #[tauri::command]
+pub async fn get_node_traffic_totals(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, NodeTraffic>> {
+    state.database.traffic_totals()
+}
+
+#[tauri::command]
 pub fn open_config_dir(state: State<'_, AppState>) -> Result<()> {
     state.platform.open_directory(&state.directory)
 }
@@ -71,10 +78,25 @@ pub async fn restart_as_admin(
     state: State<'_, AppState>,
     enable_tun_after_restart: bool,
 ) -> Result<()> {
-    if enable_tun_after_restart && !state.wintun_ready() {
-        return Err(crate::error::Error::WintunMissing);
+    if state.platform.is_elevated() {
+        if enable_tun_after_restart {
+            state.set_tun(&app, true).await?;
+        }
+        return Ok(());
     }
-    state.platform.restart_as_admin(enable_tun_after_restart)?;
+    if enable_tun_after_restart && !state.wintun_ready() {
+        return Err(Error::WintunMissing);
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .state::<AppState>()
+            .platform
+            .restart_as_admin(enable_tun_after_restart)
+    })
+    .await
+    .map_err(|_| Error::Platform)??;
+    state.core_change.cancel();
     state.shutdown().await;
     app.exit(0);
     Ok(())

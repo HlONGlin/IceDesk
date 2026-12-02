@@ -132,7 +132,7 @@ fn request_elevation(next: AutostartMode) -> Result<()> {
     }
 }
 
-fn user_sid() -> Result<String> {
+pub(super) fn user_sid() -> Result<String> {
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -206,10 +206,10 @@ fn update_run_entry(
     Ok(())
 }
 
-struct ComApartment;
+pub(super) struct ComApartment;
 
 impl ComApartment {
-    fn initialize() -> windows_core::Result<Self> {
+    pub(super) fn initialize() -> windows_core::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
         Ok(Self)
     }

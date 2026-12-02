@@ -5,23 +5,33 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+        CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, LRESULT,
+        WAIT_OBJECT_0, WPARAM,
     },
     Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     },
     Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
-    System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject},
+    System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    },
     UI::{
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
-        WindowsAndMessaging::{SW_SHOWNORMAL, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION},
+        Shell::{
+            DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW,
+            SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        },
+        WindowsAndMessaging::{
+            EnumWindows, GetPropW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
+            RemovePropW, SetPropW, SW_SHOWNORMAL, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+        },
     },
 };
 use winreg::{
@@ -285,6 +295,7 @@ impl PlatformService for Windows {
     }
 
     fn restart_as_admin(&self, enable_tun: bool) -> Result<()> {
+        let _apartment = autostart::ComApartment::initialize().map_err(|_| Error::Platform)?;
         let exe = std::env::current_exe()?;
         let args = format!(
             "--wait-for-process={}{}",
@@ -294,18 +305,21 @@ impl PlatformService for Windows {
         let executable = wide(exe.as_os_str());
         let verb = wide(OsStr::new("runas"));
         let args = wide(OsStr::new(&args));
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                executable.as_ptr(),
-                args.as_ptr(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
+        let mut launch = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: verb.as_ptr(),
+            lpFile: executable.as_ptr(),
+            lpParameters: args.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
         };
-        if result as isize <= 32 {
-            return Err(Error::Platform);
+        if unsafe { ShellExecuteExW(&mut launch) } == 0 {
+            return if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                Err(Error::Cancelled)
+            } else {
+                Err(Error::Platform)
+            };
         }
         Ok(())
     }
@@ -395,9 +409,13 @@ impl PlatformService for Windows {
 }
 
 fn is_elevated() -> bool {
+    unsafe { process_is_elevated(GetCurrentProcess()) }
+}
+
+fn process_is_elevated(process: HANDLE) -> bool {
     unsafe {
         let mut token = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
         let mut elevation = TOKEN_ELEVATION::default();
@@ -439,17 +457,86 @@ pub fn wintun_matches(path: &Path) -> bool {
 }
 
 pub fn wait_for_previous_instance() {
-    if let Some(pid) = std::env::args()
+    let previous = std::env::args()
         .find_map(|arg| arg.strip_prefix("--wait-for-process=")?.parse::<u32>().ok())
-        .filter(|pid| *pid != std::process::id())
-    {
+        .filter(|pid| *pid != std::process::id());
+    if let Some(pid) = previous.or_else(request_elevation_handoff) {
         unsafe {
-            let handle = OpenProcess(0x00100000, 0, pid);
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if !handle.is_null() {
-                WaitForSingleObject(handle, 20000);
+                WaitForSingleObject(handle, 60000);
                 CloseHandle(handle);
             }
         }
+    }
+}
+
+fn elevation_window_property() -> Option<&'static [u16]> {
+    static PROPERTY: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+    PROPERTY
+        .get_or_init(|| {
+            let user = autostart::user_sid().ok()?;
+            Some(wide(OsStr::new(&format!("IceDesk.ElevationWindow.{user}"))))
+        })
+        .as_deref()
+}
+
+fn elevation_handoff_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        RegisterWindowMessageW(wide(OsStr::new("IceDesk.ElevationHandoff")).as_ptr())
+    })
+}
+
+fn request_elevation_handoff() -> Option<u32> {
+    if !is_elevated() {
+        return None;
+    }
+    let message = elevation_handoff_message();
+    let mut target: (*const u16, HWND) =
+        (elevation_window_property()?.as_ptr(), std::ptr::null_mut());
+    if message == 0 {
+        return None;
+    }
+
+    unsafe extern "system" fn find_window(hwnd: HWND, data: LPARAM) -> i32 {
+        let (property, target) = &mut *(data as *mut (*const u16, HWND));
+        if GetPropW(hwnd, *property).is_null() {
+            return 1;
+        }
+        *target = hwnd;
+        0
+    }
+
+    // The main window remains discoverable when the standard instance is hidden in the tray.
+    unsafe {
+        EnumWindows(Some(find_window), (&mut target as *mut _) as LPARAM);
+        let mut pid = 0;
+        if target.1.is_null() || GetWindowThreadProcessId(target.1, &mut pid) == 0 {
+            return None;
+        }
+        if peer_elevation(pid) != Some(false) {
+            return None;
+        }
+        (PostMessageW(target.1, message, std::process::id() as usize, 0) != 0).then_some(pid)
+    }
+}
+
+fn peer_elevation(pid: u32) -> Option<bool> {
+    let executable = std::env::current_exe().ok()?;
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let matching = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0
+            && String::from_utf16_lossy(&path[..length as usize])
+                .eq_ignore_ascii_case(&executable.to_string_lossy());
+        let elevated = matching.then(|| process_is_elevated(process));
+        CloseHandle(process);
+        elevated
     }
 }
 
@@ -518,6 +605,10 @@ pub fn hook_shutdown(app: &tauri::AppHandle) {
             unsafe {
                 if SetWindowSubclass(handle.0, Some(shutdown_proc), 1, data as usize) == 0 {
                     drop(Box::from_raw(data));
+                } else if !is_elevated() {
+                    if let Some(property) = elevation_window_property() {
+                        SetPropW(handle.0, property.as_ptr(), handle.0);
+                    }
                 }
             }
         }
@@ -539,8 +630,22 @@ unsafe extern "system" fn shutdown_proc(
             tauri::async_runtime::block_on(state.shutdown());
         }
         WM_NCDESTROY => {
+            if let Some(property) = elevation_window_property() {
+                RemovePropW(hwnd, property.as_ptr());
+            }
             RemoveWindowSubclass(hwnd, Some(shutdown_proc), id);
             drop(Box::from_raw(app));
+        }
+        message
+            if message == elevation_handoff_message()
+                && message != 0
+                && !is_elevated()
+                && u32::try_from(w).ok().and_then(peer_elevation) == Some(true) =>
+        {
+            let app = &*app;
+            app.state::<crate::state::AppState>().core_change.cancel();
+            app.exit(0);
+            return 0;
         }
         _ => {}
     }

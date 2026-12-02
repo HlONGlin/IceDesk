@@ -327,8 +327,8 @@ fn db_crud_rollback_and_cross_day_traffic() {
         })
         .is_err());
     let today = Local::now().date_naive();
-    db.record_traffic(&id, today, 30, 20).unwrap();
-    db.record_traffic(&id, today.pred_opt().unwrap(), 8, 40)
+    db.record_traffic(today, [(id.as_str(), 30, 20)]).unwrap();
+    db.record_traffic(today.pred_opt().unwrap(), [(id.as_str(), 8, 40)])
         .unwrap();
     let snapshot = db
         .mutate(|snapshot| {
