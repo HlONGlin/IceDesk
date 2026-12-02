@@ -23,9 +23,11 @@ export async function copy(value: string) {
   useWorkspace.getState().toast({ level: 'success', title: 'copied' });
 }
 export async function clipboardImport() {
+  const defaultTargetGroupId = useWorkspace.getState().group;
   const value = await readText();
   if (!value?.trim()) { useWorkspace.getState().toast({ level: 'warning', title: 'emptyImport' }); return; }
-  useWorkspace.getState().addImport(await desktop.parseImport('clipboard', value));
+  const preview = await desktop.parseImport('clipboard', value);
+  useWorkspace.getState().addImport({ ...preview, defaultTargetGroupId });
 }
 export async function fileImport(kind: 'file' | 'image') {
   const selected = await open({ filters: [{ name: kind === 'file' ? 'Configuration' : 'Image', extensions: kind === 'file' ? ['yaml', 'yml', 'json', 'txt'] : ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }] });

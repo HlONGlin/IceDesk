@@ -3,11 +3,18 @@ use chrono::Local;
 
 use super::{clash_yaml, deep_link, parse_text, share_links};
 use crate::{
+    mihomo::config_builder::build_proxy,
     models::{
         backup::BackupDocument, AppSettings, LocalGroup, Protocol, ServerStore, Subscription,
     },
     storage::db::Database,
 };
+
+const VLESS_REALITY: &str = concat!(
+    "vless://00000000-0000-4000-8000-000000000001@example.test:443?",
+    "encryption=none&flow=xtls-rprx-vision&security=reality&sni=front.test&fp=chrome&",
+    "pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=1234&type=tcp&headerType=none"
+);
 
 macro_rules! uri_roundtrips {
     ($($name:ident: $value:literal,)*) => {$ (
@@ -110,6 +117,68 @@ fn base64_mixed_subscription() {
     let result = parse_text(&links).unwrap();
     assert_eq!(result.nodes.len(), 2);
     assert_eq!(result.invalid, 1);
+}
+
+#[test]
+fn reality_vision_link_and_subscription_enable_mlkem768() {
+    for link in [
+        VLESS_REALITY.to_owned(),
+        VLESS_REALITY.replace("type=tcp", "type=raw"),
+    ] {
+        let subscription = URL_SAFE_NO_PAD.encode(&link);
+        for input in [&link, &subscription] {
+            let result = parse_text(input).unwrap();
+            let node = &result.nodes[0];
+            assert_eq!(node.network, "tcp");
+            assert!(node.support_x25519_mlkem768);
+            let proxy = build_proxy(node, "Reality").unwrap();
+            assert_eq!(
+                proxy["reality-opts"]["support-x25519mlkem768"].as_bool(),
+                Some(true)
+            );
+        }
+    }
+}
+
+#[test]
+fn reality_mlkem768_explicit_value_overrides_import_default() {
+    for parameter in ["supportX25519Mlkem768=0", "support-x25519mlkem768=false"] {
+        let link = VLESS_REALITY.replacen('?', &format!("?{parameter}&"), 1);
+        let mut node = share_links::parse(&link).unwrap();
+        assert!(!node.support_x25519_mlkem768);
+        let proxy = build_proxy(&node, "Reality").unwrap();
+        assert!(proxy["reality-opts"]
+            .get("support-x25519mlkem768")
+            .is_none());
+        for network in ["tcp", "raw"] {
+            node.network = network.into();
+            let shared = share_links::export(&node).unwrap();
+            assert!(!share_links::parse(&shared).unwrap().support_x25519_mlkem768);
+        }
+    }
+
+    let other = VLESS_REALITY.replace("fp=chrome", "fp=firefox");
+    assert!(!share_links::parse(&other).unwrap().support_x25519_mlkem768);
+    let enabled = format!("{other}&supportX25519Mlkem768=1");
+    assert!(
+        share_links::parse(&enabled)
+            .unwrap()
+            .support_x25519_mlkem768
+    );
+}
+
+#[test]
+fn reality_mlkem768_is_not_inferred_for_other_link_profiles() {
+    for (old, new) in [
+        ("flow=xtls-rprx-vision", "flow="),
+        ("type=tcp", "type=xhttp"),
+        ("headerType=none", "headerType=http"),
+        ("security=reality", "security=tls"),
+        ("sid=1234", "sid="),
+    ] {
+        let link = VLESS_REALITY.replace(old, new);
+        assert!(!share_links::parse(&link).unwrap().support_x25519_mlkem768);
+    }
 }
 
 #[test]

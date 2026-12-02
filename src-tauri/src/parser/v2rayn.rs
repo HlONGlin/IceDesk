@@ -9,6 +9,7 @@ use rusqlite::{types::ValueRef, Connection, PrepFlags};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use super::share_links::default_reality_mlkem768;
 use crate::{
     error::{Error, Result},
     mihomo::config_builder::build_proxy,
@@ -440,6 +441,8 @@ fn convert_profile(row: &Fields) -> Option<ServerProfile> {
                 or(text(row, "security"), "none"),
             )
             .into();
+            node.support_x25519_mlkem768 = flag(row, "supportx25519mlkem768")
+                .unwrap_or_else(|| default_reality_mlkem768(&node));
         }
         Protocol::Shadowsocks => {
             node.security = or(text(&proto, "ssmethod"), text(row, "security")).into();
@@ -637,6 +640,29 @@ impl Backup {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn imports_reality_vision_backup_with_mlkem768() {
+        let mut data = json!({"vmess": [{
+            "configType": 5,
+            "configVersion": 4,
+            "address": "node.example.invalid",
+            "port": 443,
+            "password": "00000000-0000-4000-8000-000000000001",
+            "network": "raw",
+            "streamSecurity": "reality",
+            "fingerprint": "chrome",
+            "publicKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "shortId": "1234",
+            "protoExtra": "{\"Flow\":\"xtls-rprx-vision\"}"
+        }]});
+        let backup = legacy(data.to_string().as_bytes(), false).unwrap();
+        assert!(backup.store.servers[0].support_x25519_mlkem768);
+
+        data["vmess"][0]["supportX25519Mlkem768"] = json!(false);
+        let backup = legacy(data.to_string().as_bytes(), false).unwrap();
+        assert!(!backup.store.servers[0].support_x25519_mlkem768);
+    }
 
     #[test]
     fn imports_v7_archive_and_deduplicates_inside_each_group() {

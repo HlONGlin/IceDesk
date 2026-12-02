@@ -248,11 +248,11 @@ export interface DesktopSettings {
   visibleColumns: string[];
   columnWidths: Record<string, number>;
   startOnBoot: boolean;
+  startOnBootAsAdmin: boolean;
   autoHideOnStart: boolean;
   closeToTray: boolean;
   minimizeOnClose: boolean;
   alwaysOnTop: boolean;
-  doubleClickToActivate: boolean;
   speedTestConcurrency: number;
   speedTestTimeoutMs: number;
   udpTestTarget: string;

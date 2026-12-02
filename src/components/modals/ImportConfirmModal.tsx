@@ -1,9 +1,8 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { groupsInOrder } from '../../lib/profiles';
+import { groupNames, groupsInOrder } from '../../lib/profiles';
 import { desktop } from '../../lib/tauri';
-import { useWorkspace } from '../../stores/workspace';
-import type { ImportPreview } from '../../types/ipc';
+import { useWorkspace, type PendingImport } from '../../stores/workspace';
 import type { ServerStore } from '../../types/models';
 import { FormModal, SelectField, ToggleField } from './fields';
 
@@ -15,11 +14,13 @@ export function GroupPicker({ store, value, onChange, required = false }: { stor
   ]} />;
 }
 
-export default function ImportConfirmModal({ preview, store }: { preview: ImportPreview; store: ServerStore }) {
+export default function ImportConfirmModal({ preview, store }: { preview: PendingImport; store: ServerStore }) {
   const { t } = useTranslation();
-  const [target, setTarget] = useState('');
-  const [raw, setRaw] = useState(false);
   const subscription = preview.subscriptionName;
+  const [selection, setTarget] = useState(subscription ? '' : preview.defaultTargetGroupId ?? '');
+  const [raw, setRaw] = useState(false);
+  const targetAvailable = subscription || selection === '@local' || groupNames(store).has(selection);
+  const target = targetAvailable ? selection : '';
   const close = useWorkspace.getState().dismissImport;
   const commit = async () => {
     const state = useWorkspace.getState();

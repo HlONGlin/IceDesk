@@ -2,13 +2,12 @@ import { flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type Col
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ArrowUp, ClipboardPaste, Database, Ellipsis, Plus, Search } from 'lucide-react';
 import type { TFunction } from 'i18next';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { bytes, latencyTone } from '../../lib/format';
-import { groupId, groupNames, profileLatencyKind, profileLatencyOrder, showProtocol, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
-import { desktop } from '../../lib/tauri';
-import { changeStore, changeWorkspace, clipboardImport } from '../../lib/workspaceActions';
-import { attempt, useWorkspace, withTestMeasurements, type TestCell } from '../../stores/workspace';
+import { columnIds, groupId, groupNames, profileLatencyKind, profileLatencyOrder, showProtocol, visibleProfileColumns, visibleProfiles } from '../../lib/profiles';
+import { changeWorkspace, clipboardImport } from '../../lib/workspaceActions';
+import { attempt, useWorkspace, withTestMeasurements, type TestCell, type TestRow } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
 import type { ServerProfile } from '../../types/models';
 import { Button, ContextMenu, Empty, Menu } from '../ui';
@@ -27,6 +26,48 @@ function latencyDisplay(t: TFunction, delay: number | null | undefined, cell?: T
   return { label, tone: latencyTone(delay) };
 }
 
+function nodeLatency(t: TFunction, node: ServerProfile, tests: TestRow | undefined, showNodeLatency: boolean) {
+  const runningKind = tests?.udpLatency?.outcome === 'running' ? 'udp' : tests?.latency?.outcome === 'running' ? 'tcp' : undefined;
+  const kind = runningKind ?? profileLatencyKind(node);
+  if (kind === 'tcp' && !showNodeLatency) return { protocol: '', label: '—', tone: 'muted' };
+  const delay = kind === 'udp' ? node.udpLatencyMs : node.latencyMs;
+  const status = kind === 'udp' ? tests?.udpLatency : tests?.latency;
+  const protocol = delay != null || status ? kind.toUpperCase() : '';
+  return { protocol, ...latencyDisplay(t, delay, status) };
+}
+
+function LatencyCell({ node, showNodeLatency }: { node: ServerProfile; showNodeLatency: boolean }) {
+  const { t } = useTranslation();
+  const tests = useWorkspace(state => state.testCells[node.id]);
+  const result = useWorkspace(state => state.testMeasurements.get(node.id));
+  const { protocol, label, tone } = nodeLatency(t, result ? { ...node, ...result } : node, tests, showNodeLatency);
+  return <span className={'profile-latency latency ' + tone} title={protocol ? protocol + ' ' + label : undefined}>
+    {protocol && <span className="latency-protocol">{protocol}</span>}{protocol ? ' ' : ''}{label}
+  </span>;
+}
+
+function SpeedCell({ node }: { node: ServerProfile }) {
+  const { t } = useTranslation();
+  const test = useWorkspace(state => state.testCells[node.id]?.speed);
+  const speed = useWorkspace(state => {
+    const result = state.testMeasurements.get(node.id);
+    return result && 'speedMbps' in result ? result.speedMbps : node.speedMbps;
+  });
+  const status = cellMessage(t, test);
+  if (status) return <span className="muted">{status}</span>;
+  return speed == null ? '—' : speed.toFixed(2) + ' MB/s';
+}
+
+function ExitIpCell({ node }: { node: ServerProfile }) {
+  const { t } = useTranslation();
+  const test = useWorkspace(state => state.testCells[node.id]?.exitIp);
+  const ip = useWorkspace(state => {
+    const result = state.testMeasurements.get(node.id);
+    return result && 'exitIpInfo' in result ? result.exitIpInfo : node.exitIpInfo;
+  });
+  return <span title={ip ?? undefined}>{cellMessage(t, test) ?? ip ?? '—'}</span>;
+}
+
 export default function ProfileTable({ data, fitRequest, compact }: { data: Bootstrap; fitRequest: number; compact: boolean }) {
   const { t, i18n } = useTranslation();
   const { store, desktopSettings } = data;
@@ -34,42 +75,19 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
   const search = useWorkspace(state => state.search);
   const sort = useWorkspace(state => state.sort);
   const selection = useWorkspace(state => state.selected);
-  const runtime = useWorkspace(state => state.runtime);
-  const testCells = useWorkspace(state => state.testCells);
-  const testMeasurements = useWorkspace(state => state.testMeasurements);
+  const active = useWorkspace(state => state.runtime?.running ? state.runtime.activeServerId : undefined);
   const testBusy = useWorkspace(state => state.testBusy);
   const scroll = useRef<HTMLDivElement>(null);
   const [sorting, setSorting] = useState<SortingState>([]);
   const ref = useRef<ColumnSizingState | undefined>(undefined);
   const [pendingSizing, setPendingSizing] = useState<ColumnSizingState>();
   const sortsMeasurements = sort === 'LATENCY' || sort === 'ORIGINAL' && sorting.some(({ id }) => id === 'latency' || id === 'speed' || id === 'exitIp');
-  const sortMeasurements = sortsMeasurements ? testMeasurements : undefined;
+  const sortMeasurements = useWorkspace(state => sortsMeasurements ? state.testMeasurements : undefined);
   const rows = useMemo(() => visibleProfiles(withTestMeasurements(store, sortMeasurements), group, search, sort), [store, group, search, sort, sortMeasurements]);
   const inView = useMemo(() => rows.map(node => node.id), [rows]);
   const names = useMemo(() => groupNames(store), [store]);
   const chosen = useMemo(() => new Set(selection), [selection]);
-  const active = runtime?.running ? runtime.activeServerId : undefined;
-  const { showNodeLatency } = data.appSettings;
-  const readLatency = useCallback((node: ServerProfile) => {
-    const result = testMeasurements.get(node.id);
-    if (result) node = { ...node, ...result };
-    const tests = testCells[node.id];
-    const runningKind = tests?.udpLatency?.outcome === 'running' ? 'udp' : tests?.latency?.outcome === 'running' ? 'tcp' : undefined;
-    const kind = runningKind ?? profileLatencyKind(node);
-    if (kind === 'tcp' && !showNodeLatency) return { protocol: '', label: '—', tone: 'muted' };
-    const delay = kind === 'udp' ? node.udpLatencyMs : node.latencyMs;
-    const status = kind === 'udp' ? tests?.udpLatency : tests?.latency;
-    const protocol = delay != null || status ? kind.toUpperCase() : '';
-    return { protocol, ...latencyDisplay(t, delay, status) };
-  }, [showNodeLatency, t, testCells, testMeasurements]);
-  const readSpeed = useCallback((node: ServerProfile) => {
-    const result = testMeasurements.get(node.id);
-    return result && 'speedMbps' in result ? result.speedMbps : node.speedMbps;
-  }, [testMeasurements]);
-  const readExitIp = useCallback((node: ServerProfile) => {
-    const result = testMeasurements.get(node.id);
-    return result && 'exitIpInfo' in result ? result.exitIpInfo : node.exitIpInfo;
-  }, [testMeasurements]);
+  const showNodeLatency = data.appSettings.showNodeLatency;
   const columns = useMemo<ColumnDef<ServerProfile>[]>(() => [
     { id: 'row', header: '#', size: 36, minSize: 30, enableSorting: false, cell: info => info.row.index + 1 },
     { id: 'protocol', header: t('protocol'), size: 84, accessorFn: showProtocol, cell: info => <span className="protocol-chip" data-protocol={info.row.original.protocol}>{String(info.getValue())}</span> },
@@ -79,24 +97,16 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     { id: 'transport', header: t('transport'), size: 74, accessorKey: 'network' },
     { id: 'security', header: t('security'), size: 76, accessorKey: 'tls' },
     { id: 'group', header: t('group'), size: 110, accessorFn: node => names.get(groupId(node)) ?? t('local') },
-    { id: 'latency', header: t('latency'), size: 118, minSize: 100, accessorFn: profileLatencyOrder, cell: ({ row }) => {
-      const { protocol, label, tone } = readLatency(row.original);
-      return <span className={'profile-latency latency ' + tone} title={protocol ? protocol + ' ' + label : undefined}>
-        {protocol && <span className="latency-protocol">{protocol}</span>}{protocol ? ' ' : ''}{label}
-      </span>;
-    } },
-    { id: 'speed', header: t('speed'), size: 94, accessorKey: 'speedMbps', cell: ({ row }) => {
-      const status = cellMessage(t, testCells[row.id]?.speed);
-      if (status) return <span className="muted">{status}</span>;
-      const speed = readSpeed(row.original);
-      return speed == null ? '—' : speed.toFixed(2) + ' MB/s';
-    } },
-    { id: 'exitIp', header: t('exitIp'), size: 120, accessorKey: 'exitIpInfo', cell: ({ row }) => cellMessage(t, testCells[row.id]?.exitIp) ?? readExitIp(row.original) ?? '—' },
+    { id: 'latency', header: t('latency'), size: 118, minSize: 100, accessorFn: profileLatencyOrder, cell: ({ row }) => <LatencyCell node={row.original} showNodeLatency={showNodeLatency} /> },
+    { id: 'speed', header: t('speed'), size: 94, accessorKey: 'speedMbps', cell: ({ row }) => <SpeedCell node={row.original} /> },
+    { id: 'exitIp', header: t('exitIp'), size: 120, accessorKey: 'exitIpInfo', cell: ({ row }) => <ExitIpCell node={row.original} /> },
     { id: 'today', header: t('today'), size: 125, accessorFn: node => (node.todayUploadBytes ?? 0) + (node.todayDownloadBytes ?? 0), cell: ({ row }) => bytes(row.original.todayUploadBytes) + ' / ' + bytes(row.original.todayDownloadBytes) },
     { id: 'total', header: t('total'), size: 125, accessorFn: node => node.uploadBytes + node.downloadBytes, cell: ({ row }) => bytes(row.original.uploadBytes) + ' / ' + bytes(row.original.downloadBytes) },
-  ], [active, names, readLatency, readSpeed, readExitIp, testCells, t, i18n.language]);
-  const shown = visibleProfileColumns(desktopSettings.visibleColumns);
-  const columnVisibility = Object.fromEntries(columns.map(column => [column.id!, shown.includes(column.id!)]));
+  ], [active, names, showNodeLatency, t, i18n.language]);
+  const columnVisibility = useMemo(() => {
+    const shown = visibleProfileColumns(desktopSettings.visibleColumns);
+    return Object.fromEntries(columnIds.map(id => [id, shown.includes(id)]));
+  }, [desktopSettings.visibleColumns]);
   const table = useReactTable({ data: rows, columns, getRowId: row => row.id, getCoreRowModel: getCoreRowModel(), getSortedRowModel: getSortedRowModel(),
     state: { sorting: sort === 'ORIGINAL' ? sorting : [], columnVisibility, columnSizing: pendingSizing ?? desktopSettings.columnWidths },
     onSortingChange: value => { useWorkspace.setState({ sort: 'ORIGINAL' }); setSorting(value); },
@@ -114,14 +124,18 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     const tableFont = style.fontSize + ' ' + style.fontFamily;
     const latencyFont = (style.getPropertyValue('--ice-small').trim() || style.fontSize) + ' ' + style.getPropertyValue('--ice-mono').trim();
     const widths = { ...desktopSettings.columnWidths };
+    const { testCells, testMeasurements } = useWorkspace.getState();
     for (const column of table.getVisibleLeafColumns()) {
       context.font = tableFont;
       let width = context.measureText(String(column.columnDef.header)).width + 40;
       const isLatency = column.id === 'latency';
+      const isMeasured = isLatency || column.id === 'speed' || column.id === 'exitIp';
       if (isLatency) context.font = latencyFont;
       for (const row of model) {
-        const latency = isLatency ? readLatency(row.original) : undefined;
-        const value = column.id === 'speed' ? readSpeed(row.original) : column.id === 'exitIp' ? readExitIp(row.original) : row.getValue(column.id);
+        const result = isMeasured ? testMeasurements.get(row.id) : undefined;
+        const node = result ? { ...row.original, ...result } : row.original;
+        const latency = isLatency ? nodeLatency(t, node, testCells[row.id], showNodeLatency) : undefined;
+        const value = column.id === 'speed' ? node.speedMbps : column.id === 'exitIp' ? node.exitIpInfo : row.getValue(column.id);
         const label = latency ? (latency.protocol ? latency.protocol + ' ' : '') + latency.label : String(value ?? '');
         width = Math.max(width, context.measureText(label).width + (column.id === 'alias' && row.id === active ? 90 : 28));
         if (width >= 400) break;
@@ -129,7 +143,7 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
       widths[column.id] = Math.ceil(Math.min(400, Math.max(width, column.columnDef.minSize ?? 46)));
     }
     void attempt(() => changeWorkspace({ columnWidths: widths }), false);
-  }, [fitRequest, active, desktopSettings.columnWidths, model, readLatency, readSpeed, readExitIp, table]);
+  }, [fitRequest, active, desktopSettings.columnWidths, model, showNodeLatency, t, table]);
   const rowHeight = compact ? 30 : 38;
   const heights = useVirtualizer({ count: model.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: 8, scrollMargin: rowHeight });
   const width = table.getTotalSize();
@@ -162,12 +176,12 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
           if (!row) return null;
           const id = row.id;
           const selected = chosen.has(id);
-          return <ContextMenu key={id} actions={profileActions(t, selected ? selection : [id], inView)} onOpen={() => { if (!selected) select(id, false, false); }}>
+          return <ContextMenu key={id} actions={() => profileActions(t, selected ? selection : [id], inView)} onOpen={() => { if (!selected) select(id, false, false); }}>
             <div className={'profile-grid profile-data-row' + (selected ? ' selected' : '') + (id === active ? ' active-row' : '')} role="row" aria-selected={selected} aria-rowindex={item.index + 2} style={{ ...grid, height: item.size, transform: 'translateY(' + (item.start - rowHeight) + 'px)' }}
               onClick={event => { scroll.current?.closest<HTMLElement>('[data-profile-area]')?.focus({ preventScroll: true }); select(id, event.ctrlKey || event.metaKey, event.shiftKey); }}
-              onDoubleClick={() => { if (desktopSettings.doubleClickToActivate && runtime?.coreReady) void changeStore(() => desktop.activate(id)); }}>
+              onDoubleClick={() => useWorkspace.getState().open({ name: 'node', id })}>
               {row.getVisibleCells().map(cell => {
-                const value = cell.column.id === 'exitIp' ? readExitIp(row.original) : cell.getValue();
+                const value = cell.column.id === 'exitIp' ? undefined : cell.getValue();
                 return <div role="cell" key={cell.id} className={'profile-cell col-' + cell.column.id} title={typeof value === 'string' ? value : undefined}>{flexRender(cell.column.columnDef.cell, cell.getContext()) ?? '—'}</div>;
               })}
             </div>
@@ -178,6 +192,6 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     {model.length === 0 && <div className="profile-empty"><Empty icon={search ? <Search size={27} /> : <Database size={28} />} title={t(search ? 'noResults' : group ? 'emptyGroup' : 'emptyNodes')} hint={!search ? t('emptyNodeHint') : undefined}>
       {search ? <Button onClick={() => useWorkspace.setState({ search: '' })}>{t('clearSearch')}</Button> : <><Button onClick={() => void attempt(clipboardImport)}><ClipboardPaste size={15} />{t('pasteShort')}</Button><Button variant="primary" onClick={() => useWorkspace.getState().open({ name: 'node' })}><Plus size={15} />{t('addNode')}</Button></>}
     </Empty></div>}
-    <div className="table-footer"><span>{t('serverCount', { count: model.length })}{selection.length > 0 && <> · {t('selected', { count: selection.length })}</>}</span><Menu className="compact-menu" label={t('more')} icon={<Ellipsis size={17} />} align="end" arrow={false} actions={profileActions(t, selection, inView)} /></div>
+    <div className="table-footer"><span>{t('serverCount', { count: model.length })}{selection.length > 0 && <> · {t('selected', { count: selection.length })}</>}</span><Menu className="compact-menu" label={t('more')} icon={<Ellipsis size={17} />} align="end" arrow={false} actions={() => profileActions(t, selection, inView)} /></div>
   </div>;
 }

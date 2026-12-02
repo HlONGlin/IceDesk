@@ -124,6 +124,8 @@
   white-space: pre-wrap;
 }
 .log-line {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 1.65em;
   padding: 2px 5px;
   border-radius: 5px;
   transition: background 80ms ease;
@@ -236,10 +238,10 @@
   background: var(--ice-fill);
   padding: 3px 9px;
 }
-.inspector-scroll { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--ice-line); }
+.inspector-scroll { flex: 1; min-height: 0; overflow: auto; scroll-padding-top: 32px; border-top: 1px solid var(--ice-line); }
 .inspector-table {
-  width: max-content;
   min-width: 100%;
+  table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--ice-tiny);
@@ -248,22 +250,27 @@
   white-space: nowrap;
 }
 .inspector-table th, .inspector-table td {
-  max-width: 195px;
+  height: 32px;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 7px 9px;
+  padding: 0 9px;
   border-bottom: 1px solid var(--ice-border-subtle);
 }
-.inspector-table.fit td { max-width: none; }
+.inspector-table .connection-spacer td { padding: 0; border: 0; }
 .inspector-table th {
   position: sticky;
   top: 0;
+  z-index: 1;
   background: var(--ice-surface);
   color: var(--ice-text-secondary);
   font-weight: 500;
   border-bottom-color: var(--ice-line);
 }
 .inspector-table td button {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--ice-text-primary);
   font-weight: 500;
   font-family: var(--ice-mono);

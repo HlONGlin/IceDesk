@@ -1,4 +1,12 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
@@ -10,7 +18,9 @@ use crate::{
         config_builder,
         process::{CoreManager, RuntimeStatus},
     },
-    models::{backup::validate_settings, Subscription, SystemProxyMode},
+    models::{
+        backup::validate_settings, AutostartMode, DesktopSettings, Subscription, SystemProxyMode,
+    },
     parser::ParsedNodes,
     platform::{self, PlatformService, ProxyApply},
     services::{pac_server::PacServer, speedtest::Task, subscription},
@@ -34,6 +44,7 @@ pub struct AppState {
     pub core_change: Task,
     pub changes: Mutex<()>,
     pub geo_updates: Mutex<()>,
+    restoring_core: AtomicBool,
     pub(crate) imports: std::sync::Mutex<HashMap<String, (Instant, ImportData)>>,
     pub(crate) deep_links: std::sync::Mutex<Vec<crate::parser::ImportPreview>>,
 }
@@ -71,9 +82,54 @@ impl AppState {
             core_change: Task::default(),
             changes: Mutex::new(()),
             geo_updates: Mutex::new(()),
+            restoring_core: AtomicBool::new(true),
             imports: std::sync::Mutex::default(),
             deep_links: std::sync::Mutex::default(),
         })
+    }
+
+    pub async fn bootstrap_runtime(&self, desktop: &DesktopSettings) -> Result<RuntimeStatus> {
+        if self.restoring_core.load(Ordering::Acquire) {
+            let path = desktop.core_path.as_deref();
+            return Ok(self.core.try_status(path).unwrap_or_else(|| RuntimeStatus {
+                core_ready: self.core.executable(path).is_some(),
+                ..RuntimeStatus::default()
+            }));
+        }
+        self.runtime().await
+    }
+
+    pub async fn restore_at_startup(&self, app: &AppHandle, enable_tun: bool) {
+        let result = if enable_tun {
+            self.set_tun(app, true).await.map(|_| ())
+        } else {
+            self.resume_saved_core(app).await
+        };
+        if let Err(error) = result {
+            self.core.record_startup_error(error.to_string()).await;
+        }
+        self.restoring_core.store(false, Ordering::Release);
+    }
+
+    async fn resume_saved_core(&self, app: &AppHandle) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        if !self.database.resume_core()? {
+            return Ok(());
+        }
+        let snapshot = self.database.base_snapshot()?;
+        let core_path = snapshot.desktop_settings.core_path.as_deref();
+        if !self.core.status(core_path).await.running {
+            let mut status = self.start(&snapshot).await?;
+            if snapshot.desktop_settings.system_proxy_mode == SystemProxyMode::Clear {
+                if let Err(error) = self.apply_proxy(&snapshot, SystemProxyMode::Clear).await {
+                    let _ = self.stop_inner().await;
+                    return Err(error);
+                }
+                status.system_proxy_mode = SystemProxyMode::Clear;
+            }
+            publish(app, &snapshot, &status);
+        }
+        Ok(())
     }
 
     pub async fn runtime(&self) -> Result<RuntimeStatus> {
@@ -103,7 +159,7 @@ impl AppState {
             return Err(Error::WintunMissing);
         }
         if !self.platform.is_elevated() {
-            return Err(Error::NeedElevation);
+            return Err(Error::TunNeedsElevation);
         }
         Ok(())
     }
@@ -122,15 +178,20 @@ impl AppState {
             return Err(Error::NotFound);
         }
         proposal.store.selected_id = Some(id.into());
+        let was_running = self
+            .core
+            .status(before.desktop_settings.core_path.as_deref())
+            .await
+            .running;
         self.start(&proposal).await?;
-        let snapshot = self.database.mutate(|data| {
+        let snapshot = self.database.mutate_with_resume_core(Some(true), |data| {
             data.store.selected_id = Some(id.into());
             Ok(())
         });
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                if self.start(&before).await.is_err() {
+                if !was_running || self.start(&before).await.is_err() {
                     let _ = self.stop_inner().await;
                 }
                 return Err(error);
@@ -156,7 +217,18 @@ impl AppState {
             .await
             .ok_or(Error::Cancelled)?;
         let snapshot = self.database.base_snapshot()?;
+        let was_running = self
+            .core
+            .status(snapshot.desktop_settings.core_path.as_deref())
+            .await
+            .running;
         let status = self.start_cancellable(&snapshot, &task.1).await?;
+        if let Err(error) = self.database.set_resume_core(true) {
+            if !was_running {
+                let _ = self.stop_inner().await;
+            }
+            return Err(error);
+        }
         publish(app, &snapshot, &status);
         Ok(status)
     }
@@ -252,6 +324,7 @@ impl AppState {
 
     pub async fn stop(&self, app: &AppHandle) -> Result<RuntimeStatus> {
         let _guard = self.changes.lock().await;
+        self.database.set_resume_core(false)?;
         let status = self.stop_inner().await?;
         publish(app, &self.database.base_snapshot()?, &status);
         Ok(status)
@@ -263,18 +336,16 @@ impl AppState {
     }
 
     pub async fn select_group(&self, app: &AppHandle, group: Option<&str>) -> Result<()> {
-        self.save(app, false, |snapshot| {
-            let store = &mut snapshot.store;
-            if group.is_some_and(|id| {
-                !store.local_groups.iter().any(|group| group.id == id)
-                    && !store.subscriptions.iter().any(|group| group.id == id)
-            }) {
-                return Err(Error::NotFound);
-            }
-            store.selected_group_id = group.map(str::to_owned);
-            Ok(())
-        })
-        .await?;
+        let _guard = self.changes.lock().await;
+        if self.database.select_group(group)? {
+            let _ = app.emit_to("main", "group://selected", group);
+            let snapshot = self.database.base_snapshot()?;
+            let status = self.core.status(snapshot.desktop_settings.core_path.as_deref()).await;
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = crate::services::tray::refresh(&handle, &snapshot, &status);
+            });
+        }
         Ok(())
     }
 
@@ -340,10 +411,26 @@ impl AppState {
                 runtime_changed = true;
             }
         }
-        let result = self.database.mutate(|data| {
-            *data = proposal;
-            Ok(())
-        });
+        let previous_autostart = before.desktop_settings.autostart_mode();
+        let next_autostart = proposal.desktop_settings.autostart_mode();
+        let autostart_changed = previous_autostart != next_autostart;
+        let result = async {
+            if autostart_changed {
+                set_autostart(app, previous_autostart, next_autostart).await?;
+            }
+            let resume_core = runtime_changed.then_some(true);
+            let saved = self.database.mutate_with_resume_core(resume_core, |data| {
+                *data = proposal;
+                Ok(())
+            });
+            if saved.is_err() && autostart_changed {
+                if let Err(error) = set_autostart(app, next_autostart, previous_autostart).await {
+                    self.core.log("error", error.to_string());
+                }
+            }
+            saved
+        }
+        .await;
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -362,6 +449,21 @@ impl AppState {
         let _ = app.emit("data://changed", ());
         Ok(snapshot)
     }
+}
+
+async fn set_autostart(
+    app: &AppHandle,
+    previous: AutostartMode,
+    next: AutostartMode,
+) -> Result<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .platform
+            .set_autostart(previous, next)
+    })
+    .await
+    .map_err(|_| Error::AutostartFailed)?
 }
 
 pub fn publish(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {

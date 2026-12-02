@@ -470,6 +470,9 @@ pub async fn import_desktop_snapshot(
     state.stop(&app).await?;
     state
         .save(&app, false, |current| {
+            snapshot.desktop_settings.start_on_boot = current.desktop_settings.start_on_boot;
+            snapshot.desktop_settings.start_on_boot_as_admin =
+                current.desktop_settings.start_on_boot_as_admin;
             *current = snapshot;
             Ok(())
         })

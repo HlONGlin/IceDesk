@@ -47,7 +47,7 @@ export default function WorkspaceModals({ data }: { data: Bootstrap }) {
       case 'about': return <AboutUpdateModal data={data} onClose={close} />;
       case 'paste': return <Paste onClose={close} />;
       case 'move': return <Move data={data} ids={route.ids ?? []} onClose={close} />;
-      case 'confirm': return <FormModal title={t('confirm')} onClose={close} wide={false} saveLabel="confirm" onSave={async () => { await route.confirm?.(); }}><p>{route.text}</p></FormModal>;
+      case 'confirm': return <FormModal title={t('confirm')} onClose={close} wide={false} saveLabel="confirm" focusSaveOnOpen={route.focusConfirm} onSave={async () => { await route.confirm?.(); }}><p>{route.text}</p></FormModal>;
       default: return preview ? <ImportConfirmModal key={preview.token} preview={preview} store={data.store} /> : null;
     }
   };

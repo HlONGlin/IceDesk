@@ -1,5 +1,5 @@
 import { FolderOpen, Search, SquareTerminal } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
 import { copy } from '../../lib/workspaceActions';
@@ -31,7 +31,8 @@ export default function LogsView() {
   const [scrolling, setScrolling] = useState(true);
   const ref = useRef<HTMLDivElement>(null);
   const selected = useRef('');
-  const source = frozen ?? logs;
+  const live = useDeferredValue(logs);
+  const source = frozen ?? live;
   const query = term.trim().toLowerCase();
   const visible = useMemo(() => level || query ? source.filter(log =>
     (!level || level === log.level) && (!query || (log.source + ' ' + log.message).toLowerCase().includes(query))

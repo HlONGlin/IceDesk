@@ -31,12 +31,15 @@ use winreg::{
 
 use crate::{
     error::{Error, Result},
+    models::AutostartMode,
     platform::{PlatformService, ProxyApply, UwpApp},
 };
 
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const APP_CONTAINER: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+mod autostart;
+pub use autostart::handle_autostart_command;
 
 pub struct Windows {
     journal: PathBuf,
@@ -278,23 +281,7 @@ impl PlatformService for Windows {
     }
 
     fn is_elevated(&self) -> bool {
-        unsafe {
-            let mut token = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return false;
-            }
-            let mut elevation = TOKEN_ELEVATION::default();
-            let mut length = 0;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                std::mem::size_of_val(&elevation) as u32,
-                &mut length,
-            ) != 0;
-            CloseHandle(token);
-            ok && elevation.TokenIsElevated != 0
-        }
+        is_elevated()
     }
 
     fn restart_as_admin(&self, enable_tun: bool) -> Result<()> {
@@ -402,17 +389,28 @@ impl PlatformService for Windows {
         Ok(())
     }
 
-    fn set_autostart(&self, enabled: bool) -> Result<()> {
-        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
-        if enabled {
-            key.set_value(
-                "IceDesk",
-                &format!("\"{}\"", std::env::current_exe()?.display()),
-            )?;
-        } else {
-            write_value::<String>(&key, "IceDesk", None)?;
+    fn set_autostart(&self, previous: AutostartMode, next: AutostartMode) -> Result<()> {
+        autostart::set(previous, next)
+    }
+}
+
+fn is_elevated() -> bool {
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
         }
-        Ok(())
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut length = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of_val(&elevation) as u32,
+            &mut length,
+        ) != 0;
+        CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
     }
 }
 

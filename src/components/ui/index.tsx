@@ -8,7 +8,7 @@ import { useTranslation } from 'react-i18next';
 import { themeIds, themeNames } from '../../lib/theme';
 import type { Theme } from '../../types/models';
 
-export function Button({ className = '', variant = 'default', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'default' | 'primary' | 'ghost' | 'danger' }) {
+export function Button({ className = '', variant = 'default', ...props }: ComponentProps<'button'> & { variant?: 'default' | 'primary' | 'ghost' | 'danger' }) {
   return <button type="button" className={'button ' + variant + ' ' + className} {...props} />;
 }
 
@@ -21,24 +21,27 @@ export function IceSwitch({ label, checked, onChange, disabled }: { label: strin
 }
 
 export interface MenuAction { label: string; run?: () => void; shortcut?: string; icon?: ReactNode; disabled?: boolean; children?: MenuAction[]; divider?: boolean }
+type MenuActions = MenuAction[] | (() => MenuAction[]);
 
-function DropdownItems({ actions }: { actions: MenuAction[] }) {
-  return actions.map((item, index) => item.divider ? <Dropdown.Separator className="menu-rule" key={index} /> : item.children ?
+function DropdownItems({ actions }: { actions: MenuActions }) {
+  const items = typeof actions === 'function' ? actions() : actions;
+  return items.map((item, index) => item.divider ? <Dropdown.Separator className="menu-rule" key={index} /> : item.children ?
     <Dropdown.Sub key={index}><Dropdown.SubTrigger className="menu-item" disabled={item.disabled}>{item.icon}{item.label}<ChevronRight className="menu-arrow" size={14} /></Dropdown.SubTrigger><Dropdown.Portal><Dropdown.SubContent className="ice-menu"><DropdownItems actions={item.children} /></Dropdown.SubContent></Dropdown.Portal></Dropdown.Sub> :
     <Dropdown.Item key={index} className="menu-item" onSelect={item.run} disabled={item.disabled}>{item.icon}{item.label}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Dropdown.Item>);
 }
 
-export function Menu({ label, icon, actions, align = 'start', className = '', contentClassName = '', arrow = true }: { label: string; icon?: ReactNode; actions: MenuAction[]; align?: 'start' | 'end' | 'center'; className?: string; contentClassName?: string; arrow?: boolean }) {
+export function Menu({ label, icon, actions, align = 'start', className = '', contentClassName = '', arrow = true }: { label: string; icon?: ReactNode; actions: MenuActions; align?: 'start' | 'end' | 'center'; className?: string; contentClassName?: string; arrow?: boolean }) {
   return <Dropdown.Root><Dropdown.Trigger asChild><Button title={label} className={className} variant="ghost">{icon}{label}{arrow && <ChevronDown size={12} />}</Button></Dropdown.Trigger><Dropdown.Portal><Dropdown.Content className={contentClassName ? 'ice-menu ' + contentClassName : 'ice-menu'} align={align} sideOffset={7}><DropdownItems actions={actions} /></Dropdown.Content></Dropdown.Portal></Dropdown.Root>;
 }
 
-function ContextItems({ actions }: { actions: MenuAction[] }) {
-  return actions.map((item, index) => item.divider ? <Context.Separator key={index} className="menu-rule" /> : item.children ?
+function ContextItems({ actions }: { actions: MenuActions }) {
+  const items = typeof actions === 'function' ? actions() : actions;
+  return items.map((item, index) => item.divider ? <Context.Separator key={index} className="menu-rule" /> : item.children ?
     <Context.Sub key={index}><Context.SubTrigger disabled={item.disabled} className="menu-item">{item.icon}{item.label}<ChevronRight className="menu-arrow" size={14} /></Context.SubTrigger><Context.Portal><Context.SubContent className="ice-menu"><ContextItems actions={item.children} /></Context.SubContent></Context.Portal></Context.Sub> :
     <Context.Item key={index} onSelect={item.run} disabled={item.disabled} className="menu-item">{item.icon}{item.label}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Context.Item>);
 }
 
-export function ContextMenu({ children, actions, onOpen }: { children: ReactNode; actions: MenuAction[]; onOpen?: () => void }) {
+export function ContextMenu({ children, actions, onOpen }: { children: ReactNode; actions: MenuActions; onOpen?: () => void }) {
   return <Context.Root onOpenChange={open => { if (open) onOpen?.(); }}><Context.Trigger asChild>{children}</Context.Trigger><Context.Portal><Context.Content className="ice-menu"><ContextItems actions={actions} /></Context.Content></Context.Portal></Context.Root>;
 }
 

@@ -9,20 +9,51 @@ import WindowControls, { customTitleBar } from './components/layout/WindowContro
 import { Button, Empty, IconButton } from './components/ui';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useTauriEvents } from './hooks/useTauriEvents';
-import './i18n';
+import { errorMessage } from './i18n';
 import { desktop, isTauri } from './lib/tauri';
 import { watchTheme } from './lib/theme';
 import { useWorkspace } from './stores/workspace';
+import type { Bootstrap } from './types/ipc';
 
-const WorkspaceModals = lazy(() => import('./components/modals/WorkspaceModals'));
+const loadWorkspaceModals = () => import('./components/modals/WorkspaceModals');
+const WorkspaceModals = lazy(loadWorkspaceModals);
+
+function WorkspaceDialogs({ data }: { data: Bootstrap }) {
+  const open = useWorkspace(state => Boolean(state.modal || state.imports.length));
+  useEffect(() => {
+    const preload = () => { void loadWorkspaceModals().catch(() => {}); };
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      const idle = globalThis.requestIdleCallback(preload, { timeout: 1000 });
+      return () => globalThis.cancelIdleCallback(idle);
+    }
+    const timer = setTimeout(preload, 500);
+    return () => clearTimeout(timer);
+  }, []);
+  return open && <Suspense fallback={null}><WorkspaceModals data={data} /></Suspense>;
+}
+
+function WorkspaceStatus() {
+  const { t } = useTranslation();
+  const error = useWorkspace(state => state.runtime?.lastError);
+  const busy = useWorkspace(state => state.busy > 0);
+  return <>
+    {busy && <div className="busy-line" role="progressbar" aria-label={t('status')} />}
+    {error && <div className="runtime-error" role="status"><AlertCircle size={15} />{errorMessage(error, t)}</div>}
+  </>;
+}
+
+function WorkspaceToasts() {
+  const { t } = useTranslation();
+  const toasts = useWorkspace(state => state.toasts);
+  return <div className="toast-stack" aria-live="polite">{toasts.map(toast => {
+    const Icon = toast.level === 'error' ? AlertCircle : toast.level === 'warning' ? TriangleAlert : toast.level === 'success' ? CircleCheck : Info;
+    return <div key={toast.id} className="toast" data-level={toast.level}><span className="toast-icon"><Icon size={16} /></span><div className="toast-text"><strong>{t(toast.title)}</strong>{toast.detail && <p>{errorMessage(toast.detail, t)}</p>}</div><IconButton label={t('close')} onClick={() => useWorkspace.setState(state => ({ toasts: state.toasts.filter(item => item.id !== toast.id) }))}><X size={14} /></IconButton></div>;
+  })}</div>;
+}
 
 export default function App() {
   const { t, i18n } = useTranslation();
   const data = useWorkspace(state => state.data);
-  const runtime = useWorkspace(state => state.runtime);
-  const toasts = useWorkspace(state => state.toasts);
-  const busy = useWorkspace(state => state.busy);
-  const modalOpen = useWorkspace(state => Boolean(state.modal || state.imports.length));
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const native = isTauri();
@@ -31,7 +62,10 @@ export default function App() {
   useEffect(() => {
     if (!native) return;
     let mounted = true;
-    void desktop.bootstrap().then(value => { if (mounted) useWorkspace.getState().setData(value); }).catch(() => { if (mounted) setFailed(true); });
+    const runtimeAtRequest = useWorkspace.getState().runtime ?? null;
+    void desktop.bootstrap().then(value => {
+      if (mounted) useWorkspace.getState().setData(value, runtimeAtRequest);
+    }).catch(() => { if (mounted) setFailed(true); });
     return () => { mounted = false; };
   }, [native, retry]);
   const theme = data?.appSettings.theme ?? 'LIGHT_BLUE';
@@ -48,14 +82,10 @@ export default function App() {
   </Empty></div>;
   return <div className="app-shell">
     <TopMenuBar data={data} />
-    {busy > 0 && <div className="busy-line" role="progressbar" aria-label={t('status')} />}
-    {runtime?.lastError && <div className="runtime-error" role="status"><AlertCircle size={15} />{runtime.lastError}</div>}
+    <WorkspaceStatus />
     <MainWorkspace data={data} />
     <StatusBar data={data} />
-    {modalOpen && <Suspense fallback={null}><WorkspaceModals data={data} /></Suspense>}
-    <div className="toast-stack" aria-live="polite">{toasts.map(toast => {
-      const Icon = toast.level === 'error' ? AlertCircle : toast.level === 'warning' ? TriangleAlert : toast.level === 'success' ? CircleCheck : Info;
-      return <div key={toast.id} className="toast" data-level={toast.level}><span className="toast-icon"><Icon size={16} /></span><div className="toast-text"><strong>{t(toast.title)}</strong>{toast.detail && <p>{toast.detail}</p>}</div><IconButton label={t('close')} onClick={() => useWorkspace.setState(state => ({ toasts: state.toasts.filter(item => item.id !== toast.id) }))}><X size={14} /></IconButton></div>;
-    })}</div>
+    <WorkspaceDialogs data={data} />
+    <WorkspaceToasts />
   </div>;
 }

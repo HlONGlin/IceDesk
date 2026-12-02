@@ -222,7 +222,7 @@
 
 1. **参数设置弹窗（OptionSettingsModal）**：6 个分组 Tab
    - `核心与入站`（Mixed/SOCKS5/HTTP 端口、UDP、Sniffing、Allow LAN + 鉴权、日志级别、默认 Fingerprint、Hysteria 默认上下行带宽）
-   - `外观与交互`（IceFlow 5 主题预览卡片网格、4 种夜间模式、3 档字号、3 种语言、主界面分栏方向、双击激活、关闭最小化到托盘、开机自启、自动隐藏窗口、显示公网 IP / 流量统计开关）
+   - `外观与交互`（IceFlow 5 主题预览卡片网格、4 种夜间模式、3 档字号、3 种语言、主界面分栏方向、关闭最小化到托盘、开机自启、自动隐藏窗口、显示公网 IP / 流量统计开关）
    - `测速与诊断`（并发数、超时秒数、延迟测速 URL、下载测速 URL、出口 IP 查询 API）
    - `系统代理`（绕过本地地址、例外地址列表、自定义 PAC 规则）
    - `TUN 模式`（协议栈 system/gvisor/mixed、MTU 1280~1500、AutoRoute、StrictRoute、IPv6、DNS Hijack、Wintun 状态检测、管理员权限状态与一键提权按钮）

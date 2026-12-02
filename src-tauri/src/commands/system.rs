@@ -33,7 +33,7 @@ pub struct Bootstrap {
 #[tauri::command]
 pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
     let snapshot = state.database.snapshot()?;
-    let mut runtime_status = state.runtime().await?;
+    let mut runtime_status = state.bootstrap_runtime(&snapshot.desktop_settings).await?;
     if !runtime_status.running {
         runtime_status.active_server_id = snapshot.store.selected_id.clone();
         runtime_status.active_server_name = snapshot

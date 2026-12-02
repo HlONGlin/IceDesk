@@ -188,6 +188,23 @@ impl CoreManager {
 
     pub async fn status(&self, configured: Option<&str>) -> RuntimeStatus {
         let mut state = self.state.lock().await;
+        self.refresh_status(&mut state, configured)
+    }
+
+    pub fn try_status(&self, configured: Option<&str>) -> Option<RuntimeStatus> {
+        let mut state = self.state.try_lock().ok()?;
+        Some(self.refresh_status(&mut state, configured))
+    }
+
+    pub async fn record_startup_error(&self, error: String) {
+        let mut state = self.state.lock().await;
+        if !state.status.running {
+            state.status.last_error = Some(error.clone());
+        }
+        self.log("error", error);
+    }
+
+    fn refresh_status(&self, state: &mut CoreState, configured: Option<&str>) -> RuntimeStatus {
         let exited = state
             .active
             .as_mut()

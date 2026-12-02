@@ -42,41 +42,30 @@ pub async fn save_desktop_settings(
     }
     crate::services::udp_probe::Target::parse(&settings.udp_test_target)?;
     let old = state.database.desktop_settings()?;
-    let autostart_changed = old.start_on_boot != settings.start_on_boot;
     let shortcuts_changed = old.hotkeys != settings.hotkeys;
-    settings.system_proxy_mode = old.system_proxy_mode;
-    settings.tun_enabled = old.tun_enabled;
-    settings.routing_profiles.clone_from(&old.routing_profiles);
-    settings
-        .active_routing_profile_id
-        .clone_from(&old.active_routing_profile_id);
     if shortcuts_changed {
         if let Err(error) = register_hotkeys(&app, &settings.hotkeys) {
             let _ = register_hotkeys(&app, &old.hotkeys);
             return Err(error);
         }
     }
-    if autostart_changed {
-        if let Err(error) = state.platform.set_autostart(settings.start_on_boot) {
-            if shortcuts_changed {
-                let _ = register_hotkeys(&app, &old.hotkeys);
-            }
-            return Err(error);
-        }
-    }
     let result = state
         .save(&app, true, |snapshot| {
+            let current = &snapshot.desktop_settings;
+            settings.system_proxy_mode = current.system_proxy_mode;
+            settings.tun_enabled = current.tun_enabled;
+            settings
+                .routing_profiles
+                .clone_from(&current.routing_profiles);
+            settings
+                .active_routing_profile_id
+                .clone_from(&current.active_routing_profile_id);
             snapshot.desktop_settings = settings;
             Ok(())
         })
         .await;
-    if result.is_err() {
-        if shortcuts_changed {
-            let _ = register_hotkeys(&app, &old.hotkeys);
-        }
-        if autostart_changed {
-            let _ = state.platform.set_autostart(old.start_on_boot);
-        }
+    if result.is_err() && shortcuts_changed {
+        let _ = register_hotkeys(&app, &old.hotkeys);
     }
     let snapshot = result?;
     let mode = snapshot.desktop_settings.system_proxy_mode;
@@ -195,7 +184,7 @@ pub fn register_hotkeys(app: &AppHandle, keys: &HashMap<HotkeyAction, String>) -
                         }
                         HotkeyAction::ToggleTun => {
                             async {
-                                let enabled = !state.runtime().await?.tun_enabled;
+                                let enabled = !state.database.desktop_settings()?.tun_enabled;
                                 super::core::set_tun(&app, &state, enabled)
                                     .await
                                     .map(|_| ())

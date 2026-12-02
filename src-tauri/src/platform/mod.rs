@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::path::Path;
 
-use crate::error::Result;
+use crate::{error::Result, models::AutostartMode};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -10,7 +10,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::watch_proxy_host;
+pub use windows::{handle_autostart_command, watch_proxy_host};
 
 #[derive(Clone)]
 pub enum ProxyApply {
@@ -36,7 +36,7 @@ pub trait PlatformService: Send + Sync {
     fn list_uwp_apps(&self) -> Result<Vec<UwpApp>>;
     fn set_uwp_exemptions(&self, sids: &[String]) -> Result<()>;
     fn open_directory(&self, path: &Path) -> Result<()>;
-    fn set_autostart(&self, enabled: bool) -> Result<()>;
+    fn set_autostart(&self, previous: AutostartMode, next: AutostartMode) -> Result<()>;
 }
 
 pub fn service(directory: &Path) -> Box<dyn PlatformService> {

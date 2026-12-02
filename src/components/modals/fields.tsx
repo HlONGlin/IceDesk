@@ -45,9 +45,10 @@ export function Tabs({ items, value, onChange }: { items: readonly Choice[]; val
   return <div className="segmented settings-tabs">{items.map(([key, name]) => <button key={key} type="button" aria-pressed={key === value} onClick={() => onChange(key)}>{name}</button>)}</div>;
 }
 
-export function FormModal({ title, description, children, onClose, onSave, saveLabel, disabled, wide = true, className }: { title: string; description?: string; children: ReactNode; onClose: () => void; onSave?: () => Promise<void>; saveLabel?: string; disabled?: boolean; wide?: boolean; className?: string }) {
+export function FormModal({ title, description, children, onClose, onSave, saveLabel, focusSaveOnOpen, disabled, wide = true, className }: { title: string; description?: string; children: ReactNode; onClose: () => void; onSave?: () => Promise<void>; saveLabel?: string; focusSaveOnOpen?: boolean; disabled?: boolean; wide?: boolean; className?: string }) {
   const { t } = useTranslation();
   const [saving, setSaving] = useState(false);
+  const saveButton = useRef<HTMLButtonElement>(null);
   const lock = useRef(false);
   const submit = async () => {
     if (!onSave || lock.current) return;
@@ -57,7 +58,14 @@ export function FormModal({ title, description, children, onClose, onSave, saveL
     finally { lock.current = false; setSaving(false); }
   };
   const close = () => { if (!lock.current) onClose(); };
-  return <Modal title={title} description={description} onClose={close} wide={wide} className={className} footer={<><Button variant="ghost" disabled={saving} onClick={close}>{t(onSave ? 'cancel' : 'close')}</Button>{onSave && <Button variant="primary" disabled={disabled || saving} onClick={() => void submit()}>{saving ? t('working') : t(saveLabel ?? 'saveApply')}</Button>}</>}>
+  return <Modal title={title} description={description} onClose={close} wide={wide} className={className}
+    onOpenAutoFocus={focusSaveOnOpen ? event => {
+      const button = saveButton.current;
+      if (!button || button.disabled) return;
+      event.preventDefault();
+      button.focus();
+    } : undefined}
+    footer={<><Button variant="ghost" disabled={saving} onClick={close}>{t(onSave ? 'cancel' : 'close')}</Button>{onSave && <Button ref={saveButton} variant="primary" disabled={disabled || saving} onClick={() => void submit()}>{saving ? t('working') : t(saveLabel ?? 'saveApply')}</Button>}</>}>
     {children}
   </Modal>;
 }

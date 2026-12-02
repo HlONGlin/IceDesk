@@ -211,7 +211,8 @@ export interface RemoteRoutingRuleSet {
    - `splitRatio: number`（默认 `0.58`）
    - `windowBounds: { width: number; height: number; x?: number; y?: number; maximized: boolean }`
    - `visibleColumns: string[]` & `columnWidths: Record<string, number>`
-   - `startOnBoot: boolean`, `autoHideOnStart: boolean`, `closeToTray: boolean`（默认 `true`）, `doubleClickToActivate: boolean`（默认 `true`）
+   - `startOnBoot: boolean`, `autoHideOnStart: boolean`, `closeToTray: boolean`（默认 `true`）
+   - `startOnBootAsAdmin: boolean`（默认 `false`，记录 Windows 自启权限。启用管理员自启使用当前账户的登录计划任务。）
    - `speedTestConcurrency: number`（默认 `16`）, `speedTestTimeoutMs: number`（默认 `5000`）, `speedDownloadUrl: string`, `ipLookupUrl: string`, `udpTestTarget: string`（默认 `dns:1.1.1.1`，支持 `dns`、`ntp`、`stun` 与 `mcbe`）
    - `hotkeys: Record<HotkeyAction, string>`
    - `customDnsYamlEnabled: boolean`, `customDnsYaml: string`

@@ -1,5 +1,5 @@
 import { Folder, FolderPlus, Globe, Layers3, List, Pencil, RefreshCcw } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
 import { changeStore } from '../../lib/workspaceActions';
@@ -15,9 +15,15 @@ export default function GroupPillBar({ store }: { store: ServerStore }) {
   const list = useRef<HTMLDivElement>(null);
   const select = (id: string) => void attempt(() => desktop.selectGroup(id || null), false);
   const open = useWorkspace(state => state.open);
-  const groups = groupsInOrder(store);
-  const counts = new Map<string, number>();
-  for (const node of store.servers) { const key = groupId(node); counts.set(key, (counts.get(key) ?? 0) + 1); }
+  const groups = useMemo(() => groupsInOrder(store), [store]);
+  const counts = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const node of store.servers) {
+      const key = groupId(node);
+      totals.set(key, (totals.get(key) ?? 0) + 1);
+    }
+    return totals;
+  }, [store.servers]);
   useEffect(() => {
     const viewport = list.current;
     if (!viewport || !current) return;

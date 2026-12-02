@@ -74,7 +74,12 @@ export function profileActions(t: TFunction, ids: string[], visibleIds?: string[
     action('activate', () => { if (id) void changeStore(() => desktop.activate(id)); }, 'Enter', !id || !state.runtime?.coreReady),
     action('edit', () => state.open({ name: 'node', id }), 'Ctrl+D'),
     action('clone', () => void changeStore(() => desktop.cloneServers(ids))),
-    action('delete', () => state.open({ name: 'confirm', text: t('confirmDelete', { count: ids.length }), confirm: async () => state.setStore(await desktop.deleteServers(ids)) }), 'Del'),
+    action('delete', () => state.open({
+      name: 'confirm',
+      text: t('confirmDelete', { count: ids.length }),
+      confirm: async () => state.setStore(await desktop.deleteServers(ids)),
+      focusConfirm: true,
+    }), 'Del'),
     { label: '', divider: true },
     ...testActions(t, ids, inView()),
     { label: t('sort'), children: [action('top', sort('top'), 'T'), action('up', sort('up'), 'U'), action('down', sort('down'), 'D'), action('bottom', sort('bottom'), 'B'),

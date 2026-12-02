@@ -14,7 +14,7 @@ use tauri::{
 };
 
 use crate::{
-    commands::{core, import_export, routing, settings, subscriptions},
+    commands::{core, import_export, routing, subscriptions},
     error::{Error, Result},
     mihomo::process::RuntimeStatus,
     models::{
@@ -528,9 +528,13 @@ async fn handle_action(app: &AppHandle, state: State<'_, AppState>, id: &str) ->
                 .await?;
         }
         "autostart" => {
-            let mut desktop = state.database.desktop_settings()?;
-            desktop.start_on_boot = !desktop.start_on_boot;
-            settings::save_desktop_settings(app.clone(), state, desktop).await?;
+            state
+                .save(app, false, |snapshot| {
+                    let desktop = &mut snapshot.desktop_settings;
+                    desktop.start_on_boot = !desktop.start_on_boot;
+                    Ok(())
+                })
+                .await?;
         }
         "paste" | "scan" => {
             let kind = if id == "paste" {

@@ -178,7 +178,7 @@ IceDesk/
 | **备份恢复** | `export_iceflow_backup(path)` / `import_iceflow_backup(path)` / `export_desktop_snapshot(path)` / `import_desktop_snapshot(path)` | 完整兼容 IceFlow v1 JSON 格式 |
 | **路由与 DNS** | `save_routing_profiles` / `set_active_routing_profile(id)` / `apply_regional_preset(preset)` / `refresh_remote_rule_sets` / `save_dns_settings` | 保存后若核心运行中则自动热重载 |
 | **测速引擎** | `run_tcping(serverIds)` / `run_real_delay_test(serverIds)` / `run_speed_test(serverIds)` / `lookup_exit_ip(serverId)` / `cancel_tests()` | 异步并发执行，通过事件实时流式回传单个节点结果 |
-| **代理控制** | `set_system_proxy_mode(mode)` / `set_tun_enabled(enabled)` / `set_clash_mode(mode)` | 实时变更 WinINET / PAC / Mihomo TUN，若开启 TUN 且无管理员权限返回 `NeedElevation` 状态码引导提权 |
+| **代理控制** | `set_system_proxy_mode(mode)` / `set_tun_enabled(enabled)` / `set_clash_mode(mode)` | 实时变更 WinINET / PAC / Mihomo TUN。启动 TUN 需要管理员权限，缺少权限时返回 `TunNeedsElevation` |
 | **Mihomo 监控** | `get_clash_proxies()` / `select_clash_proxy(group, name)` / `test_clash_group_delay(group)` / `close_clash_connection(id)` / `close_all_clash_connections()` / `flush_fakeip_cache()` | 封装 Mihomo External Controller HTTP 请求 |
 | **设置与系统** | `save_app_settings` / `save_desktop_settings` / `clear_traffic_stats` / `open_config_dir` / `restart_as_admin(enableTunAfterRestart)` / `list_uwp_apps` / `apply_uwp_exemptions(sids)` / `check_updates` / `update_mihomo_core` / `update_geo_assets` | 主题/语言/字号变更不重启核心；入站/DNS/TUN 变更平滑重载 |
 

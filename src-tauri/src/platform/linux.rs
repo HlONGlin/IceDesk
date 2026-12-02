@@ -1,5 +1,6 @@
 use crate::{
     error::{Error, Result},
+    models::AutostartMode,
     platform::{PlatformService, ProxyApply, UwpApp},
 };
 use std::{path::Path, process::Command};
@@ -32,7 +33,7 @@ impl PlatformService for Linux {
         Command::new("xdg-open").arg(path).spawn()?;
         Ok(())
     }
-    fn set_autostart(&self, _: bool) -> Result<()> {
+    fn set_autostart(&self, _: AutostartMode, _: AutostartMode) -> Result<()> {
         Err(Error::Unsupported)
     }
 }

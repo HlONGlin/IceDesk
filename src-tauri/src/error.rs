@@ -4,6 +4,17 @@ use serde::Serialize;
 pub enum Error {
     #[error("NeedElevation")]
     NeedElevation,
+    #[error("TunNeedsElevation")]
+    TunNeedsElevation,
+    #[cfg(windows)]
+    #[error("AutostartCancelled")]
+    AutostartCancelled,
+    #[cfg(windows)]
+    #[error("AutostartAccountMismatch")]
+    AutostartAccountMismatch,
+    #[cfg(windows)]
+    #[error("AutostartFailed")]
+    AutostartFailed,
     #[error("An architecture-matched Wintun DLL is required")]
     WintunMissing,
     #[error("This operation is unavailable on your platform")]

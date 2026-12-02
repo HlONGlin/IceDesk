@@ -11,6 +11,7 @@ import { FormModal, NumberField, SelectField, Tabs, TextArea, TextField, ToggleF
 import { GeoList } from './AboutUpdateModal';
 
 const tabs = ['inbound', 'appearance', 'testingSettings', 'systemProxy', 'tunSettings', 'resources'];
+const autostartChoices = [['off', 'off'], ['standard', 'startOnBootStandard'], ['administrator', 'startOnBootAdmin']] as const;
 
 function SettingsGroup({ title, children }: { title?: string; children: ReactNode }) {
   return <section className="option-group" aria-label={title}>
@@ -29,6 +30,8 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   const [assetBusy, setAssetBusy] = useState(false);
   const a = { ...data.appSettings, ...app };
   const d = { ...data.desktopSettings, ...desk };
+  const autostartMode = d.startOnBoot ? (d.startOnBootAsAdmin ? 'administrator' : 'standard') : 'off';
+  const hadAdminAutostart = data.desktopSettings.startOnBoot && data.desktopSettings.startOnBootAsAdmin;
   const runtime = useWorkspace(state => state.runtime);
   const changeApp = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setApp(old => ({ ...old, [key]: value }));
   const changeDesk = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) => setDesk(old => ({ ...old, [key]: value }));
@@ -85,7 +88,15 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
         </SettingsGroup>
         <SettingsGroup title={t('windowBehavior')}>
           <SelectField label={t('closeBehavior')} value={d.closeToTray ? 'closeToTray' : d.minimizeOnClose ? 'minimizeOnClose' : 'quitOnClose'} options={localized([['closeToTray', 'closeToTray'], ['minimizeOnClose', 'minimizeOnClose'], ['quitOnClose', 'quitOnClose']])} onChange={value => setDesk(old => ({ ...old, closeToTray: value === 'closeToTray', minimizeOnClose: value === 'minimizeOnClose' }))} />
-          {(['doubleClickToActivate', 'alwaysOnTop', 'startOnBoot', 'autoHideOnStart', 'autoCheckUpdate', 'checkUpdateViaProxy', 'allowInsecureSubscriptions'] as const).map(key => <ToggleField key={key} label={t(key)} checked={d[key]} onChange={value => changeDesk(key, value)} />)}
+          {data.platform === 'windows' && <>
+            <SelectField label={t('startOnBoot')} value={autostartMode} options={localized(autostartChoices)} onChange={mode => setDesk(old => ({
+              ...old,
+              startOnBoot: mode !== 'off',
+              startOnBootAsAdmin: mode === 'administrator' || (mode === 'off' && data.desktopSettings.startOnBootAsAdmin),
+            }))} />
+            {(autostartMode === 'administrator' || hadAdminAutostart) && <div className="muted">{t('startOnBootAdminHint')}</div>}
+          </>}
+          {(['alwaysOnTop', 'autoHideOnStart', 'autoCheckUpdate', 'checkUpdateViaProxy', 'allowInsecureSubscriptions'] as const).map(key => <ToggleField key={key} label={t(key)} checked={d[key]} onChange={value => changeDesk(key, value)} />)}
           {(['showPublicIp', 'showTrafficStats', 'showNodeLatency'] as const).map(key => <ToggleField key={key} label={t(key)} checked={a[key]} onChange={value => changeApp(key, value)} />)}
         </SettingsGroup>
       </>}

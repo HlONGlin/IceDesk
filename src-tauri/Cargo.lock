@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "icedesk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2120,6 +2120,7 @@ dependencies = [
  "url",
  "uuid",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
  "winreg",

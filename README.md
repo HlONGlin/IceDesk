@@ -43,17 +43,15 @@
 
 | 下载文件 | 使用方式 |
 | --- | --- |
-| `*_x64-setup.exe` | 运行安装向导，适合日常使用 |
+| `*_x64-setup.exe` | 运行安装向导 |
 | `*.msi` | 使用 Windows Installer 安装 |
-| `*_x64-portable.exe` | 直接运行 |
 | `*_x64-portable.zip` | 解压后运行 `IceDesk.exe`，并保留同级 `resources` 文件夹 |
 | `SHA256SUMS.txt` | 核对下载文件的 SHA‑256 |
 
-1. 打开 IceDesk，在顶部提示点击「下载内核」，或选择已有的 Mihomo 可执行文件。应用内下载会一并准备 Geo 分流数据。
-2. 从「服务器」导入分享链接、订阅、Clash YAML、SIP008 或二维码。已有 v2rayN 数据可直接导入备份。
-3. 选中节点后按 <kbd>Enter</kbd> 连接，再通过状态栏或托盘调整系统代理和路由。启用 TUN 需要管理员权限及匹配系统架构的 Wintun。
+1. 安装或解压后打开 IceDesk，从「服务器」导入分享链接、订阅、Clash YAML、SIP008 或二维码。已有 v2rayN 数据可直接导入备份。
+2. 选中节点后按 <kbd>Enter</kbd> 连接，再通过状态栏或托盘调整系统代理和路由。启用 TUN 需要管理员权限。
 
-ZIP 便携版已附带 Mihomo、Geo 分流数据和 Wintun。请完整解压后运行 `IceDesk.exe`，不要单独移动该文件。压缩包内含第三方组件许可和来源说明。
+EXE、MSI 安装包和 ZIP 便携版均附带 Mihomo、Geo 分流数据、Wintun 及第三方许可说明。使用便携版时，请完整解压并保留 `IceDesk.exe` 同级的 `resources` 文件夹。
 
 ## 主要功能
 

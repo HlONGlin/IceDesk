@@ -209,6 +209,18 @@ fn parse_ssr(body: &str) -> Result<ServerProfile> {
     Ok(node)
 }
 
+pub(super) fn default_reality_mlkem768(node: &ServerProfile) -> bool {
+    // Match the imported Chrome/Vision profile. Older Reality servers can need ML-KEM disabled.
+    node.protocol == Protocol::Vless
+        && node.tls == "reality"
+        && node.flow == "xtls-rprx-vision"
+        && matches!(node.network.as_str(), "" | "tcp" | "raw")
+        && matches!(node.header_type.as_str(), "" | "none")
+        && node.fingerprint == "chrome"
+        && !node.public_key.is_empty()
+        && !node.short_id.is_empty()
+}
+
 fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
     let url = Url::parse(input).map_err(|_| Error::InvalidLink)?;
     let address = address(&url)?;
@@ -277,8 +289,12 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
     {
         node.tls = "tls".into();
     }
+    let mut mlkem768 = None;
     for (key, value) in url.query_pairs().into_owned() {
         match key.as_str() {
+            "type" | "network" if protocol == Protocol::Vless && value == "raw" => {
+                node.network = "tcp".into()
+            }
             "type" | "network" => node.network = value,
             "security" if protocol == Protocol::Vless || protocol == Protocol::Vmess => {
                 node.tls = value
@@ -303,8 +319,8 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
             "pbk" | "publicKey" | "public-key" | "publickey" => node.public_key = value,
             "sid" => node.short_id = value,
             "spx" | "spiderX" => node.spider_x = value,
-            "supportX25519Mlkem768" => {
-                node.support_x25519_mlkem768 = matches!(value.as_str(), "true" | "1")
+            "supportX25519Mlkem768" | "support-x25519mlkem768" => {
+                mlkem768 = Some(value == "1" || value.eq_ignore_ascii_case("true"));
             }
             "allowInsecure" | "insecure" | "skip-cert-verify" => {
                 node.allow_insecure = matches!(value.as_str(), "true" | "1")
@@ -317,6 +333,7 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
             }
         }
     }
+    node.support_x25519_mlkem768 = mlkem768.unwrap_or_else(|| default_reality_mlkem768(&node));
     Ok(node)
 }
 
@@ -482,6 +499,8 @@ pub fn export(node: &ServerProfile) -> Result<String> {
     }
     if node.support_x25519_mlkem768 {
         query.append_pair("supportX25519Mlkem768", "1");
+    } else if default_reality_mlkem768(node) {
+        query.append_pair("supportX25519Mlkem768", "0");
     }
     drop(query);
     if url.query() == Some("") {

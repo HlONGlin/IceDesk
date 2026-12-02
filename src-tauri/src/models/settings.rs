@@ -247,11 +247,11 @@ pub struct DesktopSettings {
     pub visible_columns: Vec<String>,
     pub column_widths: std::collections::BTreeMap<String, u32>,
     pub start_on_boot: bool,
+    pub start_on_boot_as_admin: bool,
     pub auto_hide_on_start: bool,
     pub close_to_tray: bool,
     pub minimize_on_close: bool,
     pub always_on_top: bool,
-    pub double_click_to_activate: bool,
     pub speed_test_concurrency: u64,
     pub speed_test_timeout_ms: u64,
     pub udp_test_target: String,
@@ -282,6 +282,23 @@ pub struct DesktopSettings {
     pub hysteria_default_down: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutostartMode {
+    Off,
+    Standard,
+    Administrator,
+}
+
+impl DesktopSettings {
+    pub fn autostart_mode(&self) -> AutostartMode {
+        match (self.start_on_boot, self.start_on_boot_as_admin) {
+            (false, _) => AutostartMode::Off,
+            (true, false) => AutostartMode::Standard,
+            (true, true) => AutostartMode::Administrator,
+        }
+    }
+}
+
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
@@ -306,11 +323,11 @@ impl Default for DesktopSettings {
             visible_columns: Default::default(),
             column_widths: Default::default(),
             start_on_boot: Default::default(),
+            start_on_boot_as_admin: Default::default(),
             auto_hide_on_start: Default::default(),
             close_to_tray: true,
             minimize_on_close: false,
             always_on_top: false,
-            double_click_to_activate: true,
             speed_test_concurrency: 16,
             speed_test_timeout_ms: 5000,
             udp_test_target: "dns:1.1.1.1".into(),

@@ -170,17 +170,16 @@ pub fn run() {
             {
                 services::tray::hide_window(app.handle());
             }
-            if std::env::args().any(|arg| arg == "--enable-tun") {
-                let app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app.state::<state::AppState>();
-                    if let Err(error) = commands::core::set_tun(&app, &state, true).await {
-                        state.core.log("error", error.to_string());
-                    }
-                });
-            }
             forward_core_events(app.handle().clone(), events);
             watch_core(app.handle().clone());
+            let enable_tun = std::env::args().any(|arg| arg == "--enable-tun");
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                app_handle
+                    .state::<state::AppState>()
+                    .restore_at_startup(&app_handle, enable_tun)
+                    .await;
+            });
             commands::subscriptions::schedule(app.handle().clone());
             commands::system::start_update_check(app.handle().clone());
             commands::system::schedule_geo_updates(app.handle().clone());
@@ -262,7 +261,7 @@ fn forward_core_events(
                 StreamEvent::Connections { payload, visible } => {
                     changed |= traffic.record(&state, &payload).await;
                     if changed && refresh.elapsed().as_secs() >= 3 {
-                        let _ = app.emit("data://changed", ());
+                        let _ = app.emit_to("main", "traffic://totals-changed", ());
                         refresh = std::time::Instant::now();
                         changed = false;
                     }

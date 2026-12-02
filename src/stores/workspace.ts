@@ -3,11 +3,12 @@ import type { Bootstrap, Connections, ImportPreview, LogEntry, Release, RuntimeS
 import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
 export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
-export interface Modal { name: ModalName; id?: string; ids?: string[]; protocol?: Protocol; mode?: 'chain' | 'balance' | 'custom'; tab?: string; text?: string; confirm?: () => Promise<unknown> }
+export interface Modal { name: ModalName; id?: string; ids?: string[]; protocol?: Protocol; mode?: 'chain' | 'balance' | 'custom'; tab?: string; text?: string; confirm?: () => Promise<unknown>; focusConfirm?: boolean }
+export type PendingImport = ImportPreview & { defaultTargetGroupId?: string };
 export type InspectorTab = 'logs' | 'proxies' | 'connections';
 export type TestColumn = 'latency' | 'udpLatency' | 'speed' | 'exitIp';
 export interface TestCell { outcome: 'running' | 'failed' | 'skipped'; speedMbps?: number | null }
-type TestRow = Partial<Record<TestColumn, TestCell>>;
+export type TestRow = Partial<Record<TestColumn, TestCell>>;
 type TestMeasurement = Partial<Pick<ServerProfile, 'latencyMs' | 'udpLatencyMs' | 'lastLatencyKind' | 'speedMbps' | 'exitIpInfo'>>;
 
 export function withTestMeasurements(store: ServerStore, measurements?: ReadonlyMap<string, TestMeasurement>): ServerStore {
@@ -40,15 +41,16 @@ interface Workspace {
   anchor?: string;
   tab: InspectorTab;
   modal?: Modal;
-  imports: ImportPreview[];
+  imports: PendingImport[];
   toasts: (Toast & { id: number })[];
   busy: number;
-  setData: (data: Bootstrap) => void;
+  setData: (data: Bootstrap, runtimeAtRequest?: RuntimeStatus | null) => void;
   setStore: (store: ServerStore) => void;
+  setGroup: (id: string | null) => void;
   setSnapshot: (snapshot: Snapshot) => void;
   setDesktop: (desktopSettings: DesktopSettings) => void;
   open: (modal?: Modal) => void;
-  addImport: (preview: ImportPreview) => void;
+  addImport: (preview: PendingImport) => void;
   dismissImport: () => void;
   toast: (value: Toast) => void;
 }
@@ -113,7 +115,18 @@ export const useWorkspace = create<Workspace>((set) => ({
     if (!state.data || !measurements.size) return next;
     return { ...next, data: { ...state.data, store: withTestMeasurements(state.data.store, measurements) } };
   }),
-  setData: data => set(current => ({ data, runtime: data.runtimeStatus, ...groupSelection(data.store, current) })),
+  setData: (data, runtimeAtRequest) => set(current => ({
+    data,
+    runtime: runtimeAtRequest !== undefined && current.runtime !== (runtimeAtRequest ?? undefined)
+      ? current.runtime ?? data.runtimeStatus
+      : data.runtimeStatus,
+    ...groupSelection(data.store, current),
+  })),
+  setGroup: selectedGroupId => set(current => {
+    if (!current.data || current.data.store.selectedGroupId === selectedGroupId) return current;
+    const store = { ...current.data.store, selectedGroupId };
+    return { data: { ...current.data, store }, ...groupSelection(store, current) };
+  }),
   setStore: store => set(current => {
     const group = groupSelection(store, current);
     if (group.group !== undefined || !current.selected.length) {

@@ -12,6 +12,17 @@ void i18n.use(initReactI18next).init({
 });
 export default i18n;
 
+export function errorMessage(message: string, t: TFunction) {
+  if (message === 'TunNeedsElevation') return t('tunPermissionRequired');
+  if (message === 'An architecture-matched Wintun DLL is required') return t('tundll');
+  if (message === 'No Mihomo executable was found') return t('mihomoMissing');
+  if (message === 'NeedElevation') return t('permissionRequired');
+  if (message === 'AutostartCancelled') return t('autostartCancelled');
+  if (message === 'AutostartAccountMismatch') return t('autostartAccountMismatch');
+  if (message === 'AutostartFailed') return t('autostartFailed');
+  return message;
+}
+
 const stockRoutes: Record<string, readonly [string, string]> = {
   default: ['绕过大陆', 'routeBypassChina'],
   global: ['全局代理', 'routeGlobal'],

@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import i18n from '../../i18n';
 import { desktop } from '../../lib/tauri';
 import { useWorkspace } from '../../stores/workspace';
 import type { Bootstrap, TestProgress } from '../../types/ipc';
 import type { ServerProfile, ServerStore } from '../../types/models';
+import WorkspaceModals from '../modals/WorkspaceModals';
 import ProfileTable from './ProfileTable';
 import { runTest } from './profileActions';
 
@@ -15,15 +18,73 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderTable(data: Bootstrap) {
+function renderTable(data: Bootstrap, children?: ReactNode) {
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(240);
   useWorkspace.getState().setData(data);
   function Table() {
     const current = useWorkspace(state => state.data!);
     return <ProfileTable data={current} fitRequest={0} compact />;
   }
-  render(<Table />);
+  render(<><Table />{children}</>);
 }
+
+it('opens the clicked node for editing on double-click with the core stopped', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const data = {
+    store: {
+      servers: [{ id: 'edge', name: 'Edge' }, { id: 'other', name: 'Other' }],
+      subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL',
+    },
+    desktopSettings: { visibleColumns: ['alias'], columnWidths: {} },
+    appSettings: {},
+    runtimeStatus: { running: false, coreReady: true },
+  } as unknown as Bootstrap;
+  const activate = vi.spyOn(desktop, 'activate');
+  renderTable(data);
+  fireEvent.doubleClick(screen.getByText('Other'));
+  expect(useWorkspace.getState().modal).toEqual({ name: 'node', id: 'other' });
+  expect(activate).not.toHaveBeenCalled();
+});
+
+it('focuses confirmation for Delete, allows Escape, and deletes only the selected nodes on confirmation', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const data = {
+    store: {
+      servers: [{ id: 'edge', name: 'Edge' }, { id: 'west', name: 'West' }, { id: 'other', name: 'Other' }],
+      subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL',
+    },
+    desktopSettings: { visibleColumns: ['alias'], columnWidths: {} },
+    appSettings: {},
+  } as unknown as Bootstrap;
+  const remove = vi.spyOn(desktop, 'deleteServers').mockResolvedValue({ ...data.store, servers: data.store.servers.slice(2) });
+  function ShortcutsAndDialogs() {
+    useKeyboardShortcuts();
+    return <WorkspaceModals data={data} />;
+  }
+  renderTable(data, <ShortcutsAndDialogs />);
+  fireEvent.click(screen.getByText('Edge'));
+  fireEvent.click(screen.getByText('West'), { ctrlKey: true });
+  const table = document.activeElement!;
+
+  fireEvent.keyDown(table, { key: 'Delete' });
+  expect(screen.getByRole('dialog').textContent).toContain('删除选中的 2 个节点？');
+  const confirm = screen.getByRole('button', { name: '确认' });
+  expect(document.activeElement).toBe(confirm);
+  expect(remove).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(confirm, { key: 'Escape' });
+  await waitFor(() => expect(document.activeElement).toBe(table));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(table, { key: 'Delete' });
+  fireEvent.click(screen.getByRole('button', { name: '确认' }));
+  await waitFor(() => expect(document.activeElement).toBe(table));
+  expect(remove).toHaveBeenCalledExactlyOnceWith(['edge', 'west']);
+  expect(screen.queryByText('Edge')).toBeNull();
+  expect(screen.queryByText('West')).toBeNull();
+  expect(screen.getByText('Other')).toBeDefined();
+});
 
 it('replaces TCP and UDP results in the same cell as each test runs', async () => {
   await i18n.changeLanguage('zh-CN');

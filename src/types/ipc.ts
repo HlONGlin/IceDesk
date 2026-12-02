@@ -50,6 +50,7 @@ export type WorkspaceSettings = Partial<Pick<DesktopSettings, 'layoutMode' | 'sp
 export interface Events {
   'runtime://status': RuntimeStatus;
   'runtime://traffic': Traffic;
+  'traffic://totals-changed': null;
   'monitor://log': LogEntry[];
   'monitor://connections': Connections;
   'test://progress': TestProgress[];
@@ -57,6 +58,7 @@ export interface Events {
   'import://deeplink': null;
   'tray://choose-node': null;
   'data://changed': null;
+  'group://selected': string | null;
   'workspace://changed': DesktopSettings;
   'app://toast': Toast;
   'app://update': Release;

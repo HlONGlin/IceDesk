@@ -77,7 +77,46 @@ impl Database {
         get_setting(&connection, "app")
     }
 
+    pub fn select_group(&self, group: Option<&str>) -> Result<bool> {
+        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
+        if let Some(id) = group {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_groups WHERE id=?1 UNION ALL SELECT 1 FROM subscriptions WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::NotFound);
+            }
+        }
+        let mut store: ServerStore = get_setting(&connection, "store")?;
+        if store.selected_group_id.as_deref() == group {
+            return Ok(false);
+        }
+        store.selected_group_id = group.map(str::to_owned);
+        set_setting(&connection, "store", &store)?;
+        Ok(true)
+    }
+
+    pub fn resume_core(&self) -> Result<bool> {
+        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
+        get_setting(&connection, "resume_core")
+    }
+
+    pub fn set_resume_core(&self, enabled: bool) -> Result<()> {
+        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
+        set_setting(&connection, "resume_core", &enabled)
+    }
+
     pub fn mutate(&self, apply: impl FnOnce(&mut Snapshot) -> Result<()>) -> Result<Snapshot> {
+        self.mutate_with_resume_core(None, apply)
+    }
+
+    pub fn mutate_with_resume_core(
+        &self,
+        resume_core: Option<bool>,
+        apply: impl FnOnce(&mut Snapshot) -> Result<()>,
+    ) -> Result<Snapshot> {
         let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let today = Local::now().date_naive();
@@ -114,6 +153,11 @@ impl Database {
         set_setting(&transaction, "store", &metadata)?;
         set_setting(&transaction, "app", &after.app_settings)?;
         set_setting(&transaction, "desktop", &after.desktop_settings)?;
+        if metadata.selected_id.is_none() {
+            set_setting(&transaction, "resume_core", &false)?;
+        } else if let Some(enabled) = resume_core {
+            set_setting(&transaction, "resume_core", &enabled)?;
+        }
         let committed = load(&transaction, today)?;
         transaction.commit()?;
         Ok(committed)
@@ -259,6 +303,87 @@ fn load(db: &Connection, day: NaiveDate) -> Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_whether_to_resume_the_core_across_database_reopens() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("icedesk.sqlite3");
+        let db = Database::open(&path).unwrap();
+        let node = crate::parser::share_links::parse("socks5://example.test:1080").unwrap();
+        let id = node.id.clone();
+        db.mutate(|snapshot| {
+            snapshot.store.servers.push(node);
+            snapshot.store.selected_id = Some(id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!db.resume_core().unwrap());
+
+        db.mutate_with_resume_core(Some(true), |_| Ok(())).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert!(db.resume_core().unwrap());
+        assert_eq!(db.base_snapshot().unwrap().store.selected_id.as_deref(), Some(id.as_str()));
+
+        db.set_resume_core(false).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert!(!db.resume_core().unwrap());
+        assert_eq!(db.base_snapshot().unwrap().store.selected_id.as_deref(), Some(id.as_str()));
+
+        db.set_resume_core(true).unwrap();
+        db.mutate(|snapshot| {
+            snapshot.store.selected_id = None;
+            snapshot.store.servers.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(!db.resume_core().unwrap());
+    }
+
+    #[test]
+    fn persists_group_selection_as_store_metadata() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.mutate(|snapshot| {
+            snapshot.store.local_groups.push(crate::models::LocalGroup {
+                id: "local".into(),
+                name: "Local".into(),
+                ..Default::default()
+            });
+            snapshot
+                .store
+                .subscriptions
+                .push(crate::models::Subscription {
+                    id: "subscription".into(),
+                    name: "Subscription".into(),
+                    url: "https://example.test/sub".into(),
+                    ..Default::default()
+                });
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(db.select_group(Some("local")).unwrap());
+        assert!(!db.select_group(Some("local")).unwrap());
+        assert!(db.select_group(Some("subscription")).unwrap());
+        assert!(matches!(
+            db.select_group(Some("missing")),
+            Err(Error::NotFound)
+        ));
+        let store = db.base_snapshot().unwrap().store;
+        assert_eq!(store.selected_group_id.as_deref(), Some("subscription"));
+        assert_eq!(
+            (store.local_groups.len(), store.subscriptions.len()),
+            (1, 1)
+        );
+        assert!(db.select_group(None).unwrap());
+        assert!(db
+            .base_snapshot()
+            .unwrap()
+            .store
+            .selected_group_id
+            .is_none());
+    }
 
     #[test]
     fn upgrades_stock_bypass_order_once_and_preserves_custom_rules() {
