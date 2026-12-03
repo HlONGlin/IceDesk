@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#界面预览">界面预览</a> ·
   <a href="#安装与上手">安装指南</a> ·
   <a href="#主要功能">功能一览</a> ·
   <a href="#备份与迁移">备份与迁移</a> ·
@@ -19,23 +20,62 @@
 
 ## 界面预览
 
-<p align="center">
-  <a href="docs/screenshots/workspace.png"><img src="docs/screenshots/workspace.png" alt="IceDesk 工作台，节点表格在同一列展示 TCP 或 UDP 延迟，下方为运行日志" width="100%"></a>
-</p>
+以下为 **IceDesk 0.1.3** 的界面截图。节点、订阅地址、测速结果和连接记录均为演示数据。点击图片可查看原图。
 
-<p align="center"><sub>IceDesk 上下分栏工作台，节点与测速数值为演示数据。</sub></p>
+### 工作台
 
-![IceDesk 分组管理窗口，右侧可设置分组类型、订阅地址、前置和落地节点](docs/screenshots/groups.png)
+[![IceDesk 浅色工作台，上方是带有 TCP 和 UDP 延迟结果的节点表格，下方是运行日志](docs/screenshots/workspace.png)](docs/screenshots/workspace.png)
 
-<p align="center"><sub>订阅与本地分组管理，节点和订阅地址均为合成演示数据。</sub></p>
+在默认的上下分栏中，上方切换分组和测速，下方可查看运行日志、策略组或实时连接。TCP 与 UDP 测试结果共用一列，状态栏可直接切换系统代理和路由。
 
-![IceDesk 路由设置，依次展示路由方案、规则列表和选中规则的编辑项](docs/screenshots/routing.png)
+<details>
+<summary>查看深色主题与实时连接</summary>
 
-<p align="center"><sub>在同一个窗口切换路由方案、调整规则顺序和编辑匹配条件。</sub></p>
+[![薄荷绿深色工作台，下方的实时连接显示目标地址、代理链、匹配规则及进程](docs/screenshots/connections-dark.png)](docs/screenshots/connections-dark.png)
 
-![IceDesk 代理链编辑器，左侧可按分组搜索节点，右侧可调整代理链顺序](docs/screenshots/chain.png)
+</details>
 
-<p align="center"><sub>从可用节点中批量添加成员，再调整前置与落地节点的顺序。</sub></p>
+### 路由与节点组织
+
+[![路由编辑器从左到右展示路由方案、规则列表和规则编辑区](docs/screenshots/routing.png)](docs/screenshots/routing.png)
+
+在同一个窗口切换路由方案、调整匹配顺序，并为指定域名选择出站节点或分组。
+
+<table>
+  <tr>
+    <th width="50%">订阅与分组</th>
+    <th width="50%">代理链</th>
+  </tr>
+  <tr>
+    <td valign="top">
+      <a href="docs/screenshots/groups.png"><img src="docs/screenshots/groups.png" alt="分组管理窗口中的分组类型、订阅地址、前置节点和落地节点"></a><br>
+      转换分组类型，设置订阅刷新间隔、筛选规则和前置或落地节点。
+    </td>
+    <td valign="top">
+      <a href="docs/screenshots/chain.png"><img src="docs/screenshots/chain.png" alt="代理链编辑器的可用节点列表和按连接顺序排列的两跳节点"></a><br>
+      按分组搜索候选节点，批量添加后调整各跳的连接顺序。
+    </td>
+  </tr>
+</table>
+
+### 外观与 Windows 托盘
+
+<table>
+  <tr>
+    <th width="73%">外观设置</th>
+    <th width="27%">托盘菜单</th>
+  </tr>
+  <tr>
+    <td valign="top">
+      <a href="docs/screenshots/appearance.png"><img src="docs/screenshots/appearance.png" alt="参数设置中的五套主题卡片、夜间模式和窗口布局选项"></a><br>
+      选择主题、夜间模式、窗口布局及开机启动方式。
+    </td>
+    <td valign="top">
+      <a href="docs/screenshots/tray.png"><img src="docs/screenshots/tray.png" alt="托盘菜单显示系统代理选项和当前路由、分组及节点"></a><br>
+      快速切换路由、分组和节点。分组选择与主窗口同步。
+    </td>
+  </tr>
+</table>
 
 ## 安装与上手
 
