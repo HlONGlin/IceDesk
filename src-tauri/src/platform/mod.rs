@@ -80,6 +80,16 @@ pub fn hook_shutdown(app: &tauri::AppHandle) {
     let _ = app;
 }
 
+#[cfg(windows)]
+pub const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-sync --disable-extensions --disable-default-apps --renderer-process-limit=2 --js-flags=--max-old-space-size=128";
+
+pub fn apply_webview_memory_target(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    windows::apply_webview_memory_target(window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
     #[cfg(windows)]
     windows::set_webview_background(window, background);

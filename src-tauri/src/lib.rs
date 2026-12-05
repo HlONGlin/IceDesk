@@ -136,10 +136,13 @@ pub fn run() {
                 .find(|window| window.label == "main")
                 .ok_or("Missing main window configuration")?;
             // Windows draws its own title bar inside the web UI.
-            WebviewWindowBuilder::from_config(app.handle(), main_window)?
+            let builder = WebviewWindowBuilder::from_config(app.handle(), main_window)?
                 .decorations(!cfg!(windows))
-                .shadow(true)
-                .build()?;
+                .shadow(true);
+            #[cfg(windows)]
+            let builder = builder.additional_browser_args(platform::WEBVIEW_BROWSER_ARGS);
+            let main_webview = builder.build()?;
+            platform::apply_webview_memory_target(&main_webview);
             services::tray::sync_window(app.handle(), snapshot.desktop_settings.always_on_top);
             services::tray::install(app.handle(), &snapshot)?;
             let _ = commands::settings::register_hotkeys(
@@ -197,15 +200,34 @@ pub fn run() {
             if window.label() == services::tray::popup::LABEL {
                 match event {
                     WindowEvent::Focused(false) => {
-                        let _ = window.hide();
+                        services::tray::popup::dismiss(window.app_handle());
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = window.hide();
+                        services::tray::popup::dismiss(window.app_handle());
                     }
                     _ => {}
                 }
                 return;
+            }
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::Resized(_) => {
+                        if let Some(webview) = window.app_handle().get_webview_window("main") {
+                            if webview.is_minimized().unwrap_or(false) {
+                                platform::set_webview_background(&webview, true);
+                            }
+                        }
+                    }
+                    WindowEvent::Focused(true) => {
+                        if let Some(webview) = window.app_handle().get_webview_window("main") {
+                            if !webview.is_minimized().unwrap_or(false) {
+                                platform::set_webview_background(&webview, false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if let Ok(settings) = window

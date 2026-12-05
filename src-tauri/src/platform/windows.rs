@@ -567,6 +567,21 @@ pub fn watch_proxy_host() -> bool {
     true
 }
 
+pub fn apply_webview_memory_target(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| unsafe {
+        let controller = webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        if let Ok(memory) = core.cast::<ICoreWebView2_19>() {
+            let _ = memory.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+    });
+}
+
 pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, TrySuspendCompletedHandler};
     use windows_core::Interface;
@@ -577,12 +592,7 @@ pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
             return;
         };
         if let Ok(memory) = core.cast::<ICoreWebView2_19>() {
-            let level = if background {
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-            } else {
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-            };
-            let _ = memory.SetMemoryUsageTargetLevel(level);
+            let _ = memory.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         }
         if let Ok(suspension) = core.cast::<ICoreWebView2_3>() {
             if background {

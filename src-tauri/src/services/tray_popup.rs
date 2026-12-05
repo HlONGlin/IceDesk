@@ -18,7 +18,7 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(window) = app.get_webview_window(LABEL) {
         return Ok(window);
     }
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#tray".into()))
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#tray".into()))
         .title("IceDesk")
         .inner_size(WIDTH, HEIGHT)
         .decorations(false)
@@ -28,19 +28,16 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .focused(false)
         .visible(false)
         .disable_drag_drop_handler()
-        .build()
+        .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
+        .build()?;
+    crate::platform::apply_webview_memory_target(&window);
+    Ok(window)
 }
 
 pub(super) fn install(app: &AppHandle, content: TrayMenu) -> tauri::Result<()> {
+    // Create the tray-menu WebView2 strictly on first tray right-click so startup
+    // never pays for a second idle renderer process (~65-80 MB Working Set).
     app.manage(MenuState(Mutex::new(content)));
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let main_handle = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            let _ = ensure_window(&main_handle);
-        });
-    });
     Ok(())
 }
 
@@ -76,14 +73,21 @@ pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Res
         window.set_position(PhysicalPosition::new(next_x, next_y.clamp(top, bottom)))?;
         window.set_size(PhysicalSize::new(width, height))?;
     }
+    crate::platform::set_webview_background(&window, false);
     window.show()?;
     window.set_focus()?;
     Ok(())
 }
 
+pub fn hide_popup(window: &WebviewWindow) {
+    if window.hide().is_ok() {
+        crate::platform::set_webview_background(window, true);
+    }
+}
+
 pub fn dismiss(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.hide();
+        hide_popup(&window);
     }
 }
 
@@ -119,6 +123,7 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
             return Ok(());
         }
         window.hide().map_err(|_| Error::Platform)?;
+        crate::platform::set_webview_background(&window, true);
         if id == "scan" {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -130,6 +135,7 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
         }
     } else {
         window.hide().map_err(|_| Error::Platform)?;
+        crate::platform::set_webview_background(&window, true);
     }
     Ok(())
 }
