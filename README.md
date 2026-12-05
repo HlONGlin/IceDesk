@@ -7,7 +7,7 @@
 <p align="center"><strong>IceFlow 的 Windows 桌面代理客户端，使用 Mihomo 内核</strong></p>
 
 <p align="center">
-  <a href="https://github.com/HlONGlin/IceDesk/releases/latest"><img src="https://img.shields.io/github/v/release/HlONGlin/IceDesk?label=Download%20for%20Windows%20x64&amp;style=for-the-badge&amp;labelColor=172554&amp;color=2563eb" alt="下载 Windows x64 最新版"></a>
+  <a href="https://github.com/HlONGlin/IceDesk/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows%20x64-2563eb?style=for-the-badge" alt="下载 Windows x64 最新版"></a>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ## 界面预览
 
-以下为 **IceDesk 0.1.4** 的界面截图。节点、订阅地址、测速结果和连接记录均为演示数据。点击图片可查看原图。
+以下为 **IceDesk** 的界面截图。节点、订阅地址、测速结果和连接记录均为演示数据。点击图片可查看原图。
 
 ### 工作台
 
