@@ -181,14 +181,18 @@ pub fn start(
                                             last_traffic_emit = now;
                                         }
                                     }
-                                    // 连接数据 - 节流到 2 FPS (500ms)，只在副面板可见时推送
+                                    // 连接数据 - 副面板可见时 2 FPS (500ms)，隐藏时 1 FPS 仅供后端流量累计
                                     _ => {
-                                        if show_connections.load(Ordering::Relaxed) {
-                                            let now = std::time::Instant::now();
-                                            if now.duration_since(last_connections_emit) >= Duration::from_millis(500) {
-                                                let _ = events.send(StreamEvent::Connections { port, payload, visible: true });
-                                                last_connections_emit = now;
-                                            }
+                                        let visible = show_connections.load(Ordering::Relaxed);
+                                        let min_interval = if visible {
+                                            Duration::from_millis(500)
+                                        } else {
+                                            Duration::from_millis(1000)
+                                        };
+                                        let now = std::time::Instant::now();
+                                        if now.duration_since(last_connections_emit) >= min_interval {
+                                            let _ = events.send(StreamEvent::Connections { port, payload, visible });
+                                            last_connections_emit = now;
                                         }
                                     }
                                 }

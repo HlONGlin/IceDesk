@@ -45,7 +45,7 @@ class PerformanceMonitor {
   private metrics: PerformanceMetrics = {};
   private ipcTimings: number[] = [];
   private maxIPCTimings = 100;
-  private enabled = true;
+  private enabled = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('perf');
 
   /**
    * 启用/禁用监控

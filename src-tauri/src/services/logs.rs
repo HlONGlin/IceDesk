@@ -1,4 +1,10 @@
-use std::{borrow::Cow, fmt::Write as _, fs, io::Write, path::Path};
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    fs,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
 
 use chrono::NaiveDate;
 
@@ -7,6 +13,7 @@ use crate::{mihomo::streams::LogEntry, state::AppState};
 #[derive(Default)]
 pub struct LogWriter {
     last_cleanup: Option<(NaiveDate, u64)>,
+    open_file: Option<(PathBuf, NaiveDate, BufWriter<fs::File>)>,
     buffer: String,
 }
 
@@ -26,6 +33,9 @@ impl LogWriter {
     fn write_batch(&mut self, dir: &Path, today: NaiveDate, days: u64, entries: &[LogEntry]) {
         let days = days.min(365);
         if self.last_cleanup != Some((today, days)) {
+            if days == 0 {
+                self.open_file = None;
+            }
             if fs::create_dir_all(dir).is_err() {
                 return;
             }
@@ -50,13 +60,25 @@ impl LogWriter {
                 entry.timestamp, entry.level, entry.source, message
             );
         }
-        if fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("{today}.log")))
-            .and_then(|mut log| log.write_all(self.buffer.as_bytes()))
-            .is_err()
-        {
+
+        let needs_reopen = self
+            .open_file
+            .as_ref()
+            .is_none_or(|(open_dir, open_day, _)| open_dir != dir || *open_day != today);
+        if needs_reopen {
+            self.open_file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{today}.log")))
+                .ok()
+                .map(|file| (dir.to_path_buf(), today, BufWriter::new(file)));
+        }
+
+        let ok = self.open_file.as_mut().is_some_and(|(_, _, writer)| {
+            writer.write_all(self.buffer.as_bytes()).is_ok() && writer.flush().is_ok()
+        });
+        if !ok {
+            self.open_file = None;
             self.last_cleanup = None;
         }
     }

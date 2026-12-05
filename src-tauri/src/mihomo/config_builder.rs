@@ -134,7 +134,7 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
     } else {
         active_name
     };
-    let fast_selection = mode == RoutingMode::Rule
+    let fast_selection = matches!(mode, RoutingMode::Rule | RoutingMode::Global)
         && !desktop.config_override_yaml_enabled
         && front.is_none()
         && landing.is_none()
@@ -229,6 +229,8 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
     runtime.insert("proxies".into(), json!(compiler.proxies));
     let mut groups = vec![json!({"name":"PROXY", "type":"select", "proxies":candidates})];
     groups.extend(compiler.groups);
+    // Mihomo's implicit GLOBAL starts at DIRECT. Follow the active IceDesk selector instead.
+    groups.push(json!({"name":"GLOBAL", "type":"select", "proxies":["PROXY"]}));
     runtime.insert("proxy-groups".into(), Value::Array(groups));
     runtime.insert("rules".into(), json!(rules));
     if !providers.is_empty() {

@@ -8,9 +8,9 @@ import ProfileToolbar from '../profiles/ProfileToolbar';
 import ProfileTable from '../profiles/ProfileTable';
 import BulkTestOverlay from '../profiles/BulkTestOverlay';
 import InspectorPanel from '../inspector/InspectorPanel';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-export default function MainWorkspace({ data }: { data: Bootstrap }) {
+export default memo(function MainWorkspace({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
   const desk = data.desktopSettings;
   const stacked = desk.layoutMode === 'VERTICAL';
@@ -39,4 +39,4 @@ export default function MainWorkspace({ data }: { data: Bootstrap }) {
   }}><Panel minSize={28} defaultSize={defaultRatio * 100}>{profiles}</Panel>
     <PanelResizeHandle aria-label={t('resizePanels')} className={'split-handle' + (stacked ? ' stacked' : '')}><i aria-hidden="true" /></PanelResizeHandle><Panel minSize={24} defaultSize={(1 - defaultRatio) * 100}>{monitor}</Panel>
   </PanelGroup>}</main>;
-}
+});

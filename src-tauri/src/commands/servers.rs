@@ -66,7 +66,7 @@ pub async fn save_server(
     }
     crate::models::backup::validate_server(&server)?;
     let saved = state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             if server.subscription_id.is_some()
                 || snapshot.store.local_groups.iter().any(|group| {
                     Some(&group.id) == server.group_id.as_ref()
@@ -105,9 +105,10 @@ pub async fn delete_servers(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<ServerStore> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     Ok(state
-        .save(&app, true, |snapshot| {
-            remove_matching(&mut snapshot.store, |node| ids.contains(&node.id));
+        .save_ui(&app, true, |snapshot| {
+            remove_matching(&mut snapshot.store, |node| id_set.contains(node.id.as_str()));
             Ok(())
         })
         .await?
@@ -120,13 +121,14 @@ pub async fn clone_servers(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<ServerStore> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     Ok(state
-        .save(&app, false, |snapshot| {
+        .save_ui(&app, false, |snapshot| {
             let copies: Vec<_> = snapshot
                 .store
                 .servers
                 .iter()
-                .filter(|node| ids.contains(&node.id))
+                .filter(|node| id_set.contains(node.id.as_str()))
                 .cloned()
                 .map(|mut node| {
                     node.id = new_id();
@@ -151,15 +153,16 @@ pub async fn move_servers_to_group(
     ids: Vec<String>,
     target_group_id: Option<String>,
 ) -> Result<ServerStore> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let mut template = ServerProfile::default();
             assign_group(&snapshot.store, &mut template, target_group_id.as_deref())?;
             for node in snapshot
                 .store
                 .servers
                 .iter_mut()
-                .filter(|node| ids.contains(&node.id))
+                .filter(|node| id_set.contains(node.id.as_str()))
             {
                 node.group_id.clone_from(&template.group_id);
                 node.subscription_id.clone_from(&template.subscription_id);
@@ -183,7 +186,7 @@ pub async fn reorder_servers(
         .map(|(index, id)| (id.as_str(), index))
         .collect();
     Ok(state
-        .save(&app, false, |snapshot| {
+        .save_ui(&app, false, |snapshot| {
             let mut ordered: Vec<_> = snapshot
                 .store
                 .servers
@@ -212,8 +215,9 @@ pub async fn deduplicate_servers(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<ServerStore> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let active = snapshot.store.selected_id.clone();
             let mut seen = HashSet::new();
             if let Some(node) = snapshot
@@ -225,7 +229,7 @@ pub async fn deduplicate_servers(
                 seen.insert(parser::identity(node));
             }
             remove_matching(&mut snapshot.store, |node| {
-                (ids.is_empty() || ids.contains(&node.id))
+                (id_set.is_empty() || id_set.contains(node.id.as_str()))
                     && Some(&node.id) != active.as_ref()
                     && !seen.insert(parser::identity(node))
             });
@@ -241,10 +245,11 @@ pub async fn remove_invalid_servers(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<ServerStore> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             remove_matching(&mut snapshot.store, |node| {
-                (ids.is_empty() || ids.contains(&node.id))
+                (id_set.is_empty() || id_set.contains(node.id.as_str()))
                     && node.latency_ms.is_some_and(|latency| latency < 0)
             });
             Ok(())

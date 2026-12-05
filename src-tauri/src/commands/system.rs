@@ -167,7 +167,7 @@ pub async fn update_mihomo_core(app: AppHandle, state: State<'_, AppState>) -> R
         updater::geo(state.core.directory(), &settings.geo_source_mirror).await?;
     }
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             snapshot.desktop_settings.core_path = Some(path.to_string_lossy().into_owned());
             Ok(())
         })
@@ -244,7 +244,7 @@ pub async fn set_core_path(
         return Err(crate::error::Error::CoreMissing);
     }
     state
-        .save(&app, true, |data| {
+        .save_ui(&app, true, |data| {
             data.desktop_settings.core_path = path;
             Ok(())
         })
@@ -286,7 +286,7 @@ pub fn start_update_check(app: AppHandle) {
             };
             if let Ok(info) = updater::check(state.core.directory(), channel.as_ref()).await {
                 if let Some(release) = info.app {
-                    let _ = app.emit("app://update", release);
+                    let _ = app.emit_to("main", "app://update", release);
                 }
             }
             return;

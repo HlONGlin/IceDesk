@@ -213,7 +213,7 @@ fn queue_import(app: &AppHandle, state: &AppState, view: ImportPreview) -> Resul
         pending.push(view);
     }
     crate::services::tray::show_window(app);
-    let _ = app.emit("import://deeplink", ());
+    let _ = app.emit_to("main", "import://deeplink", ());
     Ok(())
 }
 
@@ -247,7 +247,7 @@ pub async fn commit_import(
         return Err(Error::NotFound);
     }
     let result = state
-        .save(&app, false, |snapshot| {
+        .save_ui(&app, false, |snapshot| {
             match &data {
                 ImportData::Nodes(parsed) => {
                     let nodes = if request.import_raw {
@@ -395,7 +395,7 @@ pub async fn import_iceflow_backup(
     let document = BackupDocument::decode(&read_limited(Path::new(&path), MAX_BACKUP_BYTES)?)?;
     state.stop(&app).await?;
     let snapshot = state
-        .save(&app, false, |snapshot| {
+        .save_ui(&app, false, |snapshot| {
             snapshot.store = document.store;
             snapshot.app_settings = document.settings;
             if let Some(route) = snapshot
@@ -469,7 +469,7 @@ pub async fn import_desktop_snapshot(
     }
     state.stop(&app).await?;
     state
-        .save(&app, false, |current| {
+        .save_ui(&app, false, |current| {
             snapshot.desktop_settings.start_on_boot = current.desktop_settings.start_on_boot;
             snapshot.desktop_settings.start_on_boot_as_admin =
                 current.desktop_settings.start_on_boot_as_admin;

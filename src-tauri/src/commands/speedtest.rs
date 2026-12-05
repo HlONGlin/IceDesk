@@ -27,7 +27,7 @@ async fn run(
         return Ok(state.database.snapshot()?.store);
     }
     let stored = state
-        .save(app, false, |snapshot| {
+        .save_ui(app, false, |snapshot| {
             for node in &mut snapshot.store.servers {
                 if let Some(measurements) = results.remove(&node.id) {
                     for (kind, result) in measurements {

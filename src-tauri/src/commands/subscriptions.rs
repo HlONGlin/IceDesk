@@ -29,7 +29,7 @@ pub async fn save_local_group(
         group.id = new_id();
     }
     let saved = state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             if let Some(existing) = snapshot
                 .store
                 .local_groups
@@ -55,7 +55,7 @@ pub async fn delete_local_group(
     id: String,
 ) -> Result<ServerStore> {
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let groups = &mut snapshot.store.local_groups;
             let position = groups
                 .iter()
@@ -79,7 +79,7 @@ pub async fn save_subscription(
         subscription.id = new_id();
     }
     let saved = state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             subscription::validate(
                 &subscription,
                 snapshot.desktop_settings.allow_insecure_subscriptions,
@@ -116,7 +116,7 @@ pub async fn convert_group(
     conversion: GroupConversion,
 ) -> Result<ServerStore> {
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             apply_conversion(
                 &mut snapshot.store,
                 conversion,
@@ -209,7 +209,7 @@ pub async fn delete_subscription(
     id: String,
 ) -> Result<ServerStore> {
     Ok(state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let groups = &mut snapshot.store.subscriptions;
             let position = groups
                 .iter()
@@ -230,7 +230,7 @@ pub async fn reorder_groups(
     ids: Vec<String>,
 ) -> Result<ServerStore> {
     Ok(state
-        .save(&app, false, |snapshot| {
+        .save_ui(&app, false, |snapshot| {
             snapshot.store.group_order = ids;
             Ok(())
         })
@@ -284,7 +284,8 @@ async fn update(
     let total = subscriptions.len();
     let mut failed = 0;
     let mut completed = 0;
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "subscription://progress",
         Progress {
             completed,
@@ -324,7 +325,8 @@ async fn update(
             },
         );
     }
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "subscription://progress",
         Progress {
             completed,

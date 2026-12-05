@@ -26,11 +26,25 @@ export function profileLatencyOrder(node: ServerProfile) {
 const compareNames = new Intl.Collator(undefined, { numeric: true }).compare;
 
 export function visibleProfiles(store: ProfileLists, group: string, search: string, sort: GroupSort) {
-  const term = search.trim().toLocaleLowerCase();
+  const term = search.trim().toLowerCase();
   if (!group && !term && sort === 'ORIGINAL') return store.servers;
   const names = term ? groupNames(store) : undefined;
-  const nodes = store.servers.filter(node => (!group || groupId(node) === group) && (!term ||
-    [node.name, node.address, node.protocol, showProtocol(node), names?.get(groupId(node)) ?? ''].some(value => value.toLocaleLowerCase().includes(term))));
+  const nodes: ServerProfile[] = [];
+  for (const node of store.servers) {
+    const nodeGroup = groupId(node);
+    if (group && nodeGroup !== group) continue;
+    if (term) {
+      const groupName = names?.get(nodeGroup) ?? '';
+      const matched =
+        node.name.toLowerCase().includes(term)
+        || node.address.toLowerCase().includes(term)
+        || node.protocol.toLowerCase().includes(term)
+        || showProtocol(node).toLowerCase().includes(term)
+        || (groupName !== '' && groupName.toLowerCase().includes(term));
+      if (!matched) continue;
+    }
+    nodes.push(node);
+  }
   if (sort === 'NAME') nodes.sort((a, b) => compareNames(a.name, b.name));
   if (sort === 'LATENCY') nodes.sort((a, b) => profileLatencyOrder(a) - profileLatencyOrder(b));
   return nodes;

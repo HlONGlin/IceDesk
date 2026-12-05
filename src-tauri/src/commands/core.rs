@@ -77,7 +77,7 @@ pub async fn set_tun_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<RuntimeStatus> {
-    set_tun(&app, &state, enabled).await
+    state.set_tun_ui(&app, enabled).await
 }
 
 pub async fn set_tun(app: &AppHandle, state: &AppState, enabled: bool) -> Result<RuntimeStatus> {

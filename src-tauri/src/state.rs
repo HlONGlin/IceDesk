@@ -38,7 +38,7 @@ pub struct AppState {
     pub database: Arc<Database>,
     pub core: Arc<CoreManager>,
     pub directory: PathBuf,
-    pub platform: Box<dyn PlatformService>,
+    pub platform: Arc<dyn PlatformService>,
     pub pac: PacServer,
     pub tests: Task,
     pub subscriptions: Task,
@@ -220,7 +220,7 @@ impl AppState {
 
     fn publish_runtime(&self, app: &AppHandle, status: &RuntimeStatus) {
         self.remember_status(status);
-        let _ = app.emit("runtime://status", status);
+        let _ = app.emit_to("main", "runtime://status", status);
     }
 
     pub fn verify_tun(&self, snapshot: &Snapshot) -> Result<()> {
@@ -374,8 +374,11 @@ impl AppState {
                 } else {
                     desktop.system_proxy_exceptions.clone()
                 };
-                self.platform
-                    .set_system_proxy(&ProxyApply::Automatic { port, exceptions })?;
+                let platform = self.platform.clone();
+                let apply = ProxyApply::Automatic { port, exceptions };
+                tauri::async_runtime::spawn_blocking(move || platform.set_system_proxy(&apply))
+                    .await
+                    .map_err(|_| Error::Platform)??;
                 self.pac.stop().await;
             }
             SystemProxyMode::Pac => {
@@ -384,10 +387,17 @@ impl AppState {
                     .pac
                     .start(desktop.pac_port, port, &desktop.pac_rules)
                     .await?;
-                self.platform.set_system_proxy(&ProxyApply::Pac { url })?;
+                let platform = self.platform.clone();
+                let apply = ProxyApply::Pac { url };
+                tauri::async_runtime::spawn_blocking(move || platform.set_system_proxy(&apply))
+                    .await
+                    .map_err(|_| Error::Platform)??;
             }
             SystemProxyMode::Clear => {
-                self.platform.clear_system_proxy()?;
+                let platform = self.platform.clone();
+                tauri::async_runtime::spawn_blocking(move || platform.clear_system_proxy())
+                    .await
+                    .map_err(|_| Error::Platform)??;
                 self.pac.stop().await;
             }
             SystemProxyMode::Unchanged => {
@@ -399,7 +409,10 @@ impl AppState {
     }
 
     pub async fn restore_proxy(&self) -> Result<()> {
-        self.platform.recover_proxy()?;
+        let platform = self.platform.clone();
+        tauri::async_runtime::spawn_blocking(move || platform.recover_proxy())
+            .await
+            .map_err(|_| Error::Platform)??;
         self.pac.stop().await;
         self.core.set_system_proxy(SystemProxyMode::Unchanged).await;
         Ok(())
@@ -426,20 +439,39 @@ impl AppState {
     }
 
     pub async fn select_group(&self, app: &AppHandle, group: Option<&str>) -> Result<()> {
-        let _guard = self.changes.lock().await;
         if self.database.select_group(group)? {
             let _ = app.emit_to("main", "group://selected", group);
             let snapshot = self.database.base_snapshot()?;
+            let core_path = snapshot.desktop_settings.core_path.as_deref();
             let status = self
-                .core
-                .status(snapshot.desktop_settings.core_path.as_deref())
-                .await;
+                .published_status
+                .lock()
+                .ok()
+                .and_then(|s| s.clone())
+                .or_else(|| self.core.try_status(core_path))
+                .unwrap_or_else(|| RuntimeStatus {
+                    core_ready: self.core.executable(core_path).is_some(),
+                    ..RuntimeStatus::default()
+                });
             crate::services::tray::schedule_refresh(app, &snapshot, &status);
         }
         Ok(())
     }
 
     pub async fn set_tun(&self, app: &AppHandle, enabled: bool) -> Result<RuntimeStatus> {
+        self.set_tun_inner(app, enabled, true).await
+    }
+
+    pub async fn set_tun_ui(&self, app: &AppHandle, enabled: bool) -> Result<RuntimeStatus> {
+        self.set_tun_inner(app, enabled, false).await
+    }
+
+    async fn set_tun_inner(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+        notify_ui: bool,
+    ) -> Result<RuntimeStatus> {
         let task = self.core_change.start()?;
         let _guard = task
             .1
@@ -493,7 +525,9 @@ impl AppState {
             return Err(error);
         }
         publish(app, &snapshot, &status);
-        let _ = app.emit("data://changed", ());
+        if notify_ui {
+            let _ = app.emit_to("main", "data://changed", ());
+        }
         Ok(status)
     }
 
@@ -523,15 +557,39 @@ impl AppState {
         may_reload: bool,
         edit: impl FnOnce(&mut Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
+        self.save_inner(app, may_reload, true, edit).await
+    }
+
+    pub async fn save_ui(
+        &self,
+        app: &AppHandle,
+        may_reload: bool,
+        edit: impl FnOnce(&mut Snapshot) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.save_inner(app, may_reload, false, edit).await
+    }
+
+    async fn save_inner(
+        &self,
+        app: &AppHandle,
+        may_reload: bool,
+        notify_ui: bool,
+        edit: impl FnOnce(&mut Snapshot) -> Result<()>,
+    ) -> Result<Snapshot> {
         let _guard = self.changes.lock().await;
         let before = self.database.base_snapshot()?;
         let mut proposal = before.clone();
         edit(&mut proposal)?;
         validate_settings(&proposal.app_settings)?;
-        crate::models::backup::validate_store(
-            &proposal.store,
-            proposal.desktop_settings.allow_insecure_subscriptions,
-        )?;
+        if before.store != proposal.store
+            || before.desktop_settings.allow_insecure_subscriptions
+                != proposal.desktop_settings.allow_insecure_subscriptions
+        {
+            crate::models::backup::validate_store(
+                &proposal.store,
+                proposal.desktop_settings.allow_insecure_subscriptions,
+            )?;
+        }
         config_builder::check_settings(&proposal.app_settings, &proposal.desktop_settings)?;
         let before_status = self
             .core
@@ -541,7 +599,8 @@ impl AppState {
         if before_status.running && proposal.store.selected_id.is_none() {
             self.stop_inner().await?;
             runtime_changed = true;
-        } else if before_status.running && may_reload {
+        } else if before_status.running && may_reload && !core_inputs_unchanged(&before, &proposal)
+        {
             let needs_reload = before.desktop_settings.core_path
                 != proposal.desktop_settings.core_path
                 || config_builder::build(&before, 0, "").ok().as_ref()
@@ -586,9 +645,65 @@ impl AppState {
             .status(snapshot.desktop_settings.core_path.as_deref())
             .await;
         publish(app, &snapshot, &status);
-        let _ = app.emit("data://changed", ());
+        if notify_ui {
+            let _ = app.emit_to("main", "data://changed", ());
+        }
         Ok(snapshot)
     }
+}
+
+fn core_inputs_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
+    if before.store != after.store {
+        return false;
+    }
+    let mut app_a = before.app_settings.clone();
+    let app_b = &after.app_settings;
+    // UI-only preferences never affect compiled Mihomo runtime configuration.
+    app_a.theme = app_b.theme;
+    app_a.night_mode = app_b.night_mode;
+    app_a.text_size = app_b.text_size;
+    app_a.language = app_b.language;
+    app_a.test_url.clone_from(&app_b.test_url);
+    app_a.show_public_ip = app_b.show_public_ip;
+    app_a.show_traffic_stats = app_b.show_traffic_stats;
+    app_a.show_node_latency = app_b.show_node_latency;
+    app_a.log_retention_days = app_b.log_retention_days;
+    if &app_a != app_b {
+        return false;
+    }
+
+    let mut desk_a = before.desktop_settings.clone();
+    let desk_b = &after.desktop_settings;
+    desk_a.layout_mode = desk_b.layout_mode;
+    desk_a.split_ratio = desk_b.split_ratio;
+    desk_a.vertical_split_ratio = desk_b.vertical_split_ratio;
+    desk_a.visible_columns.clone_from(&desk_b.visible_columns);
+    desk_a.column_widths.clone_from(&desk_b.column_widths);
+    desk_a.always_on_top = desk_b.always_on_top;
+    desk_a.close_to_tray = desk_b.close_to_tray;
+    desk_a.minimize_on_close = desk_b.minimize_on_close;
+    desk_a.auto_hide_on_start = desk_b.auto_hide_on_start;
+    desk_a.start_on_boot = desk_b.start_on_boot;
+    desk_a.start_on_boot_as_admin = desk_b.start_on_boot_as_admin;
+    desk_a.auto_check_update = desk_b.auto_check_update;
+    desk_a.check_update_via_proxy = desk_b.check_update_via_proxy;
+    desk_a.allow_insecure_subscriptions = desk_b.allow_insecure_subscriptions;
+    desk_a.speed_test_concurrency = desk_b.speed_test_concurrency;
+    desk_a.speed_test_timeout_ms = desk_b.speed_test_timeout_ms;
+    desk_a
+        .speed_download_url
+        .clone_from(&desk_b.speed_download_url);
+    desk_a.udp_test_target.clone_from(&desk_b.udp_test_target);
+    desk_a.ip_lookup_url.clone_from(&desk_b.ip_lookup_url);
+    desk_a.hotkeys.clone_from(&desk_b.hotkeys);
+    desk_a.system_proxy_not_local = desk_b.system_proxy_not_local;
+    desk_a
+        .system_proxy_exceptions
+        .clone_from(&desk_b.system_proxy_exceptions);
+    desk_a.pac_port = desk_b.pac_port;
+    desk_a.pac_rules.clone_from(&desk_b.pac_rules);
+    desk_a.geo_update_interval_hours = desk_b.geo_update_interval_hours;
+    &desk_a == desk_b
 }
 
 async fn set_autostart(

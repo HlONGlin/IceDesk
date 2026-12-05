@@ -41,6 +41,7 @@ interface Workspace {
   selected: string[];
   anchor?: string;
   startupNode?: string;
+  activatingId?: string;
   tab: InspectorTab;
   modal?: Modal;
   imports: PendingImport[];
@@ -119,6 +120,7 @@ export const useWorkspace = create<Workspace>((set) => ({
   }),
   setData: (data, runtimeAtRequest) => set(current => ({
     data,
+    activatingId: undefined,
     trafficTotals: undefined,
     runtime: runtimeAtRequest !== undefined && current.runtime !== (runtimeAtRequest ?? undefined)
       ? current.runtime ?? data.runtimeStatus
@@ -158,12 +160,10 @@ export const useWorkspace = create<Workspace>((set) => ({
  * 注意：当需要更多精细控制时，可以升级为环形缓冲区
  */
 export function appendLogs(buffer: LogEntry[], logs: LogEntry[]): LogEntry[] {
-  const combined = buffer.concat(logs);
-  // 只保留最后 2000 条，避免无限增长
-  if (combined.length > 2000) {
-    return combined.slice(combined.length - 2000);
-  }
-  return combined;
+  if (logs.length === 0) return buffer;
+  if (logs.length >= 2000) return logs.slice(logs.length - 2000);
+  const keep = 2000 - logs.length;
+  return buffer.length > keep ? buffer.slice(buffer.length - keep).concat(logs) : buffer.concat(logs);
 }
 
 export async function attempt<T>(operation: () => Promise<T>, track = true): Promise<T | undefined> {

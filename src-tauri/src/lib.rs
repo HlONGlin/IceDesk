@@ -235,6 +235,12 @@ pub fn run() {
     });
 }
 
+fn main_window_visible(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+    })
+}
+
 fn forward_core_events(
     app: tauri::AppHandle,
     mut events: tokio::sync::broadcast::Receiver<mihomo::streams::StreamEvent>,
@@ -254,10 +260,12 @@ fn forward_core_events(
             };
             match event {
                 StreamEvent::Traffic(payload) => {
-                    let _ = app.emit("runtime://traffic", traffic.rates(&payload));
+                    if main_window_visible(&app) {
+                        let _ = app.emit_to("main", "runtime://traffic", traffic.rates(&payload));
+                    }
                 }
                 StreamEvent::Log(entries) => {
-                    let _ = app.emit("monitor://log", &entries);
+                    let _ = app.emit_to("main", "monitor://log", &entries);
                     logs.persist(&state, &entries);
                 }
                 StreamEvent::Connections {
@@ -267,12 +275,14 @@ fn forward_core_events(
                 } => {
                     changed |= traffic.record(&state, port, &payload);
                     if changed && refresh.elapsed().as_secs() >= 3 {
-                        let _ = app.emit_to("main", "traffic://totals-changed", ());
+                        if main_window_visible(&app) {
+                            let _ = app.emit_to("main", "traffic://totals-changed", ());
+                        }
                         refresh = std::time::Instant::now();
                         changed = false;
                     }
-                    if visible {
-                        let _ = app.emit("monitor://connections", payload);
+                    if visible && main_window_visible(&app) {
+                        let _ = app.emit_to("main", "monitor://connections", payload);
                     }
                 }
             }

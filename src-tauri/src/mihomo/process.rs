@@ -178,6 +178,13 @@ impl CoreManager {
         self.show_connections.store(visible, Ordering::Relaxed);
     }
 
+    pub fn has_executable(&self, configured: Option<&str>) -> bool {
+        if let Some(configured) = configured.filter(|value| !value.trim().is_empty()) {
+            return Path::new(configured).is_file();
+        }
+        self.directory.join(CORE).is_file() || self.assets.join(CORE).is_file()
+    }
+
     pub fn executable(&self, configured: Option<&str>) -> Option<PathBuf> {
         if let Some(configured) = configured.filter(|value| !value.trim().is_empty()) {
             let path = PathBuf::from(configured);
@@ -256,7 +263,11 @@ impl CoreManager {
             state.status.last_error = Some("Mihomo stopped unexpectedly".into());
             self.log("error", "Mihomo stopped unexpectedly".into());
         }
-        state.status.core_ready = self.executable(configured).is_some();
+        state.status.core_ready = if state.active.is_some() && configured.is_none_or(|value| value.trim().is_empty()) {
+            true
+        } else {
+            self.has_executable(configured)
+        };
         state.status.clone()
     }
 
@@ -632,6 +643,7 @@ async fn new_active(
         receiver
     });
     let ready = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut backoff = Duration::from_millis(15);
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
                 return Err(Error::CoreStartFailed);
@@ -639,7 +651,8 @@ async fn new_active(
             if let Ok(version) = controller.version().await {
                 return Ok(version);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(100));
         }
     })
     .await;
@@ -1026,6 +1039,12 @@ mod tests {
         core.set_routing_mode(crate::models::RoutingMode::Global)
             .await
             .unwrap();
+        let config: Value = api.json(&["configs"], &[]).await.unwrap();
+        assert_eq!(config["mode"], "global");
+        let global: Value = api.json(&["proxies", "GLOBAL"], &[]).await.unwrap();
+        assert_eq!(global["now"], "PROXY");
+        let proxy: Value = api.json(&["proxies", "PROXY"], &[]).await.unwrap();
+        assert_eq!(proxy["now"], group["now"]);
         assert!(core
             .switch_server(&first.id, &first.name, false, SystemProxyMode::Unchanged)
             .await
@@ -1044,6 +1063,24 @@ mod tests {
             .unwrap()
             .is_some());
 
+        snapshot.desktop_settings.active_routing_profile_id = "global".into();
+        assert_eq!(
+            core.start(&snapshot).await.unwrap().controller_port,
+            started.controller_port
+        );
+        let config: Value = api.json(&["configs"], &[]).await.unwrap();
+        assert_eq!(config["mode"], "global");
+        let global: Value = api.json(&["proxies", "GLOBAL"], &[]).await.unwrap();
+        assert_eq!(global["now"], "PROXY");
+        let switched = core
+            .switch_server(&first.id, &first.name, false, SystemProxyMode::Unchanged)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.controller_port, started.controller_port);
+        let proxy: Value = api.json(&["proxies", "PROXY"], &[]).await.unwrap();
+        assert!(proxy["now"].as_str().unwrap().starts_with("Test"));
+
         snapshot.desktop_settings.active_routing_profile_id = "direct".into();
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -1052,7 +1089,7 @@ mod tests {
             Err(Error::Cancelled)
         ));
         let config: Value = api.json(&["configs"], &[]).await.unwrap();
-        assert_eq!(config["mode"], "rule");
+        assert_eq!(config["mode"], "global");
         let reloaded = core.start(&snapshot).await.unwrap();
         assert_eq!(started.controller_port, reloaded.controller_port);
         let config: Value = api.json(&["configs"], &[]).await.unwrap();

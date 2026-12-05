@@ -131,12 +131,19 @@
   border-top: 1px solid var(--ice-line);
   border-radius: 0;
 }
+.log-virtual {
+  position: relative;
+  width: 100%;
+}
+.log-virtual-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
 .log-line {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 1.65em;
   padding: 2px 5px;
   border-radius: 5px;
-  transition: background 80ms ease;
 }
 .log-line:hover { background: color-mix(in srgb, var(--ice-surface) 72%, transparent); }
 .log-time { color: var(--ice-text-tertiary); font-size: 0.72rem; }

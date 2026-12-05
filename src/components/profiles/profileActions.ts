@@ -38,14 +38,29 @@ export async function cancelTest() {
 }
 
 let activating = false;
+let queuedActivationId: string | undefined;
 
 export async function activateProfile(id?: string) {
-  if (!id || activating || !useWorkspace.getState().runtime?.coreReady) return;
+  if (!id || !useWorkspace.getState().runtime?.coreReady) return;
+  useWorkspace.setState({ activatingId: id });
+  if (activating) {
+    queuedActivationId = id;
+    return;
+  }
   activating = true;
+  let target: string | undefined = id;
   try {
-    await attempt(() => desktop.activate(id));
+    while (target) {
+      const current: string = target;
+      queuedActivationId = undefined;
+      useWorkspace.setState({ activatingId: current });
+      await attempt(() => desktop.activate(current));
+      target = queuedActivationId && queuedActivationId !== current ? queuedActivationId : undefined;
+    }
   } finally {
     activating = false;
+    queuedActivationId = undefined;
+    useWorkspace.setState({ activatingId: undefined });
   }
 }
 
@@ -66,6 +81,18 @@ export function testActions(t: TFunction, selected: string[], all: string[]): Me
   });
 }
 
+function applyOptimisticReorder(orderedIds: string[]) {
+  const current = useWorkspace.getState().data;
+  if (!current) return undefined;
+  const previous = current.store;
+  const order = new Map(orderedIds.map((id, index) => [id, index]));
+  const matching = previous.servers.filter(node => order.has(node.id));
+  matching.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  let cursor = 0;
+  const servers = previous.servers.map(node => order.has(node.id) ? (matching[cursor++] ?? node) : node);
+  useWorkspace.getState().setStore({ ...previous, servers });
+  return previous;
+}
 export function profileActions(t: TFunction, ids: string[], visibleIds?: string[]): MenuAction[] {
   const state = useWorkspace.getState();
   const disabled = ids.length === 0;
@@ -74,7 +101,15 @@ export function profileActions(t: TFunction, ids: string[], visibleIds?: string[
   const scopeIds = visibleIds ?? (selectedGroup ? visibleProfiles(withTestMeasurements(selectedGroup, state.sort === 'LATENCY' ? state.testMeasurements : undefined), state.group, state.search, state.sort).map(node => node.id) : []);
   const inView = () => scopeIds;
   const run = (callback: () => Promise<unknown>) => () => { void attempt(callback); };
-  const sort = (direction: 'top' | 'up' | 'down' | 'bottom') => () => void changeStore(() => desktop.reorderServers(reorder(inView(), ids, direction)));
+  const sort = (direction: 'top' | 'up' | 'down' | 'bottom') => () => {
+    const nextOrder = reorder(inView(), ids, direction);
+    const previous = applyOptimisticReorder(nextOrder);
+    if (useWorkspace.getState().sort !== 'ORIGINAL') useWorkspace.setState({ sort: 'ORIGINAL' });
+    void attempt(async () => {
+      try { useWorkspace.getState().setStore(await desktop.reorderServers(nextOrder)); }
+      catch (error) { if (previous) useWorkspace.getState().setStore(previous); throw error; }
+    }, false);
+  };
   const action = (label: string, run: MenuAction['run'], shortcut?: string, blocked = disabled): MenuAction => ({ label: t(label), run, shortcut, disabled: blocked });
   const removeFailed = () => {
     const scope = new Set(ids.length ? ids : inView());
@@ -83,7 +118,7 @@ export function profileActions(t: TFunction, ids: string[], visibleIds?: string[
     state.open({ name: 'confirm', text: t('confirmDelete', { count: failed.length }), confirm: async () => state.setStore(await desktop.removeInvalid(failed)) });
   };
   return [
-    action('activate', () => void activateProfile(id), 'Enter', !id || activating || !state.runtime?.coreReady),
+    action('activate', () => void activateProfile(id), 'Enter', !id || !state.runtime?.coreReady),
     action('edit', () => state.open({ name: 'node', id }), 'Ctrl+D'),
     action('clone', () => void changeStore(() => desktop.cloneServers(ids))),
     action('delete', () => state.open({

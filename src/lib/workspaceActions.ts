@@ -41,8 +41,17 @@ export async function chooseCore() {
   if (typeof selected === 'string') useWorkspace.getState().setSnapshot(await desktop.setCorePath(selected));
 }
 export async function changeAppearance(update: Partial<AppSettings>) {
-  const settings = useWorkspace.getState().data?.appSettings;
-  if (settings) useWorkspace.getState().setSnapshot(await desktop.saveSettings({ ...settings, ...update }));
+  const current = useWorkspace.getState().data;
+  if (!current) return;
+  const previous = current.appSettings;
+  const next = { ...previous, ...update };
+  useWorkspace.setState(state => ({ data: state.data && { ...state.data, appSettings: next } }));
+  try {
+    useWorkspace.getState().setSnapshot(await desktop.saveSettings(next));
+  } catch (error) {
+    useWorkspace.setState(state => ({ data: state.data && { ...state.data, appSettings: previous } }));
+    throw error;
+  }
 }
 export async function changeWorkspace(update: WorkspaceSettings) {
   const state = useWorkspace.getState();

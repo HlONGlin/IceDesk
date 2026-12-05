@@ -39,20 +39,20 @@ pub trait PlatformService: Send + Sync {
     fn set_autostart(&self, previous: AutostartMode, next: AutostartMode) -> Result<()>;
 }
 
-pub fn service(directory: &Path) -> Box<dyn PlatformService> {
+pub fn service(directory: &Path) -> std::sync::Arc<dyn PlatformService> {
     #[cfg(windows)]
     {
-        Box::new(windows::Windows::new(directory))
+        std::sync::Arc::new(windows::Windows::new(directory))
     }
     #[cfg(target_os = "linux")]
     {
         let _ = directory;
-        Box::new(linux::Linux)
+        std::sync::Arc::new(linux::Linux)
     }
     #[cfg(target_os = "macos")]
     {
         let _ = directory;
-        Box::new(macos::MacOs)
+        std::sync::Arc::new(macos::MacOs)
     }
 }
 

@@ -1,5 +1,6 @@
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
 import { Bell, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Moon, Palette, Power, RefreshCcw, Rows2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
+import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { save } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -17,7 +18,7 @@ const layoutNames: Record<LayoutMode, string> = { HORIZONTAL: 'horizontal', VERT
 const layoutIcons: Record<LayoutMode, LucideIcon> = { HORIZONTAL: Columns2, VERTICAL: Rows2, LIST_ONLY: TableProperties };
 const divider = { label: '', divider: true };
 
-export default function TopMenuBar({ data }: { data: Bootstrap }) {
+export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
   const group = useWorkspace(state => state.group);
   const release = useWorkspace(state => state.release);
@@ -26,7 +27,7 @@ export default function TopMenuBar({ data }: { data: Bootstrap }) {
   const set = useWorkspace.getState();
   const open = (name: ModalName, tab?: string) => () => set.open({ name, tab });
   const run = (operation: () => Promise<unknown>) => () => { void attempt(operation); };
-  const server: MenuAction[] = [
+  const server = (): MenuAction[] => [
     { label: t('paste'), run: run(clipboardImport), icon: <ClipboardPaste size={14} />, shortcut: 'Ctrl+V' },
     { label: t('manualImport'), run: open('paste') },
     { label: t('scanScreen'), run: run(screenImport), shortcut: 'Ctrl+S' },
@@ -34,11 +35,11 @@ export default function TopMenuBar({ data }: { data: Bootstrap }) {
     { label: t('addNode'), children: protocols.map(protocol => ({ label: protocolLabels[protocol], run: () => set.open({ name: 'node', protocol }) })) },
     ...(['custom', 'chain', 'balance'] as const).map(mode => ({ label: t(mode), run: () => set.open({ name: 'node', mode }) })),
   ];
-  const groupActions = [
+  const groupActions = () => [
     { label: t('manageGroups'), run: open('groups') }, divider,
     ...(['updateAll', 'updateAllProxy', 'updateCurrent', 'updateCurrentProxy'] as const).map((label, index) => ({ label: t(label), disabled: index >= 2 && !data.store.subscriptions.some(sub => sub.id === group), run: () => { void changeStore(() => desktop.updateSubscriptions(index >= 2 ? group : 'all', index % 2 === 1)); } })),
   ];
-  const settings: MenuAction[] = [
+  const settings = (): MenuAction[] => [
     { label: t('options'), run: open('options'), shortcut: 'Ctrl+,' }, { label: t('routing'), run: open('routing') },
     { label: t('dns'), run: open('dns') }, { label: t('template'), run: open('options', 'resources') }, { label: t('hotkeys'), run: open('hotkeys') }, divider,
     { label: t('restartAdmin'), disabled: data.platform !== 'windows' || data.isAdmin, run: run(() => desktop.restartElevated()) },
@@ -47,7 +48,7 @@ export default function TopMenuBar({ data }: { data: Bootstrap }) {
     { label: t('regions'), children: ([['cn','china'],['ru','russia'],['ir','iran']] as const).map(([id, name]) => ({ label: t(name), run: run(async () => set.setSnapshot(await desktop.applyPreset(id))) })) },
     { label: t('backup'), run: open('backup') }, { label: t('openConfig'), run: run(desktop.openConfig) },
   ];
-  const help = [
+  const help = () => [
     { label: t('checkUpdates'), run: open('about'), icon: <Bell size={14} /> },
     { label: t('diagnostics'), run: run(async () => { const path = await save({ defaultPath: 'icedesk-diagnostics.json' }); if (path) await desktop.diagnostics(path); }) },
     { label: t('homepage'), icon: <ExternalLink size={14} />, run: run(() => openUrl('https://github.com/HlONGlin/IceDesk')) },
@@ -81,12 +82,21 @@ export default function TopMenuBar({ data }: { data: Bootstrap }) {
             <ThemeCards value={data.appSettings.theme} onChange={theme => void attempt(() => changeAppearance({ theme }))} />
           </Dropdown.Content></Dropdown.Portal>
         </Dropdown.Root>
-        <Menu label={t('nightMode')} className="mode-menu compact-menu" arrow={false} icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={Object.entries(nightModes).map(([mode, label]) => ({ label: (mode === data.appSettings.nightMode ? '✓ ' : '') + t(label), run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
+        <Menu label={t('nightMode')} className="mode-menu compact-menu" arrow={false} icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={() => Object.entries(nightModes).map(([mode, label]) => ({ label: (mode === data.appSettings.nightMode ? '✓ ' : '') + t(label), run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
         <Button className="exit-button" variant="ghost" title={t('exit')} aria-label={t('exit')} onClick={run(desktop.exit)}><Power size={15} /></Button>
       </div>
       <WindowControls />
     </header>
     {!runtime.coreReady && <div className="core-banner" role="status"><span className="banner-icon"><Terminal size={16} /></span><strong>{t('mihomoMissing')}</strong><div><Button variant="primary" onClick={run(async () => set.setSnapshot(await desktop.installCore()))}><Upload size={14} />{t('downloadCore')}</Button><Button variant="ghost" onClick={run(chooseCore)}>{t('chooseCore')}</Button></div></div>}
   </>;
-}
+}, (prev, next) =>
+  prev.data.appSettings.theme === next.data.appSettings.theme
+  && prev.data.appSettings.nightMode === next.data.appSettings.nightMode
+  && prev.data.desktopSettings.layoutMode === next.data.desktopSettings.layoutMode
+  && prev.data.store.selectedId === next.data.store.selectedId
+  && prev.data.store.subscriptions === next.data.store.subscriptions
+  && prev.data.runtimeStatus === next.data.runtimeStatus
+  && prev.data.isAdmin === next.data.isAdmin
+  && prev.data.platform === next.data.platform
+);
 

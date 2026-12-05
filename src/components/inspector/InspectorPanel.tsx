@@ -1,4 +1,5 @@
 import { Cable, Network, SquareTerminal, type LucideIcon } from 'lucide-react';
+import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useWorkspace, type InspectorTab } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
@@ -9,7 +10,7 @@ import ConnectionsView from './ConnectionsView';
 const tabs: InspectorTab[] = ['logs', 'proxies', 'connections'];
 const icons: Record<InspectorTab, LucideIcon> = { logs: SquareTerminal, proxies: Network, connections: Cable };
 
-export default function InspectorPanel({ data }: { data: Bootstrap }) {
+export default memo(function InspectorPanel({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
   const tab = useWorkspace(state => state.tab);
   const running = useWorkspace(state => state.runtime?.running ?? false);
@@ -28,4 +29,7 @@ export default function InspectorPanel({ data }: { data: Bootstrap }) {
     {tab === 'proxies' && <ProxiesView running={running} />}
     {tab === 'connections' && <ConnectionsView data={data} running={running} />}
   </section>;
-}
+}, (prev, next) =>
+  prev.data.desktopSettings.routingProfiles === next.data.desktopSettings.routingProfiles
+  && prev.data.desktopSettings.activeRoutingProfileId === next.data.desktopSettings.activeRoutingProfileId
+);

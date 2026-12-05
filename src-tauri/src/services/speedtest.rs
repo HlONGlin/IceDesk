@@ -127,7 +127,7 @@ impl Report<'_> {
 
     fn emit(&self, progress: &[Progress]) {
         if !progress.is_empty() {
-            let _ = self.app.emit("test://progress", progress);
+            let _ = self.app.emit_to("main", "test://progress", progress);
         }
     }
 

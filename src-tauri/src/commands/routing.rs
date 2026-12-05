@@ -28,7 +28,7 @@ pub async fn save_routing_profiles(
         return Err(Error::InvalidData);
     }
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             snapshot.desktop_settings.routing_profiles = profiles;
             if !snapshot
                 .desktop_settings
@@ -52,24 +52,36 @@ pub async fn set_active_routing_profile(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Snapshot> {
-    set_route(&app, &state, &id).await
+    set_route_inner(&app, &state, &id, false).await
 }
 
 pub async fn set_route(app: &AppHandle, state: &AppState, id: &str) -> Result<Snapshot> {
-    state
-        .save(app, true, |snapshot| {
-            if !snapshot
-                .desktop_settings
-                .routing_profiles
-                .iter()
-                .any(|profile| profile.id == id)
-            {
-                return Err(Error::NotFound);
-            }
-            snapshot.desktop_settings.active_routing_profile_id = id.into();
-            Ok(())
-        })
-        .await
+    set_route_inner(app, state, id, true).await
+}
+
+async fn set_route_inner(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+    notify_ui: bool,
+) -> Result<Snapshot> {
+    let apply = |snapshot: &mut Snapshot| {
+        if !snapshot
+            .desktop_settings
+            .routing_profiles
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            return Err(Error::NotFound);
+        }
+        snapshot.desktop_settings.active_routing_profile_id = id.into();
+        Ok(())
+    };
+    if notify_ui {
+        state.save(app, true, apply).await
+    } else {
+        state.save_ui(app, true, apply).await
+    }
 }
 
 #[tauri::command]
@@ -79,7 +91,7 @@ pub async fn apply_regional_preset(
     preset: String,
 ) -> Result<Snapshot> {
     if preset == "cn" {
-        return set_route(&app, &state, "default").await;
+        return set_route_inner(&app, &state, "default", false).await;
     }
     let region = match preset.as_str() {
         "ru" => "Россия",
@@ -87,7 +99,7 @@ pub async fn apply_regional_preset(
         _ => return Err(Error::InvalidData),
     };
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let id = format!("preset-{preset}");
             if !snapshot
                 .desktop_settings
@@ -141,7 +153,7 @@ pub async fn save_dns_settings(
     desktop: DesktopSettings,
 ) -> Result<Snapshot> {
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let app = &mut snapshot.app_settings;
             app.domestic_dns = settings.domestic_dns;
             app.remote_dns = settings.remote_dns;
@@ -176,7 +188,7 @@ pub async fn save_remote_rule_sets(
         crate::services::subscription::validated_url(&rule.url, false)?;
     }
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             snapshot.app_settings.remote_rule_sets = rules;
             Ok(())
         })

@@ -7,8 +7,8 @@ export default defineConfig({
   clearScreen: false,
   server: { host: '127.0.0.1', port: 1420, strictPort: true },
   build: {
-    // 目标 ES2020 以获得更好的性能
-    target: 'es2020',
+    // 目标 ES2022 适配现代 WebView2 提升解析与执行效率
+    target: 'es2022',
     // 启用压缩
     minify: 'terser',
     terserOptions: {
@@ -36,6 +36,8 @@ export default defineConfig({
           'vendor-i18n': ['i18next', 'react-i18next'],
           // 其他工具库
           'vendor-utils': ['lucide-react', 'qrcode', 'react-resizable-panels'],
+          // YAML 编辑器（按需懒加载）
+          'vendor-codemirror': ['@codemirror/state', '@codemirror/view', '@codemirror/lang-yaml'],
           // Tauri API
           'vendor-tauri': ['@tauri-apps/api'],
         },

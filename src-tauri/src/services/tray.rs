@@ -482,7 +482,7 @@ fn dispatch(app: &AppHandle, id: String) {
                         schedule_refresh(&app, &snapshot, &status);
                     }
                     show_window(&app);
-                    let _ = app.emit("app://toast", serde_json::json!({"level":"error", "title":"failed", "detail":error.to_string()}));
+                    let _ = app.emit_to("main", "app://toast", serde_json::json!({"level":"error", "title":"failed", "detail":error.to_string()}));
                 }
             });
         }
@@ -501,7 +501,8 @@ async fn action(app: &AppHandle, id: &str) -> Result<()> {
             .await?;
     } else if let Some(shell) = id.strip_prefix("terminal:") {
         super::terminal::copy(app, &state.database.base_snapshot()?, shell)?;
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "app://toast",
             serde_json::json!({"level":"success", "title":"copied"}),
         );

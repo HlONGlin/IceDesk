@@ -14,8 +14,10 @@ const HEIGHT: f64 = 492.0;
 
 struct MenuState(Mutex<TrayMenu>);
 
-pub(super) fn install(app: &AppHandle, content: TrayMenu) -> tauri::Result<()> {
-    app.manage(MenuState(Mutex::new(content)));
+fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        return Ok(window);
+    }
     WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#tray".into()))
         .title("IceDesk")
         .inner_size(WIDTH, HEIGHT)
@@ -26,7 +28,19 @@ pub(super) fn install(app: &AppHandle, content: TrayMenu) -> tauri::Result<()> {
         .focused(false)
         .visible(false)
         .disable_drag_drop_handler()
-        .build()?;
+        .build()
+}
+
+pub(super) fn install(app: &AppHandle, content: TrayMenu) -> tauri::Result<()> {
+    app.manage(MenuState(Mutex::new(content)));
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let main_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let _ = ensure_window(&main_handle);
+        });
+    });
     Ok(())
 }
 
@@ -34,13 +48,13 @@ pub(super) fn update(app: &AppHandle, content: TrayMenu) {
     if let Ok(mut state) = app.state::<MenuState>().0.lock() {
         *state = content.clone();
     }
-    let _ = app.emit_to(LABEL, "tray://menu", content);
+    if app.get_webview_window(LABEL).is_some() {
+        let _ = app.emit_to(LABEL, "tray://menu", content);
+    }
 }
 
 pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Result<()> {
-    let Some(window) = app.get_webview_window(LABEL) else {
-        return Ok(());
-    };
+    let window = ensure_window(app)?;
     if let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y)? {
         let area = monitor.work_area();
         let scale = monitor.scale_factor();

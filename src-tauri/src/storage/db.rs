@@ -12,11 +12,17 @@ use crate::{
     error::{Error, Result},
     models::{
         backup::{validate_settings, validate_store},
-        builtin_profiles, AppSettings, DesktopSettings, ServerProfile, ServerStore,
+        builtin_profiles, AppSettings, DesktopSettings, ServerStore,
     },
 };
 
-pub struct Database(Mutex<Connection>);
+struct DbInner {
+    connection: Connection,
+    base: Snapshot,
+    resume_core: bool,
+}
+
+pub struct Database(Mutex<DbInner>);
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +41,18 @@ pub struct NodeTraffic {
     today_download_bytes: u64,
 }
 
+fn store_metadata(store: &ServerStore) -> ServerStore {
+    ServerStore {
+        servers: Vec::new(),
+        subscriptions: Vec::new(),
+        local_groups: Vec::new(),
+        selected_id: store.selected_id.clone(),
+        selected_group_id: store.selected_group_id.clone(),
+        group_order: store.group_order.clone(),
+        local_sort: store.local_sort,
+    }
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = Connection::open(path)?;
@@ -45,6 +63,9 @@ impl Database {
         connection.busy_timeout(std::time::Duration::from_secs(3))?;
         connection.execute_batch("
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -8000;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, position INTEGER NOT NULL, document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, position INTEGER NOT NULL, document TEXT NOT NULL);
@@ -63,17 +84,25 @@ impl Database {
             transaction.pragma_update(None, "user_version", 1)?;
             transaction.commit()?;
         }
-        Ok(Self(Mutex::new(connection)))
+        let base = load_base(&connection)?;
+        let resume_core: bool = get_setting(&connection, "resume_core")?;
+        Ok(Self(Mutex::new(DbInner {
+            connection,
+            base,
+            resume_core,
+        })))
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        load(&connection, Local::now().date_naive())
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut snapshot = inner.base.clone();
+        merge_traffic(&inner.connection, &mut snapshot, Local::now().date_naive())?;
+        Ok(snapshot)
     }
 
     pub fn base_snapshot(&self) -> Result<Snapshot> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        load_base(&connection)
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        Ok(inner.base.clone())
     }
 
     pub fn startup_snapshot(&self) -> Result<Snapshot> {
@@ -100,85 +129,96 @@ impl Database {
     }
 
     pub fn desktop_settings(&self) -> Result<DesktopSettings> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        get_setting(&connection, "desktop")
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        Ok(inner.base.desktop_settings.clone())
     }
 
     pub fn app_settings(&self) -> Result<AppSettings> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        get_setting(&connection, "app")
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        Ok(inner.base.app_settings.clone())
     }
 
     pub fn update_desktop(
         &self,
         edit: impl FnOnce(&mut DesktopSettings),
     ) -> Result<DesktopSettings> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let mut desktop = get_setting(&connection, "desktop")?;
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut desktop = inner.base.desktop_settings.clone();
         edit(&mut desktop);
-        set_setting(&connection, "desktop", &desktop)?;
+        if desktop != inner.base.desktop_settings {
+            set_setting(&inner.connection, "desktop", &desktop)?;
+            inner.base.desktop_settings = desktop.clone();
+        }
         Ok(desktop)
     }
 
     pub fn select_group(&self, group: Option<&str>) -> Result<bool> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
         if let Some(id) = group {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_groups WHERE id=?1 UNION ALL SELECT 1 FROM subscriptions WHERE id=?1)",
-                [id],
-                |row| row.get(0),
-            )?;
+            let exists = inner.base.store.local_groups.iter().any(|g| g.id == id)
+                || inner.base.store.subscriptions.iter().any(|s| s.id == id);
             if !exists {
                 return Err(Error::NotFound);
             }
         }
-        let mut store: ServerStore = get_setting(&connection, "store")?;
-        if store.selected_group_id.as_deref() == group {
+        if inner.base.store.selected_group_id.as_deref() == group {
             return Ok(false);
         }
-        store.selected_group_id = group.map(str::to_owned);
-        set_setting(&connection, "store", &store)?;
+        let mut meta = store_metadata(&inner.base.store);
+        meta.selected_group_id = group.map(str::to_owned);
+        set_setting(&inner.connection, "store", &meta)?;
+        inner.base.store.selected_group_id = meta.selected_group_id;
         Ok(true)
     }
 
     pub fn resume_core(&self) -> Result<bool> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        get_setting(&connection, "resume_core")
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        Ok(inner.resume_core)
     }
 
     pub fn set_resume_core(&self, enabled: bool) -> Result<()> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        set_setting(&connection, "resume_core", &enabled)
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        if inner.resume_core != enabled {
+            set_setting(&inner.connection, "resume_core", &enabled)?;
+            inner.resume_core = enabled;
+        }
+        Ok(())
     }
 
     pub fn save_active_node(&self, id: &str) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1)",
-            [id],
-            |row| row.get::<_, bool>(0),
-        )? {
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        if !inner.base.store.servers.iter().any(|node| node.id == id) {
             return Err(Error::NotFound);
         }
-        let mut store: ServerStore = get_setting(&transaction, "store")?;
-        store.selected_id = Some(id.into());
-        set_setting(&transaction, "store", &store)?;
+        let mut meta = store_metadata(&inner.base.store);
+        meta.selected_id = Some(id.into());
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_setting(&transaction, "store", &meta)?;
         set_setting(&transaction, "resume_core", &true)?;
         transaction.commit()?;
+        inner.base.store.selected_id = meta.selected_id;
+        inner.resume_core = true;
         Ok(())
     }
 
     pub fn set_tun_enabled(&self, enabled: bool, resume_core: Option<bool>) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut desktop: DesktopSettings = get_setting(&transaction, "desktop")?;
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut desktop = inner.base.desktop_settings.clone();
         desktop.tun_enabled = enabled;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_setting(&transaction, "desktop", &desktop)?;
         if let Some(resume_core) = resume_core {
             set_setting(&transaction, "resume_core", &resume_core)?;
         }
         transaction.commit()?;
+        inner.base.desktop_settings = desktop;
+        if let Some(resume_core) = resume_core {
+            inner.resume_core = resume_core;
+        }
         Ok(())
     }
 
@@ -191,10 +231,9 @@ impl Database {
         resume_core: Option<bool>,
         apply: impl FnOnce(&mut Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
-        let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
         let today = Local::now().date_naive();
-        let mut after = load_base(&transaction)?;
+        let mut after = inner.base.clone();
         apply(&mut after)?;
         validate_store(
             &after.store,
@@ -205,35 +244,64 @@ impl Database {
             node.today_upload_bytes = None;
             node.today_download_bytes = None;
         }
-        save_rows(&transaction, "nodes", &after.store.servers, |node| &node.id)?;
-        save_rows(
-            &transaction,
-            "subscriptions",
-            &after.store.subscriptions,
-            |sub| &sub.id,
-        )?;
-        save_rows(
-            &transaction,
-            "local_groups",
-            &after.store.local_groups,
-            |group| &group.id,
-        )?;
-        let metadata = ServerStore {
-            servers: vec![],
-            subscriptions: vec![],
-            local_groups: vec![],
-            ..after.store
+        let next_resume = if after.store.selected_id.is_none() {
+            Some(false)
+        } else {
+            resume_core
         };
-        set_setting(&transaction, "store", &metadata)?;
-        set_setting(&transaction, "app", &after.app_settings)?;
-        set_setting(&transaction, "desktop", &after.desktop_settings)?;
-        if metadata.selected_id.is_none() {
-            set_setting(&transaction, "resume_core", &false)?;
-        } else if let Some(enabled) = resume_core {
-            set_setting(&transaction, "resume_core", &enabled)?;
+        let mut committed = after.clone();
+        {
+            let DbInner {
+                connection,
+                base,
+                resume_core: current_resume,
+            } = &mut *inner;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            save_rows_diff(
+                &transaction,
+                "nodes",
+                &base.store.servers,
+                &after.store.servers,
+                |node| &node.id,
+            )?;
+            save_rows_diff(
+                &transaction,
+                "subscriptions",
+                &base.store.subscriptions,
+                &after.store.subscriptions,
+                |sub| &sub.id,
+            )?;
+            save_rows_diff(
+                &transaction,
+                "local_groups",
+                &base.store.local_groups,
+                &after.store.local_groups,
+                |group| &group.id,
+            )?;
+            let prev_meta = store_metadata(&base.store);
+            let next_meta = store_metadata(&after.store);
+            if prev_meta != next_meta {
+                set_setting(&transaction, "store", &next_meta)?;
+            }
+            if base.app_settings != after.app_settings {
+                set_setting(&transaction, "app", &after.app_settings)?;
+            }
+            if base.desktop_settings != after.desktop_settings {
+                set_setting(&transaction, "desktop", &after.desktop_settings)?;
+            }
+            if let Some(enabled) = next_resume {
+                if *current_resume != enabled {
+                    set_setting(&transaction, "resume_core", &enabled)?;
+                }
+            }
+            merge_traffic(&transaction, &mut committed, today)?;
+            transaction.commit()?;
+            *base = after;
+            if let Some(enabled) = next_resume {
+                *current_resume = enabled;
+            }
         }
-        let committed = load(&transaction, today)?;
-        transaction.commit()?;
         Ok(committed)
     }
 
@@ -242,8 +310,10 @@ impl Database {
         day: NaiveDate,
         entries: impl IntoIterator<Item = (&'a str, u64, u64)>,
     ) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let day = day.to_string();
             let mut insert = transaction.prepare_cached("INSERT INTO traffic(node_id, day, upload, download)
@@ -258,51 +328,57 @@ impl Database {
     }
 
     pub fn traffic_totals(&self) -> Result<HashMap<String, NodeTraffic>> {
-        let connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let mut totals = load_traffic(&connection, Local::now().date_naive())?;
-        let mut baseline = connection.prepare_cached(
-            "SELECT COALESCE(document -> '$.uploadBytes', '0'),
-                    COALESCE(document -> '$.downloadBytes', '0') FROM nodes WHERE id=?1",
-        )?;
-        for (id, traffic) in &mut totals {
-            let (upload, download): (String, String) =
-                baseline.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            traffic.upload_bytes = traffic
-                .upload_bytes
-                .saturating_add(serde_json::from_str(&upload)?);
-            traffic.download_bytes = traffic
-                .download_bytes
-                .saturating_add(serde_json::from_str(&download)?);
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut totals = load_traffic(&inner.connection, Local::now().date_naive())?;
+        if !totals.is_empty() {
+            for node in &inner.base.store.servers {
+                if let Some(traffic) = totals.get_mut(&node.id) {
+                    traffic.upload_bytes = traffic.upload_bytes.saturating_add(node.upload_bytes);
+                    traffic.download_bytes =
+                        traffic.download_bytes.saturating_add(node.download_bytes);
+                }
+            }
         }
         Ok(totals)
     }
 
     pub fn clear_traffic(&self) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Error::InvalidData)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute("DELETE FROM traffic", [])?;
-        let mut nodes: Vec<ServerProfile> = load_rows(&transaction, "nodes")?;
-        for node in &mut nodes {
+        let mut inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        let mut cleared_nodes = inner.base.store.servers.clone();
+        for node in &mut cleared_nodes {
             node.upload_bytes = 0;
             node.download_bytes = 0;
         }
-        save_rows(&transaction, "nodes", &nodes, |node| &node.id)?;
-        transaction.commit()?;
+        {
+            let DbInner {
+                connection, base, ..
+            } = &mut *inner;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute("DELETE FROM traffic", [])?;
+            save_rows_diff(
+                &transaction,
+                "nodes",
+                &base.store.servers,
+                &cleared_nodes,
+                |node| &node.id,
+            )?;
+            transaction.commit()?;
+            base.store.servers = cleared_nodes;
+        }
         Ok(())
     }
 }
 
 fn set_setting(db: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
-    db.execute("INSERT INTO settings(key, document) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET document=excluded.document WHERE document<>excluded.document", params![key, serde_json::to_string(value)?])?;
+    let mut stmt = db.prepare_cached("INSERT INTO settings(key, document) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET document=excluded.document WHERE document<>excluded.document")?;
+    stmt.execute(params![key, serde_json::to_string(value)?])?;
     Ok(())
 }
 
 fn get_setting<T: DeserializeOwned + Default>(db: &Connection, key: &str) -> Result<T> {
-    let value: Option<String> = db
-        .query_row("SELECT document FROM settings WHERE key=?1", [key], |row| {
-            row.get(0)
-        })
-        .optional()?;
+    let mut stmt = db.prepare_cached("SELECT document FROM settings WHERE key=?1")?;
+    let value: Option<String> = stmt.query_row([key], |row| row.get(0)).optional()?;
     Ok(value
         .map(|json| serde_json::from_str(&json))
         .transpose()?
@@ -310,35 +386,54 @@ fn get_setting<T: DeserializeOwned + Default>(db: &Connection, key: &str) -> Res
 }
 
 fn load_rows<T: DeserializeOwned>(db: &Connection, table: &str) -> Result<Vec<T>> {
-    let mut statement = db.prepare(&format!("SELECT document FROM {table} ORDER BY position"))?;
+    let mut statement =
+        db.prepare_cached(&format!("SELECT document FROM {table} ORDER BY position"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
-fn save_rows<T: Serialize>(
+fn save_rows_diff<T: Serialize + PartialEq>(
     db: &Connection,
     table: &str,
-    rows: &[T],
+    before: &[T],
+    after: &[T],
     id: impl Fn(&T) -> &str,
 ) -> Result<()> {
-    let ids: HashSet<&str> = rows.iter().map(&id).collect();
-    let mut select = db.prepare(&format!("SELECT id FROM {table}"))?;
-    let mut delete = db.prepare(&format!("DELETE FROM {table} WHERE id=?1"))?;
-    for key in select
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+    if before == after {
+        return Ok(());
+    }
+    let after_ids: HashSet<&str> = after.iter().map(&id).collect();
+    let mut before_map = HashMap::with_capacity(before.len());
     {
-        if !ids.contains(key.as_str()) {
-            delete.execute([key])?;
+        let mut delete = db.prepare_cached(&format!("DELETE FROM {table} WHERE id=?1"))?;
+        for (old_pos, item) in before.iter().enumerate() {
+            let key = id(item);
+            if !after_ids.contains(key) {
+                delete.execute([key])?;
+            } else {
+                before_map.insert(key, (old_pos, item));
+            }
         }
     }
-    let mut upsert = db.prepare(&format!(
+    let mut move_pos =
+        db.prepare_cached(&format!("UPDATE {table} SET position=?2 WHERE id=?1"))?;
+    let mut upsert = db.prepare_cached(&format!(
         "INSERT INTO {table} (id,position,document) VALUES (?1,?2,?3)
         ON CONFLICT(id) DO UPDATE SET position=excluded.position, document=excluded.document
         WHERE position<>excluded.position OR document<>excluded.document"
     ))?;
-    for (position, row) in rows.iter().enumerate() {
-        upsert.execute(params![id(row), position, serde_json::to_string(row)?])?;
+    for (position, row) in after.iter().enumerate() {
+        let key = id(row);
+        match before_map.get(key) {
+            Some(&(old_pos, old_row)) if old_row == row => {
+                if old_pos != position {
+                    move_pos.execute(params![key, position])?;
+                }
+            }
+            _ => {
+                upsert.execute(params![key, position, serde_json::to_string(row)?])?;
+            }
+        }
     }
     Ok(())
 }
@@ -373,8 +468,7 @@ fn load_base(db: &Connection) -> Result<Snapshot> {
     })
 }
 
-fn load(db: &Connection, day: NaiveDate) -> Result<Snapshot> {
-    let mut snapshot = load_base(db)?;
+fn merge_traffic(db: &Connection, snapshot: &mut Snapshot, day: NaiveDate) -> Result<()> {
     let mut traffic = load_traffic(db, day)?;
     for node in &mut snapshot.store.servers {
         let totals = traffic.remove(&node.id).unwrap_or_default();
@@ -383,7 +477,7 @@ fn load(db: &Connection, day: NaiveDate) -> Result<Snapshot> {
         node.today_upload_bytes = Some(totals.today_upload_bytes);
         node.today_download_bytes = Some(totals.today_download_bytes);
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 fn load_traffic(db: &Connection, day: NaiveDate) -> Result<HashMap<String, NodeTraffic>> {
@@ -555,7 +649,7 @@ mod tests {
             if customized {
                 settings.routing_profiles[0].rules[0].enabled = false;
             }
-            let mut connection = db.0.into_inner().unwrap();
+            let mut connection = db.0.into_inner().unwrap().connection;
             set_setting(&connection, "desktop", &settings).unwrap();
             connection.pragma_update(None, "user_version", 0).unwrap();
             let db = Database::initialize(connection).unwrap();
@@ -567,7 +661,7 @@ mod tests {
             };
             assert_eq!(&updated.routing_profiles[0].rules, expected);
 
-            connection = db.0.into_inner().unwrap();
+            connection = db.0.into_inner().unwrap().connection;
             set_setting(&connection, "desktop", &settings).unwrap();
             let reopened = Database::initialize(connection).unwrap();
             assert_eq!(
@@ -575,5 +669,44 @@ mod tests {
                 settings.routing_profiles
             );
         }
+    }
+
+    #[test]
+    fn differential_row_updates_preserve_reordered_and_edited_nodes_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("icedesk.sqlite3");
+        let db = Database::open(&path).unwrap();
+        let a = crate::parser::share_links::parse("socks5://127.0.0.1:1080#A").unwrap();
+        let b = crate::parser::share_links::parse("socks5://127.0.0.1:1081#B").unwrap();
+        let c = crate::parser::share_links::parse("socks5://127.0.0.1:1082#C").unwrap();
+        let ids = [a.id.clone(), b.id.clone(), c.id.clone()];
+        db.mutate(|snapshot| {
+            snapshot.store.servers = vec![a, b, c];
+            Ok(())
+        })
+        .unwrap();
+
+        // Position-only reorder (zero document rewrites needed)
+        db.mutate(|snapshot| {
+            snapshot.store.servers.swap(0, 2);
+            Ok(())
+        })
+        .unwrap();
+
+        // Single-row edit + single-row delete
+        db.mutate(|snapshot| {
+            snapshot.store.servers[0].latency_ms = Some(18);
+            snapshot.store.servers.remove(1);
+            Ok(())
+        })
+        .unwrap();
+
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        let servers = reopened.base_snapshot().unwrap().store.servers;
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].id, ids[2]);
+        assert_eq!(servers[0].latency_ms, Some(18));
+        assert_eq!(servers[1].id, ids[0]);
     }
 }

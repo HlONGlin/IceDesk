@@ -1,4 +1,5 @@
 import { ArrowDown, ArrowUp, Cable, ChevronDown, Globe, LoaderCircle, Route, ShieldCheck } from 'lucide-react';
+import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { errorMessage, routeName } from '../../i18n';
 import { bytes } from '../../lib/format';
@@ -20,9 +21,10 @@ function TrafficRates() {
   </div>;
 }
 
-export default function StatusBar({ data }: { data: Bootstrap }) {
+export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
   const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
+  const activatingId = useWorkspace(state => state.activatingId);
   const measuredIp = useWorkspace(state => runtime.activeServerId ? state.testMeasurements.get(runtime.activeServerId) : undefined);
   const coreOperation = useWorkspace(state => state.coreOperation);
   const { appSettings: settings, desktopSettings } = data;
@@ -54,10 +56,12 @@ export default function StatusBar({ data }: { data: Bootstrap }) {
       }
     });
   };
-  const node = data.store.servers.find(node => node.id === runtime.activeServerId);
-  const exitIp = measuredIp && 'exitIpInfo' in measuredIp ? measuredIp.exitIpInfo : node?.exitIpInfo;
+  const displayId = activatingId ?? runtime.activeServerId;
+  const node = data.store.servers.find(node => node.id === displayId);
+  const activeName = activatingId ? (node?.name ?? runtime.activeServerName) : runtime.activeServerName;
+  const exitIp = !activatingId && (measuredIp && 'exitIpInfo' in measuredIp ? measuredIp.exitIpInfo : node?.exitIpInfo);
   return <footer className="status-bar" aria-label={t('status')}>
-    <div className="status-chip status-port" title={portDetails}><Menu label={ports || '—'} icon={<Cable size={14} />} actions={hasPort ? ([['PowerShell', 'powershell'], ['CMD', 'cmd'], ['Bash', 'bash']] as const).map(([label, shell]) => ({ label, run: () => void attempt(async () => {
+    <div className="status-chip status-port" title={portDetails}><Menu label={ports || '—'} icon={<Cable size={14} />} actions={() => hasPort ? ([['PowerShell', 'powershell'], ['CMD', 'cmd'], ['Bash', 'bash']] as const).map(([label, shell]) => ({ label, run: () => void attempt(async () => {
       await desktop.copyTerminalProxy(shell);
       useWorkspace.getState().toast({ level: 'success', title: 'copied' });
     }) })) : []} /><span className="lan-label" title={settings.allowLan ? t('lanOn') : t('lanOff')}>LAN <i className={'status-dot' + (settings.allowLan ? ' active' : '')} /></span></div>
@@ -66,9 +70,38 @@ export default function StatusBar({ data }: { data: Bootstrap }) {
       {savedTunInactive ? <Menu label="TUN" actions={[{ label: t('clearSavedTun'), run: () => toggleTun(false), disabled: Boolean(coreOperation) }]} /> : <span>TUN</span>}
       <IceSwitch label="TUN" checked={tunEnabled} onChange={toggleTun} disabled={tunSwitchDisabled} />
     </div>
-    <label className={'status-chip status-select' + (runtime.systemProxyMode === 'AUTO' || runtime.systemProxyMode === 'PAC' ? ' is-on' : '')} title={t('systemProxy')}><Globe size={14} /><select aria-label={t('systemProxy')} value={runtime.systemProxyMode} onChange={event => run(() => desktop.setProxyMode(event.target.value as SystemProxyMode))}>{Object.entries(modes).map(([mode,label]) => <option key={mode} value={mode} disabled={!runtime.running && (mode === 'AUTO' || mode === 'PAC')}>{t(label)}</option>)}</select><ChevronDown size={12} /></label>
-    <label className="status-chip status-select route-select" title={t('routing')}><Route size={14} /><select aria-label={t('routing')} value={desktopSettings.activeRoutingProfileId} onChange={event => void attempt(async () => useWorkspace.getState().setSnapshot(await desktop.activateRouting(event.target.value)))}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
-    <div className={'status-active' + (runtime.running ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : runtime.activeServerName ?? t('noActive')}><i className={'status-dot pulse' + (runtime.running ? ' active' : '')} /><span>{runtime.activeServerName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className="exit-ip" type="button" onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
+    <label className={'status-chip status-select' + (runtime.systemProxyMode === 'AUTO' || runtime.systemProxyMode === 'PAC' ? ' is-on' : '')} title={t('systemProxy')}><Globe size={14} /><select aria-label={t('systemProxy')} value={runtime.systemProxyMode} onChange={event => {
+      const nextMode = event.target.value as SystemProxyMode;
+      const previous = runtime;
+      useWorkspace.setState({ runtime: { ...previous, systemProxyMode: nextMode } });
+      void attempt(async () => {
+        try { useWorkspace.setState({ runtime: await desktop.setProxyMode(nextMode) }); }
+        catch (error) { useWorkspace.setState({ runtime: previous }); throw error; }
+      });
+    }}>{Object.entries(modes).map(([mode,label]) => <option key={mode} value={mode} disabled={!runtime.running && (mode === 'AUTO' || mode === 'PAC')}>{t(label)}</option>)}</select><ChevronDown size={12} /></label>
+    <label className="status-chip status-select route-select" title={t('routing')}><Route size={14} /><select aria-label={t('routing')} value={desktopSettings.activeRoutingProfileId} onChange={event => {
+      const nextRoute = event.target.value;
+      const previousRoute = desktopSettings.activeRoutingProfileId;
+      useWorkspace.getState().setDesktop({ ...desktopSettings, activeRoutingProfileId: nextRoute });
+      void attempt(async () => {
+        try { useWorkspace.getState().setSnapshot(await desktop.activateRouting(nextRoute)); }
+        catch (error) {
+          const current = useWorkspace.getState().data;
+          if (current) useWorkspace.getState().setDesktop({ ...current.desktopSettings, activeRoutingProfileId: previousRoute });
+          throw error;
+        }
+      });
+    }}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
+    <div className={'status-active' + (runtime.running ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : activeName ?? t('noActive')}><i className={'status-dot pulse' + (runtime.running ? ' active' : '')} /><span>{activeName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className="exit-ip" type="button" onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
     {settings.showTrafficStats && <TrafficRates />}
   </footer>;
-}
+}, (prev, next) =>
+  prev.data.appSettings === next.data.appSettings
+  && prev.data.desktopSettings.mixedPortEnabled === next.data.desktopSettings.mixedPortEnabled
+  && prev.data.desktopSettings.tunEnabled === next.data.desktopSettings.tunEnabled
+  && prev.data.desktopSettings.activeRoutingProfileId === next.data.desktopSettings.activeRoutingProfileId
+  && prev.data.desktopSettings.routingProfiles === next.data.desktopSettings.routingProfiles
+  && prev.data.store.selectedId === next.data.store.selectedId
+  && prev.data.store.servers === next.data.store.servers
+  && prev.data.runtimeStatus === next.data.runtimeStatus
+);

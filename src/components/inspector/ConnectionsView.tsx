@@ -54,6 +54,7 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
   const [selection, setSelection] = useState<ClashConnection>();
   const scroll = useRef<HTMLDivElement>(null);
   const table = useRef<HTMLTableElement>(null);
+  const contextRowRef = useRef<ClashConnection | undefined>(undefined);
   useEffect(() => {
     if (!running || !auto) return;
     void attempt(() => desktop.showConnections(true), false);
@@ -92,23 +93,32 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
       <IceSwitch checked={auto} label={t('autoRefresh')} onChange={setAuto} />
     </div>
     <div className="connections-summary"><span>{t('connections')} · {list.length}</span><span>↑ {bytes(snapshot?.uploadTotal)}</span><span>↓ {bytes(snapshot?.downloadTotal)}</span></div>
-    {!filtered.length ? <Empty icon={<Cable size={24} />} title={t(query && list.length ? 'noResults' : 'noConnections')} /> : <div ref={scroll} className="inspector-scroll"><table ref={table} className="inspector-table" aria-rowcount={filtered.length + 1} style={{ width: widths.reduce((sum, width) => sum + width, 0) }}>
+    {!filtered.length ? <Empty icon={<Cable size={24} />} title={t(query && list.length ? 'noResults' : 'noConnections')} /> : <ContextMenu actions={() => {
+      const row = contextRowRef.current;
+      if (!row) return [];
+      const host = row.metadata.host || row.metadata.destinationIP || '';
+      return [
+        { label: t('disconnect'), run: () => void attempt(() => desktop.disconnect(row.id)) },
+        { label: t('copyHost'), disabled: !host, run: () => void attempt(() => copy(host)) },
+        { label: t('addRule'), disabled: !host, children: ([['DIRECT', 'direct'], ['PROXY', 'proxy'], ['BLOCK', 'block']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => addRule(row, action)) })) },
+      ];
+    }}><div ref={scroll} className="inspector-scroll" onContextMenuCapture={event => {
+      const tr = (event.target as HTMLElement | null)?.closest<HTMLElement>('tr[data-conn-id]');
+      const id = tr?.dataset.connId;
+      contextRowRef.current = id ? filtered.find(item => item.id === id) : undefined;
+      if (!contextRowRef.current) event.stopPropagation();
+    }}><table ref={table} className="inspector-table" aria-rowcount={filtered.length + 1} style={{ width: widths.reduce((sum, width) => sum + width, 0) }}>
       <colgroup>{widths.map((width, index) => <col key={columns[index]} style={{ width }} />)}</colgroup>
       <thead><tr aria-rowindex={1}>{columns.map(key => <th key={key} scope="col">{t(key)}</th>)}</tr></thead>
       <tbody>{before > 0 && <tr className="connection-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: before }} /></tr>}{virtualRows.map(({ index }) => {
       const row = filtered[index];
       if (!row) return null;
-      const host = row.metadata.host || row.metadata.destinationIP || '';
       const cells = connectionCells(row, now);
-      return <ContextMenu key={row.id} actions={() => [
-        { label: t('disconnect'), run: () => void attempt(() => desktop.disconnect(row.id)) },
-        { label: t('copyHost'), disabled: !host, run: () => void attempt(() => copy(host)) },
-        { label: t('addRule'), disabled: !host, children: ([['DIRECT', 'direct'], ['PROXY', 'proxy'], ['BLOCK', 'block']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => addRule(row, action)) })) },
-      ]}><tr aria-rowindex={index + 2} aria-selected={selection?.id === row.id}>
+      return <tr key={row.id} data-conn-id={row.id} aria-rowindex={index + 2} aria-selected={selection?.id === row.id}>
         <td><button type="button" title={cells[0]} onClick={() => setSelection(selection?.id === row.id ? undefined : row)}>{cells[0]}</button></td>
         {cells.slice(1).map((value, column) => <td key={columns[column + 1]} title={columns[column + 1] === 'process' ? row.metadata.processPath || value : value}>{value}</td>)}
-      </tr></ContextMenu>;
-    })}{after > 0 && <tr className="connection-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: after }} /></tr>}</tbody></table></div>}
+      </tr>;
+    })}{after > 0 && <tr className="connection-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: after }} /></tr>}</tbody></table></div></ContextMenu>}
     {selection && <div className="connection-detail"><Button variant="ghost" onClick={() => setSelection(undefined)}>{t('close')}</Button><dl>{Object.entries(selection.metadata).filter(([, value]) => value != null && value !== '').map(([key, value]) => <div key={key}><dt>{t(key)}</dt><dd>{String(value)}</dd></div>)}</dl></div>}
   </div>;
 }

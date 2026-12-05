@@ -18,7 +18,7 @@ pub async fn save_app_settings(
     settings: AppSettings,
 ) -> Result<Snapshot> {
     state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             snapshot.app_settings = settings;
             Ok(())
         })
@@ -50,7 +50,7 @@ pub async fn save_desktop_settings(
         }
     }
     let result = state
-        .save(&app, true, |snapshot| {
+        .save_ui(&app, true, |snapshot| {
             let current = &snapshot.desktop_settings;
             settings.system_proxy_mode = current.system_proxy_mode;
             settings.tun_enabled = current.tun_enabled;
@@ -93,11 +93,9 @@ pub struct WorkspaceSettings {
 
 #[tauri::command]
 pub async fn save_workspace(
-    app: AppHandle,
     state: State<'_, AppState>,
     workspace: WorkspaceSettings,
 ) -> Result<DesktopSettings> {
-    let _changes = state.changes.lock().await;
     let saved = state.database.update_desktop(|desk| {
         if let Some(layout) = workspace.layout_mode {
             desk.layout_mode = layout;
@@ -115,17 +113,12 @@ pub async fn save_workspace(
             desk.column_widths = widths;
         }
     })?;
-    let _ = app.emit("workspace://changed", &saved);
     Ok(saved)
 }
 
 #[tauri::command]
-pub async fn clear_traffic_stats(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<crate::models::ServerStore> {
+pub async fn clear_traffic_stats(state: State<'_, AppState>) -> Result<crate::models::ServerStore> {
     state.database.clear_traffic()?;
-    let _ = app.emit("data://changed", ());
     Ok(state.database.snapshot()?.store)
 }
 
@@ -216,7 +209,8 @@ pub fn register_hotkeys(app: &AppHandle, keys: &HashMap<HotkeyAction, String>) -
                         HotkeyAction::ToggleWindow => Ok(()),
                     };
                     if let Err(error) = result {
-                        let _ = app.emit(
+                        let _ = app.emit_to(
+                            "main",
                             "app://toast",
                             serde_json::json!({"level":"error","title":error.to_string()}),
                         );

@@ -214,3 +214,75 @@ it('shows the measured delay when saved settings previously hid node latency', a
   expect(measure).toHaveBeenCalledExactlyOnceWith([node.id]);
   expect(screen.getByTitle('TCP 56 ms').textContent).toBe('TCP 56 ms');
 });
+
+it('delegates row context menu from a single root and reorders nodes optimistically', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const first = { id: 'first', name: 'First' } as ServerProfile;
+  const second = { id: 'second', name: 'Second' } as ServerProfile;
+  const data = {
+    store: { servers: [first, second], subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL' },
+    desktopSettings: { visibleColumns: ['alias'], columnWidths: {} },
+    appSettings: {},
+    runtimeStatus: { running: false, coreReady: true },
+  } as unknown as Bootstrap;
+  let resolveReorder!: (store: ServerStore) => void;
+  const reorderSpy = vi.spyOn(desktop, 'reorderServers').mockImplementation(() => new Promise(resolve => {
+    resolveReorder = resolve;
+  }));
+  function Shortcuts() {
+    useKeyboardShortcuts();
+    return null;
+  }
+  renderTable(data, <Shortcuts />);
+
+  fireEvent.contextMenu(screen.getByText('Second'));
+  expect(useWorkspace.getState().selected).toEqual(['second']);
+  expect(await screen.findByRole('menuitem', { name: /编辑/ })).toBeDefined();
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+  const area = document.querySelector<HTMLElement>('[data-profile-area]')!;
+  area.focus();
+  fireEvent.keyDown(area, { key: 'u' });
+  // Optimistic reorder updates row order immediately before IPC resolves
+  expect(useWorkspace.getState().data!.store.servers.map(node => node.id)).toEqual(['second', 'first']);
+  expect(reorderSpy).toHaveBeenCalledExactlyOnceWith(['second', 'first']);
+  await act(async () => {
+    resolveReorder({ ...data.store, servers: [second, first] });
+  });
+  expect(useWorkspace.getState().data!.store.servers.map(node => node.id)).toEqual(['second', 'first']);
+});
+
+it('sorts by latency via workspace sort and column header without infinite re-renders', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const data = {
+    store: {
+      servers: [
+        { id: 'untested', name: 'Untested', address: 'a.example', protocol: 'VLESS' } as ServerProfile,
+        { id: 'slow', name: 'Slow', address: 'b.example', protocol: 'VLESS', latencyMs: 240 } as ServerProfile,
+        { id: 'fast', name: 'Fast', address: 'c.example', protocol: 'VLESS', latencyMs: 35 } as ServerProfile,
+        { id: 'failed', name: 'Failed', address: 'd.example', protocol: 'VLESS', latencyMs: -1 } as ServerProfile,
+      ],
+      subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL',
+    } satisfies ServerStore,
+    desktopSettings: { visibleColumns: ['alias', 'latency'], columnWidths: {} },
+    appSettings: { showNodeLatency: true },
+    runtimeStatus: { running: false, coreReady: true },
+  } as unknown as Bootstrap;
+  renderTable(data);
+
+  act(() => useWorkspace.setState({ sort: 'LATENCY' }));
+  expect(screen.getAllByRole('row').slice(1).map(row => row.getAttribute('data-row-id'))).toEqual(['fast', 'slow', 'failed', 'untested']);
+
+  act(() => useWorkspace.setState({ sort: 'NAME' }));
+  expect(screen.getAllByRole('row').slice(1).map(row => row.getAttribute('data-row-id'))).toEqual(['failed', 'fast', 'slow', 'untested']);
+
+  const latencyHeader = screen.getByRole('columnheader', { name: '延迟' });
+  fireEvent.click(latencyHeader.querySelector('button')!);
+  expect(useWorkspace.getState().sort).toBe('ORIGINAL');
+  expect(latencyHeader.getAttribute('aria-sort')).toBe('ascending');
+  expect(screen.getAllByRole('row').slice(1).map(row => row.getAttribute('data-row-id'))).toEqual(['fast', 'slow', 'failed', 'untested']);
+
+  fireEvent.click(latencyHeader.querySelector('button')!);
+  expect(latencyHeader.getAttribute('aria-sort')).toBe('descending');
+  expect(screen.getAllByRole('row').slice(1).map(row => row.getAttribute('data-row-id'))).toEqual(['untested', 'failed', 'slow', 'fast']);
+});
