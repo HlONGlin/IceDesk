@@ -96,3 +96,14 @@ pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
     #[cfg(not(windows))]
     let _ = (window, background);
 }
+
+pub fn direct_outbound_interface() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::direct_outbound_interface()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

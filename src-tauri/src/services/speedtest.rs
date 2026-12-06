@@ -482,7 +482,17 @@ impl Probe {
             }
             assigned.push((*id, port));
         }
-        let (config, mapping) = config_builder::test_config(snapshot, &assigned, udp_target)?;
+        let outbound_interface = if main.is_tun_active().await {
+            crate::platform::direct_outbound_interface()
+        } else {
+            None
+        };
+        let (config, mapping) = config_builder::test_config(
+            snapshot,
+            &assigned,
+            udp_target,
+            outbound_interface.as_deref(),
+        )?;
         tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             result = core.start_test(executable, config) => result?,

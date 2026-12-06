@@ -239,6 +239,15 @@ impl CoreManager {
         self.refresh_status(&mut state, configured)
     }
 
+    pub async fn is_tun_active(&self) -> bool {
+        let mut state = self.state.lock().await;
+        let running = state
+            .active
+            .as_mut()
+            .is_some_and(|active| matches!(active.child.try_wait(), Ok(None)));
+        running && state.status.tun_enabled
+    }
+
     pub fn try_status(&self, configured: Option<&str>) -> Option<RuntimeStatus> {
         let mut state = self.state.try_lock().ok()?;
         Some(self.refresh_status(&mut state, configured))
@@ -469,7 +478,7 @@ impl CoreManager {
         let _ = active.controller.select_proxy("GLOBAL", "PROXY").await;
         if active
             .controller
-            .close_proxy_connections(None)
+            .close_matching_connections(&["PROXY", "GLOBAL"])
             .await
             .is_err()
         {

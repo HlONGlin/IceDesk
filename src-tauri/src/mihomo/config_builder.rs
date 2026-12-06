@@ -26,27 +26,17 @@ pub fn test_config(
     snapshot: &Snapshot,
     nodes: &[(&str, u16)],
     udp_target: Option<&str>,
+    outbound_interface: Option<&str>,
 ) -> Result<(Value, TestNodes)> {
     let mut compiler = Compiler::new(&snapshot.store);
     let mut mappings = HashMap::new();
     let mut listeners = Vec::new();
     for (id, port) in nodes {
         let checkpoint = (compiler.proxies.len(), compiler.groups.len());
-        let Some(profile) = compiler.profiles.get(id).copied() else {
+        if !compiler.profiles.contains_key(id) {
             continue;
-        };
-        let (front, landing) = compiler.hops(profile);
-        let result = if front.is_some() || landing.is_some() {
-            let hops: Vec<_> = front
-                .into_iter()
-                .chain(std::iter::once(*id))
-                .chain(landing)
-                .collect();
-            compiler.chain(&hops, None, &mut Vec::new())
-        } else {
-            compiler.node(id, None, &mut Vec::new())
-        };
-        if let Ok(name) = result {
+        }
+        if let Ok(name) = compiler.node_with_hops(id) {
             let mut listener = json!({"name":format!("test-{port}"),"type":"http","listen":"127.0.0.1","port":port,"proxy":name});
             if let Some(target) = udp_target {
                 listener["type"] = json!("tunnel");
@@ -62,11 +52,62 @@ pub fn test_config(
     if mappings.is_empty() {
         return Err(Error::NoNodes);
     }
-    Ok((
-        json!({"mode":"rule","log-level":"silent","allow-lan":false,"bind-address":"127.0.0.1", "ipv6":snapshot.app_settings.ipv6_enabled,
-        "proxies":compiler.proxies,"proxy-groups":compiler.groups,"listeners":listeners,"rules":["MATCH,REJECT"]}),
-        mappings,
-    ))
+    let mut default_dns = Vec::new();
+    for server in &snapshot.app_settings.dns_servers {
+        let clean = dns_address(server, None);
+        let clean = clean.trim();
+        if !clean.is_empty()
+            && clean.parse::<IpAddr>().is_ok()
+            && !default_dns.iter().any(|existing| existing == clean)
+        {
+            default_dns.push(clean.to_owned());
+        }
+    }
+    for fallback in ["223.5.5.5", "119.29.29.29"] {
+        if !default_dns.iter().any(|existing| existing == fallback) {
+            default_dns.push(fallback.into());
+        }
+    }
+    let mut direct_dns = Vec::new();
+    let mut push_direct_dns = |entry: &str| {
+        let clean = dns_address(entry, None);
+        let clean = clean.trim();
+        if !clean.is_empty() && !direct_dns.iter().any(|existing| existing == clean) {
+            direct_dns.push(clean.to_owned());
+        }
+    };
+    if !snapshot.desktop_settings.proxy_server_dns.trim().is_empty() {
+        push_direct_dns(&snapshot.desktop_settings.proxy_server_dns);
+    }
+    push_direct_dns(&snapshot.app_settings.domestic_dns);
+    push_direct_dns("https://223.5.5.5/dns-query");
+    push_direct_dns("https://1.12.12.12/dns-query");
+    let mut config = json!({
+        "mode": "rule",
+        "log-level": "silent",
+        "allow-lan": false,
+        "bind-address": "127.0.0.1",
+        "ipv6": snapshot.app_settings.ipv6_enabled,
+        "dns": {
+            "enable": true,
+            "ipv6": snapshot.app_settings.ipv6_enabled,
+            "enhanced-mode": "redir-host",
+            "default-nameserver": default_dns,
+            "proxy-server-nameserver": direct_dns,
+            "nameserver": direct_dns,
+        },
+        "proxies": compiler.proxies,
+        "proxy-groups": compiler.groups,
+        "listeners": listeners,
+        "rules": ["MATCH,REJECT"],
+    });
+    if let Some(interface) = outbound_interface
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        config["interface-name"] = json!(interface);
+    }
+    Ok((config, mappings))
 }
 
 pub fn check_settings(app: &AppSettings, desktop: &DesktopSettings) -> Result<()> {
@@ -123,17 +164,8 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
         });
     }
     let mut compiler = Compiler::new(&snapshot.store);
-    let active_name = compiler.node(&active.id, None, &mut Vec::new())?;
     let (front, landing) = compiler.hops(active);
-    let active_name = if front.is_some() || landing.is_some() {
-        let mut members = Vec::new();
-        members.extend(front);
-        members.push(active.id.as_str());
-        members.extend(landing);
-        compiler.chain(&members, None, &mut Vec::new())?
-    } else {
-        active_name
-    };
+    let active_name = compiler.node_with_hops(&active.id)?;
     let fast_selection = matches!(mode, RoutingMode::Rule | RoutingMode::Global)
         && !desktop.config_override_yaml_enabled
         && front.is_none()
@@ -156,7 +188,7 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
     }) {
         // A malformed inactive profile needs repair when explicitly selected. Keep it out of PROXY.
         let checkpoint = (compiler.proxies.len(), compiler.groups.len());
-        match compiler.node(&other.id, None, &mut Vec::new()) {
+        match compiler.node_with_hops(&other.id) {
             Ok(outbound) => {
                 if fast_selection && other.composition.is_none() {
                     selector_targets.insert(other.id.clone(), outbound.clone());
@@ -838,6 +870,46 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn node_with_hops(&mut self, id: &str) -> Result<String> {
+        let profile = *self
+            .profiles
+            .get(id)
+            .ok_or(Error::Mapping("A referenced proxy node is missing"))?;
+        let (front, landing) = self.hops(profile);
+        self.node_with_explicit_hops(id, front, landing)
+    }
+
+    fn node_with_explicit_hops(
+        &mut self,
+        id: &str,
+        front: Option<&'a str>,
+        landing: Option<&'a str>,
+    ) -> Result<String> {
+        let is_balance = self
+            .profiles
+            .get(id)
+            .and_then(|profile| profile.composition.as_ref())
+            .is_some_and(|composition| composition.kind == ProxyCompositionKind::Balance);
+        let front = (!is_balance)
+            .then_some(front)
+            .flatten()
+            .filter(|&hop| hop != id);
+        let landing = (!is_balance)
+            .then_some(landing)
+            .flatten()
+            .filter(|&hop| hop != id && Some(hop) != front);
+        if front.is_some() || landing.is_some() {
+            let hops: Vec<_> = front
+                .into_iter()
+                .chain(std::iter::once(id))
+                .chain(landing)
+                .collect();
+            self.chain(&hops, None, &mut Vec::new())
+        } else {
+            self.node(id, None, &mut Vec::new())
+        }
+    }
+
     fn node(
         &mut self,
         id: &str,
@@ -980,9 +1052,25 @@ impl<'a> Compiler<'a> {
                 "A routing rule references an empty or missing group",
             ));
         }
+        let group_hops = group
+            .map(|group| (group.front_node_id.as_deref(), group.landing_node_id.as_deref()))
+            .or_else(|| {
+                subscription.map(|group| {
+                    (group.front_node_id.as_deref(), group.landing_node_id.as_deref())
+                })
+            })
+            .unwrap_or((None, None));
         let mut members = Vec::new();
-        for id in ids {
-            members.push(self.node(id, None, &mut Vec::new())?);
+        for member_id in ids {
+            let member_hops = self
+                .profiles
+                .get(member_id)
+                .copied()
+                .map(|profile| self.hops(profile))
+                .unwrap_or((None, None));
+            let front = member_hops.0.or(group_hops.0);
+            let landing = member_hops.1.or(group_hops.1);
+            members.push(self.node_with_explicit_hops(member_id, front, landing)?);
         }
         let balance = group
             .and_then(|group| {
@@ -1188,7 +1276,7 @@ fn compile_rule(rule: &RoutingRule, compiler: &mut Compiler<'_>) -> Result<Optio
         .as_deref()
         .and_then(|target| target.split_once(':'))
     {
-        Some(("node", id)) => compiler.node(id, None, &mut Vec::new())?,
+        Some(("node", id)) => compiler.node_with_hops(id)?,
         Some(("group", id)) => compiler.group(id)?,
         _ => action(rule.action).into(),
     };

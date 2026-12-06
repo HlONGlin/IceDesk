@@ -13,10 +13,21 @@ use tauri::Manager;
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, LRESULT,
-        WAIT_OBJECT_0, WPARAM,
+        NO_ERROR, WAIT_OBJECT_0, WPARAM,
     },
-    Networking::WinInet::{
-        InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+    NetworkManagement::{
+        IpHelper::{
+            FreeMibTable, GetIfEntry2, GetIpForwardTable2, IF_TYPE_PROP_VIRTUAL,
+            IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+            MIB_IPFORWARD_TABLE2,
+        },
+        Ndis::IfOperStatusUp,
+    },
+    Networking::{
+        WinInet::{
+            InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+        },
+        WinSock::{AF_INET, AF_INET6},
     },
     Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
     System::Threading::{
@@ -662,6 +673,98 @@ unsafe extern "system" fn shutdown_proc(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
+fn wide_cstr(buffer: &[u16]) -> String {
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+fn is_virtual_tunnel_adapter(if_type: u32, alias: &str, description: &str) -> bool {
+    if matches!(
+        if_type,
+        IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL
+    ) {
+        return true;
+    }
+    let combined = format!(
+        "{} {}",
+        alias.to_ascii_lowercase(),
+        description.to_ascii_lowercase()
+    );
+    [
+        "wintun",
+        "mihomo",
+        "meta",
+        "utun",
+        "sing-tun",
+        "clash",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "tap-windows",
+        "loopback",
+    ]
+    .iter()
+    .any(|keyword| combined.contains(keyword))
+}
+
+fn best_physical_default_interface(family: u16) -> Option<String> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIpForwardTable2(family, &mut table) };
+    if status != NO_ERROR || table.is_null() {
+        return None;
+    }
+    struct TableGuard(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for TableGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeMibTable(self.0.cast()) };
+            }
+        }
+    }
+    let _guard = TableGuard(table);
+    let count = unsafe { (*table).NumEntries } as usize;
+    let rows: &[MIB_IPFORWARD_ROW2] =
+        unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+
+    let mut best: Option<(u32, String)> = None;
+    for row in rows {
+        if row.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
+        let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        if_row.InterfaceLuid = row.InterfaceLuid;
+        if unsafe { GetIfEntry2(&mut if_row) } != NO_ERROR {
+            continue;
+        }
+        if if_row.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        let alias = wide_cstr(&if_row.Alias);
+        let description = wide_cstr(&if_row.Description);
+        if alias.trim().is_empty()
+            || is_virtual_tunnel_adapter(if_row.Type, &alias, &description)
+        {
+            continue;
+        }
+        let score = row.Metric;
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, alias));
+        }
+    }
+    best.map(|(_, alias)| alias)
+}
+
+pub fn direct_outbound_interface() -> Option<String> {
+    best_physical_default_interface(AF_INET)
+        .or_else(|| best_physical_default_interface(AF_INET6))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +803,29 @@ mod tests {
             assert_eq!(Values::read(&key).unwrap(), original);
         }
         hive.delete_subkey(&key_path).unwrap();
+    }
+
+    #[test]
+    fn virtual_tunnel_filter_skips_wintun_and_accepts_physical_adapters() {
+        assert!(is_virtual_tunnel_adapter(
+            IF_TYPE_PROP_VIRTUAL,
+            "Meta",
+            "Wintun Userspace Tunnel"
+        ));
+        assert!(is_virtual_tunnel_adapter(IF_TYPE_TUNNEL, "tun0", "Tunnel"));
+        assert!(is_virtual_tunnel_adapter(
+            6,
+            "Mihomo",
+            "Mihomo Virtual Adapter"
+        ));
+        assert!(!is_virtual_tunnel_adapter(
+            6,
+            "以太网 2",
+            "Realtek PCIe GbE Family Controller"
+        ));
+        if let Some(iface) = direct_outbound_interface() {
+            assert!(!iface.trim().is_empty());
+            assert!(!is_virtual_tunnel_adapter(6, &iface, ""));
+        }
     }
 }

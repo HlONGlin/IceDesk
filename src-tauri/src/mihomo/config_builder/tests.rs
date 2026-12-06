@@ -228,3 +228,110 @@ fn custom_native_dialer_cycle_is_rejected() {
         Some("proxies: [{name: A, dialer-proxy: B}, {name: B, dialer-proxy: A}]".into());
     assert!(build(&snapshot, 22022, "secret").is_err());
 }
+
+#[test]
+fn routing_rules_and_groups_apply_front_and_landing_hops() {
+    let mut snapshot = snapshot();
+    let front_id = snapshot.store.servers[0].id.clone();
+    let group = LocalGroup {
+        name: "Landing".into(),
+        front_node_id: Some(front_id.clone()),
+        ..LocalGroup::default()
+    };
+    let mut landing = share_links::parse("socks5://198.51.100.10:1080#US-Landing").unwrap();
+    landing.group_id = Some(group.id.clone());
+    let landing_id = landing.id.clone();
+    let group_id = group.id.clone();
+    snapshot.store.local_groups.push(group);
+    snapshot.store.servers.push(landing);
+    snapshot.desktop_settings.routing_profiles[0].rules = vec![
+        RoutingRule {
+            name: "Single landing".into(),
+            domains: vec!["example.com".into()],
+            outbound_target_id: Some(format!("node:{landing_id}")),
+            ..RoutingRule::default()
+        },
+        RoutingRule {
+            name: "Landing group".into(),
+            domains: vec!["example.org".into()],
+            outbound_target_id: Some(format!("group:{group_id}")),
+            ..RoutingRule::default()
+        },
+    ];
+
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    let proxies = config["proxies"].as_array().unwrap();
+    let front_proxy = proxies
+        .iter()
+        .find(|p| p["name"].as_str().unwrap().starts_with("Test ·"))
+        .unwrap();
+    let landing_proxy = proxies
+        .iter()
+        .find(|p| p["name"].as_str().unwrap().starts_with("US-Landing ·"))
+        .unwrap();
+    assert_eq!(landing_proxy["dialer-proxy"], front_proxy["name"]);
+    assert_eq!(
+        config["rules"][0],
+        format!("DOMAIN-SUFFIX,example.com,{}", landing_proxy["name"].as_str().unwrap())
+    );
+    let group_entry = config["proxy-groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == format!("GROUP-{group_id}"))
+        .unwrap();
+    assert_eq!(group_entry["proxies"], json!([landing_proxy["name"]]));
+}
+
+#[test]
+fn active_node_with_front_hop_does_not_emit_orphan_and_chains_siblings() {
+    let mut snapshot = snapshot();
+    let front_id = snapshot.store.servers[0].id.clone();
+    let group = LocalGroup {
+        name: "Landing".into(),
+        front_node_id: Some(front_id),
+        ..LocalGroup::default()
+    };
+    let mut first = share_links::parse("socks5://198.51.100.11:1080#Land-A").unwrap();
+    first.group_id = Some(group.id.clone());
+    let mut second = share_links::parse("socks5://198.51.100.12:1080#Land-B").unwrap();
+    second.group_id = Some(group.id.clone());
+    snapshot.store.selected_id = Some(first.id.clone());
+    snapshot.store.local_groups.push(group);
+    snapshot.store.servers.extend([first, second]);
+
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    let proxies = config["proxies"].as_array().unwrap();
+    assert_eq!(proxies.len(), 3);
+    let front_name = proxies[0]["name"].as_str().unwrap();
+    assert!(front_name.starts_with("Test ·"));
+    assert_eq!(proxies[1]["dialer-proxy"], front_name);
+    assert_eq!(proxies[2]["dialer-proxy"], front_name);
+}
+
+#[test]
+fn self_front_hop_is_ignored_in_runtime_and_probe_configs() {
+    let mut snapshot = snapshot();
+    let id = snapshot.store.servers[0].id.clone();
+    let group = LocalGroup {
+        name: "SelfFront".into(),
+        front_node_id: Some(id.clone()),
+        ..LocalGroup::default()
+    };
+    snapshot.store.servers[0].group_id = Some(group.id.clone());
+    snapshot.store.local_groups.push(group);
+
+    let config = build(&snapshot, 22022, "secret").unwrap();
+    assert!(config["proxies"][0].get("dialer-proxy").is_none());
+
+    let (probe, map) = test_config(&snapshot, &[(&id, 30001)], None, Some("Ethernet")).unwrap();
+    assert_eq!(map.get(&id), Some(&30001));
+    assert_eq!(probe["interface-name"], "Ethernet");
+    assert_eq!(probe["dns"]["enable"], true);
+    assert_eq!(probe["dns"]["enhanced-mode"], "redir-host");
+    assert!(probe["dns"]["proxy-server-nameserver"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry == "https://223.5.5.5/dns-query"));
+}

@@ -124,6 +124,11 @@ impl Controller {
     }
 
     pub async fn close_proxy_connections(&self, group_filter: Option<&str>) -> Result<()> {
+        let groups: Vec<&str> = group_filter.into_iter().collect();
+        self.close_matching_connections(&groups).await
+    }
+
+    pub async fn close_matching_connections(&self, groups: &[&str]) -> Result<()> {
         let snapshot: Value = self
             .client
             .get(self.url("http", &["connections"])?)
@@ -140,7 +145,7 @@ impl Controller {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|conn| connection_uses_proxy(conn, group_filter))
+            .filter(|conn| connection_uses_proxy(conn, groups))
             .filter_map(|conn| conn["id"].as_str().map(str::to_owned))
             .collect();
         if ids.is_empty() {
@@ -250,12 +255,14 @@ impl Controller {
     }
 }
 
-fn connection_uses_proxy(connection: &Value, group_filter: Option<&str>) -> bool {
+fn connection_uses_proxy(connection: &Value, groups: &[&str]) -> bool {
     let Some(chains) = connection["chains"].as_array() else {
         return false;
     };
-    if let Some(group) = group_filter {
-        return chains.iter().any(|entry| entry.as_str() == Some(group));
+    if !groups.is_empty() {
+        return chains
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|name| groups.contains(&name)));
     }
     chains.iter().any(|entry| {
         entry.as_str().is_some_and(|name| {
@@ -277,16 +284,21 @@ mod tests {
         let direct = json!({ "id": "1", "chains": ["DIRECT"] });
         let proxy = json!({ "id": "2", "chains": ["Node 1", "PROXY"] });
         let global = json!({ "id": "3", "chains": ["Node 2", "PROXY", "GLOBAL"] });
-        let stale_node = json!({ "id": "4", "chains": ["Node 1"] });
+        let rule_node = json!({ "id": "4", "chains": ["Node 1"] });
 
-        assert!(!connection_uses_proxy(&direct, None));
-        assert!(connection_uses_proxy(&proxy, None));
-        assert!(connection_uses_proxy(&global, None));
-        assert!(connection_uses_proxy(&stale_node, None));
+        assert!(!connection_uses_proxy(&direct, &[]));
+        assert!(connection_uses_proxy(&proxy, &[]));
+        assert!(connection_uses_proxy(&global, &[]));
+        assert!(connection_uses_proxy(&rule_node, &[]));
 
-        assert!(!connection_uses_proxy(&direct, Some("PROXY")));
-        assert!(connection_uses_proxy(&proxy, Some("PROXY")));
-        assert!(connection_uses_proxy(&global, Some("GLOBAL")));
-        assert!(!connection_uses_proxy(&proxy, Some("GLOBAL")));
+        assert!(!connection_uses_proxy(&direct, &["PROXY"]));
+        assert!(connection_uses_proxy(&proxy, &["PROXY"]));
+        assert!(connection_uses_proxy(&global, &["GLOBAL"]));
+        assert!(!connection_uses_proxy(&proxy, &["GLOBAL"]));
+
+        assert!(connection_uses_proxy(&proxy, &["PROXY", "GLOBAL"]));
+        assert!(connection_uses_proxy(&global, &["PROXY", "GLOBAL"]));
+        assert!(!connection_uses_proxy(&rule_node, &["PROXY", "GLOBAL"]));
+        assert!(!connection_uses_proxy(&direct, &["PROXY", "GLOBAL"]));
     }
 }
