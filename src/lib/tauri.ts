@@ -86,6 +86,7 @@ export const desktop = {
   uwpApps: () => invoke<UwpApp[]>('list_uwp_apps'),
   saveUwp: (sids: string[]) => invoke<void>('apply_uwp_exemptions', { sids }),
   checkUpdates: () => invoke<UpdateInfo>('check_updates'),
+  updateApp: () => invoke<string>('update_app'),
   geoStatus: () => invoke<GeoVersion[]>('geo_status'),
   installCore: () => invoke<Snapshot>('update_mihomo_core'),
   updateGeo: () => invoke<string[]>('update_geo_assets'),

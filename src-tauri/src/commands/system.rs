@@ -188,6 +188,65 @@ pub fn geo_status(state: State<'_, AppState>) -> Result<Vec<updater::GeoVersion>
 }
 
 #[tauri::command]
+pub async fn update_app(app: AppHandle, state: State<'_, AppState>) -> Result<String> {
+    let settings = state.database.desktop_settings()?;
+    let channel = active_proxy_channel(&state).await;
+    let via_proxy = channel.is_some();
+    let current_exe = std::env::current_exe()?;
+    let updates_dir = state.directory.join("updates");
+    let emitter_app = app.clone();
+    let prepared = match updater::prepare_app_update(
+        &updates_dir,
+        &current_exe,
+        &settings.geo_source_mirror,
+        channel.as_ref(),
+        move |progress| emit_update_progress(&emitter_app, progress),
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("app", "error", "IceDesk", via_proxy, true),
+            );
+            return Err(error);
+        }
+    };
+    let version = prepared.version.clone();
+    emit_update_progress(
+        &app,
+        UpdateProgress::stage(
+            "app",
+            "installing",
+            format!("IceDesk {version}"),
+            via_proxy,
+            false,
+        ),
+    );
+    state.core_change.cancel();
+    state.shutdown().await;
+    if let Err(error) = updater::apply_prepared_app_update(&prepared, &current_exe, std::process::id())
+    {
+        emit_update_progress(
+            &app,
+            UpdateProgress::stage("app", "error", format!("IceDesk {version}"), via_proxy, true),
+        );
+        return Err(error);
+    }
+    emit_update_progress(
+        &app,
+        UpdateProgress::stage("app", "done", format!("IceDesk {version}"), via_proxy, true),
+    );
+    let exit_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        exit_handle.exit(0);
+    });
+    Ok(version)
+}
+
+#[tauri::command]
 pub async fn update_mihomo_core(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot> {
     let settings = state.database.desktop_settings()?;
     let channel = active_proxy_channel(&state).await;

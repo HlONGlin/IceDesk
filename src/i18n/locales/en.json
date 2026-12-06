@@ -496,8 +496,11 @@
   "updateStageDone": "Update completed",
   "updateStageError": "Update failed",
   "updateTargetCheck": "Release Check",
+  "updateTargetApp": "IceDesk App",
   "updateTargetCore": "Mihomo Core",
   "updateTargetGeo": "Geo Rules",
+  "updateAppNow": "Update Now",
+  "updateAppRestarting": "Update ready, restarting IceDesk",
   "updateUpToDate": "Up to date",
   "updateCurrentVersion": "Current",
   "updateLatestVersion": "Latest"

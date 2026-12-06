@@ -46,6 +46,7 @@ function stageLabelKey(stage: UpdateStage): string {
 function targetLabelKey(target: UpdateProgress['target']): string {
   switch (target) {
     case 'check': return 'updateTargetCheck';
+    case 'app': return 'updateTargetApp';
     case 'core': return 'updateTargetCore';
     case 'geo': return 'updateTargetGeo';
   }
@@ -175,7 +176,7 @@ export function GeoList({ versions }: { versions: GeoVersion[] }) {
 
 export default function AboutUpdateModal({ data, onClose }: { data: Bootstrap; onClose: () => void }) {
   const { t } = useTranslation();
-  const [busy, setBusy] = useState<'check' | 'core' | 'geo' | undefined>();
+  const [busy, setBusy] = useState<'check' | 'app' | 'core' | 'geo' | undefined>();
   const [result, setResult] = useState<UpdateInfo>();
   const [geo, setGeo] = useState<GeoVersion[]>();
   const runtime = useWorkspace(state => state.runtime);
@@ -187,7 +188,7 @@ export default function AboutUpdateModal({ data, onClose }: { data: Bootstrap; o
     void attempt(async () => setGeo(await desktop.geoStatus()), false);
   }, []);
 
-  const run = (kind: 'check' | 'core' | 'geo', operation: () => Promise<void>) => {
+  const run = (kind: 'check' | 'app' | 'core' | 'geo', operation: () => Promise<void>) => {
     setBusy(kind);
     void attempt(operation).finally(() => setBusy(undefined));
   };
@@ -248,10 +249,25 @@ export default function AboutUpdateModal({ data, onClose }: { data: Bootstrap; o
               <Sparkles size={16} />
               <h3>{t('available', { version: release.version })}</h3>
             </div>
-            <Button variant="primary" onClick={() => void attempt(() => openUrl(release.releasePage || (projectPage + '/releases')))}>
-              <ExternalLink size={14} />
-              {t('releasePage')}
-            </Button>
+            <div className="inline-actions">
+              {data.platform === 'windows' && (
+                <Button
+                  variant="primary"
+                  disabled={Boolean(busy)}
+                  onClick={() => run('app', async () => {
+                    const version = await desktop.updateApp();
+                    useWorkspace.getState().toast({ level: 'success', title: 'updateAppRestarting', detail: version });
+                  })}
+                >
+                  {busy === 'app' ? <Loader2 size={14} className="update-icon-spin" /> : <Download size={14} />}
+                  {busy === 'app' ? t('working') : t('updateAppNow')}
+                </Button>
+              )}
+              <Button variant="ghost" onClick={() => void attempt(() => openUrl(release.releasePage || (projectPage + '/releases')))}>
+                <ExternalLink size={14} />
+                {t('releasePage')}
+              </Button>
+            </div>
           </div>
           {release.notes && <p className="release-notes">{release.notes}</p>}
         </section>

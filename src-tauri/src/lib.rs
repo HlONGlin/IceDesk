@@ -49,6 +49,7 @@ pub fn run() {
             commands::system::check_updates,
             commands::system::copy_terminal_proxy,
             commands::system::geo_status,
+            commands::system::update_app,
             commands::system::update_mihomo_core,
             commands::system::update_geo_assets,
             commands::system::set_core_path,

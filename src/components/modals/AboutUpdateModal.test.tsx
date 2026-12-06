@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import i18n from '../../i18n';
 import { desktop } from '../../lib/tauri';
@@ -74,4 +74,40 @@ it('shows proxy-accelerated route banner and live update progress stepper with s
   });
   expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('100');
   expect(screen.getByText('更新已完成')).toBeDefined();
+});
+
+it('offers one-click in-app IceDesk update button and renders app update progress', async () => {
+  await i18n.changeLanguage('zh-CN');
+  vi.spyOn(desktop, 'geoStatus').mockResolvedValue([]);
+  const updateApp = vi.spyOn(desktop, 'updateApp').mockResolvedValue('v0.1.6');
+  useWorkspace.setState({
+    runtime: baseData.runtimeStatus,
+    release: {
+      version: 'v0.1.6',
+      releasePage: 'https://github.com/HlONGlin/IceDesk/releases/tag/v0.1.6',
+      notes: 'Fix TUN speedtest',
+    },
+    updateProgress: {
+      target: 'app',
+      stage: 'downloading',
+      item: 'IceDesk_0.1.6_x64-portable.zip',
+      viaProxy: true,
+      downloaded: 20_000_000,
+      total: 40_000_000,
+      speedBps: 10_000_000,
+      completedFiles: 0,
+      totalFiles: 1,
+      done: false,
+    },
+  });
+
+  render(<AboutUpdateModal data={baseData} onClose={() => {}} />);
+
+  expect(screen.getByText('IceDesk 应用')).toBeDefined();
+  expect(screen.getByText('IceDesk_0.1.6_x64-portable.zip')).toBeDefined();
+  const btn = screen.getByRole('button', { name: '立即更新' });
+  await act(async () => {
+    fireEvent.click(btn);
+  });
+  expect(updateApp).toHaveBeenCalledTimes(1);
 });

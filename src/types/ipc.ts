@@ -41,7 +41,7 @@ export interface TestProgress {
   cancelled: boolean;
 }
 export interface SubscriptionProgress { completed: number; total: number; failed: number; done: boolean }
-export type UpdateTarget = 'check' | 'core' | 'geo';
+export type UpdateTarget = 'check' | 'app' | 'core' | 'geo';
 export type UpdateStage = 'checking' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'done' | 'error';
 export interface UpdateProgress {
   target: UpdateTarget;

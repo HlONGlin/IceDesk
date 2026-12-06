@@ -495,8 +495,11 @@
   "updateStageDone": "更新已完成",
   "updateStageError": "更新失敗，請重試",
   "updateTargetCheck": "版本檢查",
+  "updateTargetApp": "IceDesk 應用程式",
   "updateTargetCore": "Mihomo 核心",
   "updateTargetGeo": "Geo 規則資料",
+  "updateAppNow": "立即更新",
+  "updateAppRestarting": "更新已就緒，正在重新啟動應用程式",
   "updateUpToDate": "已是最新版本",
   "updateCurrentVersion": "目前版本",
   "updateLatestVersion": "最新版本"

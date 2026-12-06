@@ -24,6 +24,18 @@ const GEO_REPO: &str = "MetaCubeX/meta-rules-dat";
 const GEO: &[&str] = &["geoip.dat", "geosite.dat", "country.mmdb"];
 const GEO_CHECK: &str = "geo-last-checked";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppInstallKind {
+    Portable,
+    Installer,
+}
+
+pub struct PreparedAppUpdate {
+    pub version: String,
+    pub kind: AppInstallKind,
+    pub payload_path: PathBuf,
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -629,6 +641,345 @@ async fn geo_assets(
     Ok(names.iter().map(|name| (*name).into()).collect())
 }
 
+pub fn detect_install_kind(exe_path: &Path) -> AppInstallKind {
+    if let Some(dir) = exe_path.parent() {
+        if dir.join("uninstall.exe").is_file() || dir.join("Uninstall.exe").is_file() {
+            return AppInstallKind::Installer;
+        }
+    }
+    let lowered = exe_path.to_string_lossy().to_ascii_lowercase();
+    if lowered.contains(r"\program files\")
+        || lowered.contains(r"\program files (x86)\")
+        || lowered.contains(r"\appdata\local\programs\")
+    {
+        return AppInstallKind::Installer;
+    }
+    AppInstallKind::Portable
+}
+
+fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let entry = parts
+            .next()?
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && entry.eq_ignore_ascii_case(filename)
+        {
+            return Some(format!("sha256:{hash}"));
+        }
+    }
+    None
+}
+
+fn select_app_asset(
+    assets: &[Asset],
+    preferred: AppInstallKind,
+) -> Option<(&Asset, AppInstallKind)> {
+    let find_portable = || {
+        assets
+            .iter()
+            .find(|asset| {
+                let name = asset.name.to_ascii_lowercase();
+                name.ends_with("-portable.zip") && name.contains("x64")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|asset| asset.name.to_ascii_lowercase().ends_with("-portable.zip"))
+            })
+    };
+    let find_installer = || {
+        assets
+            .iter()
+            .find(|asset| {
+                let name = asset.name.to_ascii_lowercase();
+                name.ends_with("-setup.exe") && name.contains("x64")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|asset| asset.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            })
+    };
+    match preferred {
+        AppInstallKind::Portable => find_portable()
+            .map(|asset| (asset, AppInstallKind::Portable))
+            .or_else(|| find_installer().map(|asset| (asset, AppInstallKind::Installer))),
+        AppInstallKind::Installer => find_installer()
+            .map(|asset| (asset, AppInstallKind::Installer))
+            .or_else(|| find_portable().map(|asset| (asset, AppInstallKind::Portable))),
+    }
+}
+
+fn extract_zip_dir(bytes: Vec<u8>, destination: &Path, total_limit: usize) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| Error::InvalidData)?;
+    if archive.len() > 256 {
+        return Err(Error::TooLarge);
+    }
+    std::fs::create_dir_all(destination)?;
+    let mut extracted_bytes = 0usize;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|_| Error::InvalidData)?;
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(Error::InvalidData);
+        };
+        let target = destination.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if !entry.is_file() {
+            continue;
+        }
+        let remaining = total_limit.saturating_sub(extracted_bytes);
+        if entry.size() > remaining as u64 {
+            return Err(Error::TooLarge);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut data = Vec::new();
+        entry
+            .by_ref()
+            .take((remaining + 1) as u64)
+            .read_to_end(&mut data)?;
+        if data.len() > remaining {
+            return Err(Error::TooLarge);
+        }
+        extracted_bytes += data.len();
+        std::fs::write(&target, &data)?;
+    }
+    Ok(())
+}
+
+pub async fn prepare_app_update(
+    updates_dir: &Path,
+    exe_path: &Path,
+    mirror: &str,
+    channel: Option<&Channel>,
+    emit: impl Fn(UpdateProgress) + Send + Sync,
+) -> Result<PreparedAppUpdate> {
+    if !cfg!(windows) {
+        return Err(Error::Unsupported);
+    }
+    let via_proxy = channel.is_some();
+    emit(UpdateProgress::stage(
+        "app",
+        "checking",
+        "IceDesk",
+        via_proxy,
+        false,
+    ));
+    let api_client = client(channel, false, Duration::from_secs(25))?;
+    let release = release(&api_client, APP_REPO, "latest")
+        .await?
+        .ok_or(Error::Network)?;
+    if version(&release.tag_name) <= version(env!("CARGO_PKG_VERSION")) {
+        return Err(Error::Mapping("IceDesk is already up to date"));
+    }
+    let preferred = detect_install_kind(exe_path);
+    let (asset, kind) = select_app_asset(&release.assets, preferred).ok_or(Error::NotFound)?;
+    let asset_name = asset.name.clone();
+    let asset_url = asset.browser_download_url.clone();
+    let asset_digest = asset.digest.clone();
+    let expected_size = asset.size;
+
+    let download_client = client(channel, false, Duration::from_secs(300))?;
+    let started = Instant::now();
+    let mut downloaded = 0u64;
+    let mut total = expected_size;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    emit(UpdateProgress {
+        target: "app".into(),
+        stage: "downloading".into(),
+        item: asset_name.clone(),
+        via_proxy,
+        downloaded: 0,
+        total,
+        speed_bps: 0,
+        completed_files: 0,
+        total_files: 1,
+        done: false,
+    });
+
+    let payload = download_with_progress(
+        &download_client,
+        &asset_url,
+        mirror,
+        160 * 1024 * 1024,
+        |chunk, content_len| {
+            downloaded += chunk;
+            if content_len.is_some() {
+                total = content_len;
+            }
+            if last_emit.elapsed() >= Duration::from_millis(70)
+                || total.is_some_and(|t| downloaded >= t)
+            {
+                last_emit = Instant::now();
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                emit(UpdateProgress {
+                    target: "app".into(),
+                    stage: "downloading".into(),
+                    item: asset_name.clone(),
+                    via_proxy,
+                    downloaded,
+                    total,
+                    speed_bps: (downloaded as f64 / elapsed) as u64,
+                    completed_files: 0,
+                    total_files: 1,
+                    done: false,
+                });
+            }
+        },
+    )
+    .await?;
+
+    emit(UpdateProgress {
+        target: "app".into(),
+        stage: "verifying".into(),
+        item: asset_name.clone(),
+        via_proxy,
+        downloaded,
+        total: total.or(Some(downloaded)),
+        speed_bps: 0,
+        completed_files: 1,
+        total_files: 1,
+        done: false,
+    });
+
+    let expected_digest = if let Some(digest) = asset_digest {
+        Some(digest)
+    } else if let Some(sums_asset) = release
+        .assets
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    {
+        let sums_bytes = download_with_progress(
+            &download_client,
+            &sums_asset.browser_download_url,
+            mirror,
+            256 * 1024,
+            |_, _| {},
+        )
+        .await?;
+        let text = String::from_utf8(sums_bytes).map_err(|_| Error::InvalidData)?;
+        parse_sha256sums(&text, &asset_name)
+    } else {
+        None
+    };
+    verify_digest(&payload, expected_digest.as_deref())?;
+
+    std::fs::create_dir_all(updates_dir)?;
+    let tag_slug: String = release
+        .tag_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let payload_path = match kind {
+        AppInstallKind::Portable => {
+            emit(UpdateProgress {
+                target: "app".into(),
+                stage: "extracting".into(),
+                item: format!("IceDesk {}", release.tag_name),
+                via_proxy,
+                downloaded,
+                total: total.or(Some(downloaded)),
+                speed_bps: 0,
+                completed_files: 1,
+                total_files: 1,
+                done: false,
+            });
+            let staging = updates_dir.join(format!("staging-{tag_slug}-{}", crate::models::new_id()));
+            if let Err(error) = extract_zip_dir(payload, &staging, 256 * 1024 * 1024) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+            if !staging.join("IceDesk.exe").is_file() {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(Error::InvalidData);
+            }
+            staging
+        }
+        AppInstallKind::Installer => {
+            let file_path = updates_dir.join(format!(
+                "IceDesk-{tag_slug}-{}-setup.exe",
+                crate::models::new_id()
+            ));
+            install(&file_path, &payload, true)?;
+            file_path
+        }
+    };
+
+    Ok(PreparedAppUpdate {
+        version: release.tag_name,
+        kind,
+        payload_path,
+    })
+}
+
+pub fn apply_prepared_app_update(
+    prepared: &PreparedAppUpdate,
+    current_exe: &Path,
+    current_pid: u32,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match prepared.kind {
+            AppInstallKind::Installer => {
+                std::process::Command::new(&prepared.payload_path).spawn()?;
+                Ok(())
+            }
+            AppInstallKind::Portable => {
+                let target_dir = current_exe.parent().ok_or(Error::Platform)?;
+                let target_exe = current_exe.file_name().ok_or(Error::Platform)?;
+                let helper_dir = prepared.payload_path.parent().ok_or(Error::Platform)?;
+                let script_path =
+                    helper_dir.join(format!("apply-{}.ps1", crate::models::new_id()));
+                let script = "\u{FEFF}param(\r\n  [int]$ParentPid,\r\n  [string]$StagingDir,\r\n  [string]$TargetDir,\r\n  [string]$TargetExe\r\n)\r\n$ErrorActionPreference = 'SilentlyContinue'\r\n$deadline = (Get-Date).AddSeconds(25)\r\nwhile ((Get-Date) -lt $deadline) {\r\n  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }\r\n  Start-Sleep -Milliseconds 200\r\n}\r\nStart-Sleep -Milliseconds 400\r\n$srcExe = Join-Path $StagingDir 'IceDesk.exe'\r\n$dstExe = Join-Path $TargetDir $TargetExe\r\nfor ($i = 0; $i -lt 30; $i++) {\r\n  try {\r\n    Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force -ErrorAction Stop\r\n    break\r\n  } catch {\r\n    Start-Sleep -Milliseconds 300\r\n  }\r\n}\r\n$srcRes = Join-Path $StagingDir 'resources'\r\nif (Test-Path -LiteralPath $srcRes) {\r\n  $dstRes = Join-Path $TargetDir 'resources'\r\n  New-Item -ItemType Directory -Force -Path $dstRes | Out-Null\r\n  Get-ChildItem -LiteralPath $srcRes -Force | ForEach-Object {\r\n    $dest = Join-Path $dstRes $_.Name\r\n    for ($i = 0; $i -lt 10; $i++) {\r\n      try {\r\n        Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force -ErrorAction Stop\r\n        break\r\n      } catch {\r\n        Start-Sleep -Milliseconds 200\r\n      }\r\n    }\r\n  }\r\n}\r\nStart-Process -FilePath $dstExe -WorkingDirectory $TargetDir\r\nStart-Sleep -Seconds 2\r\nRemove-Item -LiteralPath $StagingDir -Recurse -Force\r\nRemove-Item -LiteralPath $PSCommandPath -Force\r\n";
+                std::fs::write(&script_path, script.as_bytes())?;
+                std::process::Command::new("powershell.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-File",
+                    ])
+                    .arg(&script_path)
+                    .arg("-ParentPid")
+                    .arg(current_pid.to_string())
+                    .arg("-StagingDir")
+                    .arg(&prepared.payload_path)
+                    .arg("-TargetDir")
+                    .arg(target_dir)
+                    .arg("-TargetExe")
+                    .arg(target_exe)
+                    .spawn()?;
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prepared, current_exe, current_pid);
+        Err(Error::Unsupported)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +1068,92 @@ mod tests {
         let recorded = events.lock().unwrap();
         assert!(!recorded.is_empty());
         assert_eq!(recorded[0].target, "geo");
+        assert_eq!(recorded[0].stage, "checking");
+        assert!(recorded[0].via_proxy);
+    }
+
+    #[test]
+    fn app_update_helpers_detect_install_kind_parse_checksums_and_select_assets() {
+        let folder = tempfile::tempdir().unwrap();
+        let portable_exe = folder.path().join("IceDesk.exe");
+        assert_eq!(detect_install_kind(&portable_exe), AppInstallKind::Portable);
+        std::fs::write(folder.path().join("uninstall.exe"), b"").unwrap();
+        assert_eq!(detect_install_kind(&portable_exe), AppInstallKind::Installer);
+        assert_eq!(
+            detect_install_kind(Path::new(r"C:\Program Files\IceDesk\IceDesk.exe")),
+            AppInstallKind::Installer
+        );
+
+        let sums = "ce3e7e548a0754295bdae629dae19da2966ffc7270ebe3043fcad951a8d440bd  IceDesk_0.1.6_x64-portable.zip\n582e6782ff728f445ac8e19e4a8ca5b60474f63681ead3236767cb06c1f6645f *IceDesk_0.1.6_x64-setup.exe\n";
+        assert_eq!(
+            parse_sha256sums(sums, "IceDesk_0.1.6_x64-portable.zip").as_deref(),
+            Some("sha256:ce3e7e548a0754295bdae629dae19da2966ffc7270ebe3043fcad951a8d440bd")
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "IceDesk_0.1.6_x64-setup.exe").as_deref(),
+            Some("sha256:582e6782ff728f445ac8e19e4a8ca5b60474f63681ead3236767cb06c1f6645f")
+        );
+        assert!(parse_sha256sums(sums, "missing.zip").is_none());
+
+        let assets = vec![
+            Asset {
+                name: "IceDesk_0.1.6_x64-portable.zip".into(),
+                browser_download_url: "https://example.test/portable.zip".into(),
+                digest: None,
+                size: Some(10),
+            },
+            Asset {
+                name: "IceDesk_0.1.6_x64-setup.exe".into(),
+                browser_download_url: "https://example.test/setup.exe".into(),
+                digest: None,
+                size: Some(20),
+            },
+        ];
+        assert_eq!(
+            select_app_asset(&assets, AppInstallKind::Portable).map(|(a, k)| (a.name.as_str(), k)),
+            Some(("IceDesk_0.1.6_x64-portable.zip", AppInstallKind::Portable))
+        );
+        assert_eq!(
+            select_app_asset(&assets, AppInstallKind::Installer).map(|(a, k)| (a.name.as_str(), k)),
+            Some(("IceDesk_0.1.6_x64-setup.exe", AppInstallKind::Installer))
+        );
+    }
+
+    #[tokio::test]
+    async fn app_update_uses_proxy_channel_and_emits_app_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = Channel {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            credentials: None,
+        };
+        let proxy = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT api.github.com:443 "));
+            while socket.read_line(&mut line).await.unwrap() > 2 {}
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("IceDesk.exe");
+        let (result, observed) = tokio::join!(
+            prepare_app_update(folder.path(), &exe, "", Some(&channel), move |progress| {
+                sink.lock().unwrap().push(progress);
+            }),
+            tokio::time::timeout(Duration::from_secs(3), proxy)
+        );
+        assert!(matches!(result, Err(Error::Network)));
+        observed.unwrap();
+        let recorded = events.lock().unwrap();
+        assert!(!recorded.is_empty());
+        assert_eq!(recorded[0].target, "app");
         assert_eq!(recorded[0].stage, "checking");
         assert!(recorded[0].via_proxy);
     }
