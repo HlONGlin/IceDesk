@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic } from '../types/ipc';
+import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic, UpdateProgress } from '../types/ipc';
 import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
 export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
@@ -33,6 +33,7 @@ interface Workspace {
   testMeasurements: ReadonlyMap<string, TestMeasurement>;
   updateTest: (progress: TestProgress[]) => void;
   subscription?: SubscriptionProgress;
+  updateProgress?: UpdateProgress;
   coreOperation?: 'reload' | 'tun';
   release?: Release;
   group: string;

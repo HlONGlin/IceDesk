@@ -384,7 +384,9 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
         {model.length > 0 && <ContextMenu actions={() => {
           const rowId = contextRowRef.current;
           const currentSelected = useWorkspace.getState().selected;
-          const ids = rowId ? (currentSelected.includes(rowId) ? currentSelected : [rowId]) : currentSelected;
+          const ids = rowId
+            ? (currentSelected.includes(rowId) ? [rowId, ...currentSelected.filter(id => id !== rowId)] : [rowId])
+            : currentSelected;
           return profileActions(t, ids, inViewRef.current);
         }}>
           <div className="profile-virtual" role="rowgroup" style={{ height: heights.getTotalSize(), minWidth: width }} onContextMenuCapture={event => {

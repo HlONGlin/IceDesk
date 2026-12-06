@@ -41,6 +41,20 @@ export interface TestProgress {
   cancelled: boolean;
 }
 export interface SubscriptionProgress { completed: number; total: number; failed: number; done: boolean }
+export type UpdateTarget = 'check' | 'core' | 'geo';
+export type UpdateStage = 'checking' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'done' | 'error';
+export interface UpdateProgress {
+  target: UpdateTarget;
+  stage: UpdateStage;
+  item: string;
+  viaProxy: boolean;
+  downloaded: number;
+  total: number | null;
+  speedBps: number;
+  completedFiles: number;
+  totalFiles: number;
+  done: boolean;
+}
 export interface UwpApp { sid: string; name: string; packageFamily: string; exempt: boolean }
 export interface Release { version: string; releasePage: string; notes: string }
 export interface GeoVersion { name: string; bytes: number; modifiedAt: number | null }
@@ -64,4 +78,5 @@ export interface Events {
   'workspace://changed': DesktopSettings;
   'app://toast': Toast;
   'app://update': Release;
+  'update://progress': UpdateProgress;
 }

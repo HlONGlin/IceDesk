@@ -8,7 +8,7 @@ import type { Bootstrap, GeoVersion } from '../../types/ipc';
 import type { AppSettings, DesktopSettings, NightMode } from '../../types/models';
 import { Button, ThemeCards } from '../ui';
 import { FormModal, NumberField, SelectField, Tabs, TextArea, TextField, ToggleField, YamlField, literals, type Choice } from './fields';
-import { GeoList } from './AboutUpdateModal';
+import { GeoList, UpdateProgressCard } from './AboutUpdateModal';
 
 const tabs = ['inbound', 'appearance', 'testingSettings', 'systemProxy', 'tunSettings', 'resources'];
 const autostartChoices = [['off', 'off'], ['standard', 'startOnBootStandard'], ['administrator', 'startOnBootAdmin']] as const;
@@ -33,6 +33,7 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   const autostartMode = d.startOnBoot ? (d.startOnBootAsAdmin ? 'administrator' : 'standard') : 'off';
   const hadAdminAutostart = data.desktopSettings.startOnBoot && data.desktopSettings.startOnBootAsAdmin;
   const runtime = useWorkspace(state => state.runtime);
+  const updateProgress = useWorkspace(state => state.updateProgress);
   const changeApp = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setApp(old => ({ ...old, [key]: value }));
   const changeDesk = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) => setDesk(old => ({ ...old, [key]: value }));
   const localized = <T extends string>(choices: readonly Choice<T>[]): Choice<T>[] => choices.map(([value, label]) => [value, t(label)]);
@@ -128,6 +129,7 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
       {tab === 'resources' && <SettingsGroup>
         <p className="full"><strong>Mihomo</strong> {runtime?.coreVersion ?? t(runtime?.coreReady ? 'ready' : 'mihomoMissing')}<br /><span className="muted">{d.corePath || t('defaultCorePath')}</span></p>
         <div className="inline-actions full"><Button onClick={() => asset(chooseCore)} disabled={assetBusy}>{t('chooseCore')}</Button><Button onClick={() => asset(async () => useWorkspace.getState().setSnapshot(await desktop.installCore()))} disabled={assetBusy}>{t('downloadCore')}</Button><Button disabled={assetBusy} onClick={() => asset(() => desktop.updateGeo())}>{t('updateGeo')}</Button><Button disabled={assetBusy} onClick={() => asset()}>{t('geoStatus')}</Button></div>
+        {updateProgress && updateProgress.target !== 'check' && <div className="full"><UpdateProgressCard progress={updateProgress} /></div>}
         {geo.length > 0 && <GeoList versions={geo} />}
         <NumberField label={t('geoUpdateIntervalHours')} value={d.geoUpdateIntervalHours} onChange={value => changeDesk('geoUpdateIntervalHours', value)} min={0} max={720} />
         <p className="muted full">{t('geoUpdateHint')}</p>

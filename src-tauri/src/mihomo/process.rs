@@ -381,6 +381,9 @@ impl CoreManager {
                 *active.redactor.write().await = Redactor::from_config(&config);
                 active.config = new_file;
                 active.inbound_ports = desired_ports;
+                // Close connections opened under the previous node/routing rules so browsers
+                // and long-lived HTTP/2, QUIC, or Keep-Alive sessions immediately use the new config.
+                let _ = active.controller.close_all_connections().await;
                 reloaded = true;
             } else {
                 // A process that failed the reload probe can be restarted with the validated file.
@@ -463,6 +466,15 @@ impl CoreManager {
             return Ok(None);
         }
         active.controller.select_proxy("PROXY", target).await?;
+        let _ = active.controller.select_proxy("GLOBAL", "PROXY").await;
+        if active
+            .controller
+            .close_proxy_connections(None)
+            .await
+            .is_err()
+        {
+            let _ = active.controller.close_all_connections().await;
+        }
         active.live_selection = Some(target.clone());
         state.status.active_server_id = Some(id.into());
         state.status.active_server_name = Some(name.into());
@@ -488,7 +500,12 @@ impl CoreManager {
                 &[],
                 Some(&serde_json::json!({"mode": config_builder::mode_text(mode)})),
             )
-            .await
+            .await?;
+        if mode == crate::models::RoutingMode::Global {
+            let _ = active.controller.select_proxy("GLOBAL", "PROXY").await;
+        }
+        let _ = active.controller.close_all_connections().await;
+        Ok(())
     }
 
     pub async fn switch_tun(

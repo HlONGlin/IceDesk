@@ -111,6 +111,56 @@ impl Controller {
         Ok(())
     }
 
+    pub async fn close_all_connections(&self) -> Result<()> {
+        self.client
+            .delete(self.url("http", &["connections"])?)
+            .bearer_auth(&self.secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| Error::CoreUnavailable)?;
+        Ok(())
+    }
+
+    pub async fn close_proxy_connections(&self, group_filter: Option<&str>) -> Result<()> {
+        let snapshot: Value = self
+            .client
+            .get(self.url("http", &["connections"])?)
+            .bearer_auth(&self.secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| Error::CoreUnavailable)?
+            .json()
+            .await
+            .map_err(|_| Error::CoreUnavailable)?;
+        let ids: Vec<String> = snapshot["connections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|conn| connection_uses_proxy(conn, group_filter))
+            .filter_map(|conn| conn["id"].as_str().map(str::to_owned))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tasks = ids.iter().map(|id| async move {
+            if let Ok(url) = self.url("http", &["connections", id]) {
+                let _ = self
+                    .client
+                    .delete(url)
+                    .bearer_auth(&self.secret)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await;
+            }
+        });
+        futures_util::future::join_all(tasks).await;
+        Ok(())
+    }
+
     pub async fn reload(&self, path: &std::path::Path, switching_tun: bool) -> Result<()> {
         let mut request = self
             .client
@@ -197,5 +247,46 @@ impl Controller {
             .await
             .map(|(stream, _)| stream)
             .map_err(|_| Error::CoreUnavailable)
+    }
+}
+
+fn connection_uses_proxy(connection: &Value, group_filter: Option<&str>) -> bool {
+    let Some(chains) = connection["chains"].as_array() else {
+        return false;
+    };
+    if let Some(group) = group_filter {
+        return chains.iter().any(|entry| entry.as_str() == Some(group));
+    }
+    chains.iter().any(|entry| {
+        entry.as_str().is_some_and(|name| {
+            !matches!(
+                name,
+                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_uses_proxy;
+    use serde_json::json;
+
+    #[test]
+    fn connection_filter_targets_proxy_chains_and_preserves_direct() {
+        let direct = json!({ "id": "1", "chains": ["DIRECT"] });
+        let proxy = json!({ "id": "2", "chains": ["Node 1", "PROXY"] });
+        let global = json!({ "id": "3", "chains": ["Node 2", "PROXY", "GLOBAL"] });
+        let stale_node = json!({ "id": "4", "chains": ["Node 1"] });
+
+        assert!(!connection_uses_proxy(&direct, None));
+        assert!(connection_uses_proxy(&proxy, None));
+        assert!(connection_uses_proxy(&global, None));
+        assert!(connection_uses_proxy(&stale_node, None));
+
+        assert!(!connection_uses_proxy(&direct, Some("PROXY")));
+        assert!(connection_uses_proxy(&proxy, Some("PROXY")));
+        assert!(connection_uses_proxy(&global, Some("GLOBAL")));
+        assert!(!connection_uses_proxy(&proxy, Some("GLOBAL")));
     }
 }

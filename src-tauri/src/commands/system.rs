@@ -12,7 +12,7 @@ use crate::{
     platform::UwpApp,
     services::{
         subscription,
-        updater::{self, UpdateInfo},
+        updater::{self, UpdateInfo, UpdateProgress},
     },
     state::AppState,
     storage::db::{NodeTraffic, Snapshot},
@@ -118,25 +118,58 @@ pub async fn apply_uwp_exemptions(app: AppHandle, sids: Vec<String>) -> Result<(
     .map_err(|_| crate::error::Error::Platform)?
 }
 
-#[tauri::command]
-pub async fn check_updates(state: State<'_, AppState>) -> Result<UpdateInfo> {
-    let via_proxy = state.database.desktop_settings()?.check_update_via_proxy;
-    let channel = update_channel(&state, via_proxy).await?;
-    state.core.prepare_assets()?;
-    updater::check(state.core.directory(), channel.as_ref()).await
+fn emit_update_progress(app: &AppHandle, progress: UpdateProgress) {
+    let _ = app.emit_to("main", "update://progress", progress);
 }
 
-async fn update_channel(
-    state: &AppState,
-    via_proxy: bool,
-) -> Result<Option<subscription::Channel>> {
-    if !via_proxy {
-        return Ok(None);
+/// Prefer the active local proxy whenever Mihomo is running so updates stay fast
+/// without forcing users to toggle settings manually.
+async fn active_proxy_channel(state: &AppState) -> Option<subscription::Channel> {
+    if !state.runtime().await.ok().is_some_and(|status| status.running) {
+        return None;
     }
-    if !state.runtime().await?.running {
+    let snapshot = state.database.base_snapshot().ok()?;
+    subscription::channel(&snapshot).ok()
+}
+
+#[tauri::command]
+pub async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> Result<UpdateInfo> {
+    let channel = active_proxy_channel(&state).await;
+    let via_proxy = channel.is_some();
+    emit_update_progress(
+        &app,
+        UpdateProgress::stage("check", "checking", "IceDesk · Mihomo", via_proxy, false),
+    );
+    state.core.prepare_assets()?;
+    match updater::check(state.core.directory(), channel.as_ref()).await {
+        Ok(info) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("check", "done", info.mihomo.version.clone(), via_proxy, true),
+            );
+            Ok(info)
+        }
+        Err(error) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("check", "error", "IceDesk · Mihomo", via_proxy, true),
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn startup_update_channel(
+    state: &AppState,
+    require_proxy: bool,
+) -> Result<Option<subscription::Channel>> {
+    if let Some(channel) = active_proxy_channel(state).await {
+        return Ok(Some(channel));
+    }
+    if require_proxy {
         return Err(Error::CoreUnavailable);
     }
-    subscription::channel(&state.database.base_snapshot()?).map(Some)
+    Ok(None)
 }
 
 #[tauri::command]
@@ -157,42 +190,103 @@ pub fn geo_status(state: State<'_, AppState>) -> Result<Vec<updater::GeoVersion>
 #[tauri::command]
 pub async fn update_mihomo_core(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot> {
     let settings = state.database.desktop_settings()?;
+    let channel = active_proxy_channel(&state).await;
+    let via_proxy = channel.is_some();
     state.core.prepare_assets()?;
-    let path = updater::core(state.core.directory(), &settings.geo_source_mirror).await?;
+    let emitter_app = app.clone();
+    let path = match updater::core(
+        state.core.directory(),
+        &settings.geo_source_mirror,
+        channel.as_ref(),
+        move |progress| emit_update_progress(&emitter_app, progress),
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(error) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("core", "error", "Mihomo", via_proxy, true),
+            );
+            return Err(error);
+        }
+    };
     if !state.core.asset_present("geoip.dat")
         || !state.core.asset_present("geosite.dat")
         || !state.core.asset_present("country.mmdb")
     {
         let _guard = state.geo_updates.lock().await;
-        updater::geo(state.core.directory(), &settings.geo_source_mirror).await?;
+        let geo_app = app.clone();
+        if let Err(error) = updater::geo(
+            state.core.directory(),
+            &settings.geo_source_mirror,
+            channel.as_ref(),
+            move |progress| emit_update_progress(&geo_app, progress),
+        )
+        .await
+        {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("core", "error", "Geo", via_proxy, true),
+            );
+            return Err(error);
+        }
     }
-    state
+    let result = state
         .save_ui(&app, true, |snapshot| {
             snapshot.desktop_settings.core_path = Some(path.to_string_lossy().into_owned());
             Ok(())
         })
-        .await
+        .await;
+    match result {
+        Ok(snapshot) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("core", "done", "Mihomo", via_proxy, true),
+            );
+            Ok(snapshot)
+        }
+        Err(error) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("core", "error", "Mihomo", via_proxy, true),
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn update_geo_assets(state: State<'_, AppState>) -> Result<Vec<String>> {
+pub async fn update_geo_assets(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>> {
     let _guard = state.geo_updates.lock().await;
     let directory = state.core.directory();
     let mirror = state.database.desktop_settings()?.geo_source_mirror;
-    if let Some(controller) = state.core.geo_controller().await {
-        controller.refresh_geo().await?;
-        updater::record_geo_check(directory)?;
-        let mut assets: Vec<_> = updater::ROUTING_GEO
-            .iter()
-            .map(|name| (*name).into())
-            .collect();
-        assets.extend(updater::geo_mmdb(directory, &mirror).await?);
-        Ok(assets)
-    } else {
-        let assets = updater::geo(directory, &mirror).await?;
-        updater::record_geo_check(directory)?;
-        Ok(assets)
+    let channel = active_proxy_channel(&state).await;
+    let via_proxy = channel.is_some();
+    let emitter_app = app.clone();
+    let assets = match updater::geo(directory, &mirror, channel.as_ref(), move |progress| {
+        emit_update_progress(&emitter_app, progress)
+    })
+    .await
+    {
+        Ok(assets) => assets,
+        Err(error) => {
+            emit_update_progress(
+                &app,
+                UpdateProgress::stage("geo", "error", "Geo", via_proxy, true),
+            );
+            return Err(error);
+        }
+    };
+    updater::record_geo_check(directory)?;
+    if state.runtime().await.ok().is_some_and(|status| status.running) {
+        let _ = state.reload(&app).await;
     }
+    emit_update_progress(
+        &app,
+        UpdateProgress::stage("geo", "done", assets.join(" · "), via_proxy, true),
+    );
+    Ok(assets)
 }
 
 pub fn schedule_geo_updates(app: AppHandle) {
@@ -276,7 +370,7 @@ pub fn start_update_check(app: AppHandle) {
             if !settings.auto_check_update {
                 return;
             }
-            let channel = match update_channel(&state, settings.check_update_via_proxy).await {
+            let channel = match startup_update_channel(&state, settings.check_update_via_proxy).await {
                 Ok(channel) => channel,
                 Err(Error::CoreUnavailable) => {
                     tokio::time::sleep(Duration::from_secs(5)).await;

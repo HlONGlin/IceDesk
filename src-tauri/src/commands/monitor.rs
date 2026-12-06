@@ -40,12 +40,10 @@ pub async fn select_clash_proxy(
     name: String,
 ) -> Result<()> {
     let _guard = state.changes.lock().await;
-    state
-        .core
-        .controller()
-        .await?
-        .select_proxy(&group, &name)
-        .await
+    let controller = state.core.controller().await?;
+    controller.select_proxy(&group, &name).await?;
+    let _ = controller.close_proxy_connections(Some(&group)).await;
+    Ok(())
 }
 
 #[tauri::command]

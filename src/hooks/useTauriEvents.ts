@@ -118,9 +118,9 @@ export function useTauriEvents() {
         const id = runtime.activeServerId;
         if (id === null) return;
         lastActivation = { id };
-        useWorkspace.setState(({ data }) => ({
+        useWorkspace.setState(({ data, activatingId }) => ({
           runtime,
-          activatingId: undefined,
+          activatingId: activatingId === id ? undefined : activatingId,
           data: data && data.store.selectedId !== id ? { ...data, store: { ...data.store, selectedId: id } } : data,
         }));
       }),
@@ -132,6 +132,7 @@ export function useTauriEvents() {
       onEvent('import://deeplink', imports),
       onEvent('app://toast', set.toast),
       onEvent('app://update', release => useWorkspace.setState({ release })),
+      onEvent('update://progress', updateProgress => useWorkspace.setState({ updateProgress })),
       onEvent('tray://choose-node', () => document.querySelector<HTMLElement>('[data-profile-area]')?.focus()),
     ];
 
