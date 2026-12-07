@@ -163,14 +163,11 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
             selector_targets: HashMap::new(),
         });
     }
+    const MAX_FAST_SELECTORS: usize = 256;
     let mut compiler = Compiler::new(&snapshot.store);
-    let (front, landing) = compiler.hops(active);
     let active_name = compiler.node_with_hops(&active.id)?;
     let fast_selection = matches!(mode, RoutingMode::Rule | RoutingMode::Global)
-        && !desktop.config_override_yaml_enabled
-        && front.is_none()
-        && landing.is_none()
-        && active.composition.is_none();
+        && !desktop.config_override_yaml_enabled;
     let mut selector_targets = HashMap::new();
     if fast_selection {
         selector_targets.insert(active.id.clone(), active_name.clone());
@@ -181,16 +178,25 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
         .subscription_id
         .as_deref()
         .or(active.group_id.as_deref());
-    for other in snapshot.store.servers.iter().filter(|item| {
+    let same_group = snapshot.store.servers.iter().filter(|item| {
         item.id != active.id
             && item.custom_raw_yaml.is_none()
             && item.subscription_id.as_deref().or(item.group_id.as_deref()) == group
-    }) {
+    });
+    let other_groups = snapshot.store.servers.iter().filter(|item| {
+        item.id != active.id
+            && item.custom_raw_yaml.is_none()
+            && item.subscription_id.as_deref().or(item.group_id.as_deref()) != group
+    });
+    for other in same_group.chain(other_groups) {
+        if candidates.len() >= MAX_FAST_SELECTORS {
+            break;
+        }
         // A malformed inactive profile needs repair when explicitly selected. Keep it out of PROXY.
         let checkpoint = (compiler.proxies.len(), compiler.groups.len());
         match compiler.node_with_hops(&other.id) {
             Ok(outbound) => {
-                if fast_selection && other.composition.is_none() {
+                if fast_selection {
                     selector_targets.insert(other.id.clone(), outbound.clone());
                 }
                 if candidate_names.insert(outbound.clone()) {

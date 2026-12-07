@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::{Client, Method};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -102,7 +103,7 @@ impl Controller {
         self.client
             .put(self.url("http", &["proxies", group])?)
             .bearer_auth(&self.secret)
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
             .json(&json!({"name": name}))
             .send()
             .await
@@ -151,18 +152,20 @@ impl Controller {
         if ids.is_empty() {
             return Ok(());
         }
-        let tasks = ids.iter().map(|id| async move {
-            if let Ok(url) = self.url("http", &["connections", id]) {
+        stream::iter(ids.into_iter().map(|id| async move {
+            if let Ok(url) = self.url("http", &["connections", &id]) {
                 let _ = self
                     .client
                     .delete(url)
                     .bearer_auth(&self.secret)
-                    .timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_millis(1500))
                     .send()
                     .await;
             }
-        });
-        futures_util::future::join_all(tasks).await;
+        }))
+        .buffer_unordered(16)
+        .collect::<Vec<()>>()
+        .await;
         Ok(())
     }
 

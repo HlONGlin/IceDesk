@@ -335,3 +335,49 @@ fn self_front_hop_is_ignored_in_runtime_and_probe_configs() {
         .iter()
         .any(|entry| entry == "https://223.5.5.5/dns-query"));
 }
+
+#[test]
+fn fast_selector_covers_cross_group_front_hop_and_chain_nodes() {
+    let mut snapshot = snapshot();
+    let front_id = snapshot.store.servers[0].id.clone();
+    let landing_group = LocalGroup {
+        name: "Landing".into(),
+        front_node_id: Some(front_id.clone()),
+        ..LocalGroup::default()
+    };
+    let chain_group = LocalGroup {
+        name: "Chains".into(),
+        ..LocalGroup::default()
+    };
+    let mut landing = share_links::parse("socks5://198.51.100.20:1080#Land-US").unwrap();
+    landing.group_id = Some(landing_group.id.clone());
+    let landing_id = landing.id.clone();
+    let chain = ServerProfile {
+        name: "US-Chain".into(),
+        group_id: Some(chain_group.id.clone()),
+        composition: Some(ProxyComposition {
+            server_ids: vec![front_id.clone(), landing_id.clone()],
+            ..ProxyComposition::default()
+        }),
+        ..ServerProfile::default()
+    };
+    let chain_id = chain.id.clone();
+    snapshot.store.local_groups.extend([landing_group, chain_group]);
+    snapshot.store.servers.extend([landing, chain]);
+    snapshot.store.selected_id = Some(landing_id.clone());
+
+    let RuntimeConfig {
+        config,
+        selector_targets,
+        ..
+    } = compile(&snapshot, 22022, "secret").unwrap();
+
+    assert!(selector_targets.contains_key(&front_id));
+    assert!(selector_targets.contains_key(&landing_id));
+    assert!(selector_targets.contains_key(&chain_id));
+    let proxy_group = config["proxy-groups"][0]["proxies"].as_array().unwrap();
+    for id in [&front_id, &landing_id, &chain_id] {
+        let target = &selector_targets[id];
+        assert!(proxy_group.iter().any(|entry| entry == target));
+    }
+}
