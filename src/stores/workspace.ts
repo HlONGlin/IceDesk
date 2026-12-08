@@ -126,6 +126,8 @@ export const useWorkspace = create<Workspace>((set) => ({
     runtime: runtimeAtRequest !== undefined && current.runtime !== (runtimeAtRequest ?? undefined)
       ? current.runtime ?? data.runtimeStatus
       : data.runtimeStatus,
+    ...(!current.data && data.recentLogs?.length ? { logs: appendLogs(current.logs, data.recentLogs) } : {}),
+    ...(!current.data && data.release ? { release: data.release } : {}),
     ...groupSelection(data.store, current),
     ...(!current.data && { startupNode: data.store.selectedId ?? undefined }),
   })),

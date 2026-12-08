@@ -3,14 +3,14 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
 
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -20,12 +20,20 @@ use crate::{
         process::{CoreManager, RuntimeStatus},
     },
     models::{
-        backup::validate_settings, AutostartMode, DesktopSettings, Subscription, SystemProxyMode,
+        backup::validate_settings, AppSettings, AutostartMode, DesktopSettings, Subscription,
+        SystemProxyMode,
     },
     parser::ParsedNodes,
     platform::{self, PlatformService, ProxyApply},
-    services::{pac_server::PacServer, speedtest::Task, subscription},
-    storage::db::{Database, Snapshot},
+    services::{
+        logs::{LogWriter, RecentLogs},
+        pac_server::PacServer,
+        speedtest::Task,
+        subscription,
+        traffic::PendingTraffic,
+        updater::Upgrade,
+    },
+    storage::db::{Database, NodeTraffic, Snapshot},
 };
 
 pub(crate) enum ImportData {
@@ -49,6 +57,13 @@ pub struct AppState {
     published_status: std::sync::Mutex<Option<RuntimeStatus>>,
     pub(crate) imports: std::sync::Mutex<HashMap<String, (Instant, ImportData)>>,
     pub(crate) deep_links: std::sync::Mutex<Vec<crate::parser::ImportPreview>>,
+    pub pending_traffic: std::sync::Mutex<PendingTraffic>,
+    pub recent_logs: std::sync::Mutex<RecentLogs>,
+    pub log_writer: std::sync::Mutex<LogWriter>,
+    pub latest_release: std::sync::Mutex<Option<Upgrade>>,
+    pub schedule_notify: Arc<Notify>,
+    pub main_window_gen: AtomicU64,
+    exiting: AtomicBool,
 }
 
 impl AppState {
@@ -71,6 +86,11 @@ impl AppState {
         };
         let database = Arc::new(Database::open(&directory.join("icedesk.sqlite3"))?);
         let core = Arc::new(CoreManager::new(directory.join("mihomo"), assets)?);
+        if let (Ok(app_settings), Ok(desktop_settings)) =
+            (database.app_settings(), database.desktop_settings())
+        {
+            core.set_stream_settings(app_settings.show_traffic_stats, desktop_settings.log_level);
+        }
         let platform = platform::service(&directory);
         let _ = platform.recover_proxy()?;
         Ok(Self {
@@ -88,7 +108,81 @@ impl AppState {
             published_status: std::sync::Mutex::default(),
             imports: std::sync::Mutex::default(),
             deep_links: std::sync::Mutex::default(),
+            pending_traffic: std::sync::Mutex::default(),
+            recent_logs: std::sync::Mutex::default(),
+            log_writer: std::sync::Mutex::default(),
+            latest_release: std::sync::Mutex::default(),
+            schedule_notify: Arc::new(Notify::new()),
+            main_window_gen: AtomicU64::new(0),
+            exiting: AtomicBool::new(false),
         })
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
+    }
+
+    pub fn mark_exiting(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    pub fn request_exit(&self, app: &AppHandle) {
+        self.mark_exiting();
+        self.core_change.cancel();
+        app.exit(0);
+    }
+
+    pub fn flush_traffic(&self) {
+        if let Ok(mut pending) = self.pending_traffic.lock() {
+            pending.flush(&self.database);
+        }
+    }
+
+    pub fn flush_logs(&self) {
+        if let Ok(mut writer) = self.log_writer.lock() {
+            writer.flush();
+        }
+    }
+
+    pub fn traffic_totals(&self) -> Result<HashMap<String, NodeTraffic>> {
+        let mut totals = self.database.traffic_totals()?;
+        if let Ok(pending) = self.pending_traffic.lock() {
+            pending.merge_into(chrono::Local::now().date_naive(), &mut totals);
+        }
+        Ok(totals)
+    }
+
+    pub fn snapshot_with_pending_traffic(&self) -> Result<Snapshot> {
+        let mut snapshot = self.database.snapshot()?;
+        if let Ok(pending) = self.pending_traffic.lock() {
+            let mut delta = HashMap::new();
+            pending.merge_into(chrono::Local::now().date_naive(), &mut delta);
+            if !delta.is_empty() {
+                for node in &mut snapshot.store.servers {
+                    if let Some(extra) = delta.get(&node.id) {
+                        node.upload_bytes = node.upload_bytes.saturating_add(extra.upload_bytes);
+                        node.download_bytes =
+                            node.download_bytes.saturating_add(extra.download_bytes);
+                        node.today_upload_bytes = Some(
+                            node.today_upload_bytes
+                                .unwrap_or(0)
+                                .saturating_add(extra.today_upload_bytes),
+                        );
+                        node.today_download_bytes = Some(
+                            node.today_download_bytes
+                                .unwrap_or(0)
+                                .saturating_add(extra.today_download_bytes),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub fn sync_stream_settings(&self, app_settings: &AppSettings, desktop: &DesktopSettings) {
+        self.core
+            .set_stream_settings(app_settings.show_traffic_stats, desktop.log_level);
     }
 
     pub async fn bootstrap_runtime(&self, desktop: &DesktopSettings) -> Result<RuntimeStatus> {
@@ -244,6 +338,7 @@ impl AppState {
 
     pub async fn activate(&self, app: &AppHandle, id: &str) -> Result<()> {
         let _guard = self.changes.lock().await;
+        self.flush_traffic();
         let mut snapshot = self.database.base_snapshot()?;
         let node = snapshot
             .store
@@ -419,6 +514,7 @@ impl AppState {
     }
 
     pub async fn stop_inner(&self) -> Result<RuntimeStatus> {
+        self.flush_traffic();
         let restored = self.restore_proxy().await;
         let status = self.core.stop().await;
         restored?;
@@ -436,6 +532,8 @@ impl AppState {
     pub async fn shutdown(&self) {
         let _guard = self.changes.lock().await;
         let _ = self.stop_inner().await;
+        self.flush_traffic();
+        self.flush_logs();
     }
 
     pub async fn select_group(&self, app: &AppHandle, group: Option<&str>) -> Result<()> {
@@ -540,6 +638,8 @@ impl AppState {
         if let Some(status) = self.core.switch_tun(enabled, cancel).await? {
             return Ok(status);
         }
+        self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
+        self.schedule_notify.notify_waiters();
         let status = self
             .core
             .status(snapshot.desktop_settings.core_path.as_deref())
@@ -640,6 +740,8 @@ impl AppState {
                 return Err(error);
             }
         };
+        self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
+        self.schedule_notify.notify_waiters();
         let status = self
             .core
             .status(snapshot.desktop_settings.core_path.as_deref())

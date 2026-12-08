@@ -30,9 +30,15 @@ use windows_sys::Win32::{
         WinSock::{AF_INET, AF_INET6},
     },
     Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
-    System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    System::{
+        Memory::SetProcessWorkingSetSizeEx,
+        Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
+            QueryFullProcessImageNameW, SetProcessInformation, WaitForSingleObject,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        },
     },
     UI::{
         Shell::{
@@ -40,8 +46,9 @@ use windows_sys::Win32::{
             SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
         },
         WindowsAndMessaging::{
-            EnumWindows, GetPropW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
-            RemovePropW, SetPropW, SW_SHOWNORMAL, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+            CreateWindowExW, EnumWindows, GetPropW, GetWindowThreadProcessId, PostMessageW,
+            RegisterWindowMessageW, RemovePropW, SetPropW, SW_SHOWNORMAL, WM_ENDSESSION,
+            WM_NCDESTROY, WM_QUERYENDSESSION, WS_OVERLAPPED,
         },
     },
 };
@@ -619,17 +626,69 @@ pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
     });
 }
 
+pub fn set_process_eco_qos(enabled: bool) {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of_val(&state) as u32,
+        );
+    }
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
 pub fn hook_shutdown(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if let Ok(handle) = window.hwnd() {
-            let data = Box::into_raw(Box::new(app.clone()));
-            unsafe {
-                if SetWindowSubclass(handle.0, Some(shutdown_proc), 1, data as usize) == 0 {
-                    drop(Box::from_raw(data));
-                } else if !is_elevated() {
-                    if let Some(property) = elevation_window_property() {
-                        SetPropW(handle.0, property.as_ptr(), handle.0);
-                    }
+    // Keep a permanent lightweight hidden Win32 top-level window so WM_QUERYENDSESSION,
+    // WM_ENDSESSION and elevation handoff keep working even when the main WebView2 is
+    // destroyed while hidden in the tray.
+    let class = wide(OsStr::new("STATIC"));
+    let title = wide(OsStr::new("IceDesk.ShutdownGuard"));
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    let target = if !hwnd.is_null() {
+        Some(hwnd)
+    } else {
+        app.get_webview_window("main")
+            .and_then(|window| window.hwnd().ok())
+            .map(|handle| handle.0)
+    };
+    if let Some(handle) = target {
+        let data = Box::into_raw(Box::new(app.clone()));
+        unsafe {
+            if SetWindowSubclass(handle, Some(shutdown_proc), 1, data as usize) == 0 {
+                drop(Box::from_raw(data));
+            } else if !is_elevated() {
+                if let Some(property) = elevation_window_property() {
+                    SetPropW(handle, property.as_ptr(), handle);
                 }
             }
         }
@@ -664,8 +723,7 @@ unsafe extern "system" fn shutdown_proc(
                 && u32::try_from(w).ok().and_then(peer_elevation) == Some(true) =>
         {
             let app = &*app;
-            app.state::<crate::state::AppState>().core_change.cancel();
-            app.exit(0);
+            app.state::<crate::state::AppState>().request_exit(app);
             return 0;
         }
         _ => {}

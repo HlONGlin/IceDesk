@@ -3,10 +3,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,20 +12,20 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{broadcast, oneshot, Mutex, RwLock},
+    sync::{broadcast, oneshot, watch, Mutex, Notify, RwLock},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::{Error, Result},
-    models::{new_id, SystemProxyMode},
+    models::{new_id, LogLevel, SystemProxyMode},
     storage::db::Snapshot,
 };
 
 use super::{
     api::{Controller, TUN_APPLY_TIMEOUT},
     config_builder,
-    streams::{self, Redactor, StreamEvent},
+    streams::{self, Redactor, StreamEvent, StreamMode},
 };
 
 pub const ASSETS: &[&str] = &["geoip.dat", "geosite.dat", "country.mmdb", "wintun.dll"];
@@ -57,7 +54,8 @@ pub struct CoreManager {
     assets: PathBuf,
     state: Mutex<CoreState>,
     events: broadcast::Sender<StreamEvent>,
-    show_connections: Arc<AtomicBool>,
+    stream_mode: watch::Sender<StreamMode>,
+    core_exit: Arc<Notify>,
     traffic: std::sync::RwLock<Option<TrafficContext>>,
 }
 
@@ -150,12 +148,14 @@ impl CoreManager {
             }
         }
         let (events, _) = broadcast::channel(128);
+        let (stream_mode, _) = watch::channel(StreamMode::default());
         Ok(Self {
             directory,
             assets,
             events,
             state: Mutex::default(),
-            show_connections: Arc::new(AtomicBool::new(false)),
+            stream_mode,
+            core_exit: Arc::new(Notify::new()),
             traffic: std::sync::RwLock::default(),
         })
     }
@@ -175,7 +175,40 @@ impl CoreManager {
     }
 
     pub fn set_connections_visible(&self, visible: bool) {
-        self.show_connections.store(visible, Ordering::Relaxed);
+        self.stream_mode.send_if_modified(|mode| {
+            if mode.show_connections == visible {
+                return false;
+            }
+            mode.show_connections = visible;
+            true
+        });
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        self.stream_mode.send_if_modified(|mode| {
+            let next_connections = if visible { mode.show_connections } else { false };
+            if mode.ui_visible == visible && mode.show_connections == next_connections {
+                return false;
+            }
+            mode.ui_visible = visible;
+            mode.show_connections = next_connections;
+            true
+        });
+    }
+
+    pub fn set_stream_settings(&self, track_traffic: bool, log_level: LogLevel) {
+        self.stream_mode.send_if_modified(|mode| {
+            if mode.track_traffic == track_traffic && mode.log_level == log_level {
+                return false;
+            }
+            mode.track_traffic = track_traffic;
+            mode.log_level = log_level;
+            true
+        });
+    }
+
+    pub fn core_exit(&self) -> Arc<Notify> {
+        self.core_exit.clone()
     }
 
     pub fn has_executable(&self, configured: Option<&str>) -> bool {
@@ -724,13 +757,16 @@ async fn new_active(
         );
     }
     let cancel = CancellationToken::new();
+    if let Some(pid) = child.id() {
+        watch_child_exit(pid, cancel.clone(), manager.core_exit.clone());
+    }
     streams::start(
         controller.clone(),
         port,
         cancel.clone(),
         manager.events.clone(),
         redactor.clone(),
-        manager.show_connections.clone(),
+        manager.stream_mode.subscribe(),
     );
     state.active = Some(Active {
         child,
@@ -816,9 +852,85 @@ fn command(executable: &Path, directory: &Path, config: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if std::env::var_os("GOGC").is_none() {
+        command.env("GOGC", "30");
+    }
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        command.env("GOMEMLIMIT", "48MiB");
+    }
     #[cfg(windows)]
-    command.creation_flags(0x08000000);
+    command.creation_flags(0x00000008); // DETACHED_PROCESS: avoids spawning a ~6-10 MB conhost.exe
     command
+}
+
+fn watch_child_exit(pid: u32, cancel: CancellationToken, notify: Arc<Notify>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, INFINITE,
+            PROCESS_SYNCHRONIZE,
+        };
+        let (proc_raw, event_raw) = unsafe {
+            let proc_handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if proc_handle.is_null() {
+                notify.notify_one();
+                return;
+            }
+            let stop_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if stop_event.is_null() {
+                CloseHandle(proc_handle);
+                return;
+            }
+            (proc_handle as usize, stop_event as usize)
+        };
+        let event_slot = Arc::new(std::sync::Mutex::new(Some(event_raw)));
+        let event_wait = event_slot.clone();
+        tokio::task::spawn_blocking(move || {
+            let handles = [
+                proc_raw as windows_sys::Win32::Foundation::HANDLE,
+                event_raw as windows_sys::Win32::Foundation::HANDLE,
+            ];
+            let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            unsafe {
+                CloseHandle(handles[0]);
+            }
+            if let Ok(mut slot) = event_wait.lock() {
+                if let Some(raw) = slot.take() {
+                    unsafe {
+                        CloseHandle(raw as windows_sys::Win32::Foundation::HANDLE);
+                    }
+                }
+            }
+            if result == WAIT_OBJECT_0 {
+                notify.notify_one();
+            }
+        });
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            if let Ok(slot) = event_slot.lock() {
+                if let Some(raw) = *slot {
+                    unsafe {
+                        SetEvent(raw as windows_sys::Win32::Foundation::HANDLE);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => notify.notify_one(),
+                }
+            }
+        });
+    }
 }
 
 async fn validate(executable: &Path, directory: &Path, config: &Path) -> Result<()> {
@@ -870,6 +982,7 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use super::*;
     use tokio::io::AsyncWriteExt;
 

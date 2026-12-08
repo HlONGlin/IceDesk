@@ -12,7 +12,7 @@ export interface RuntimeStatus {
   lastError: string | null;
 }
 export interface Snapshot { store: ServerStore; appSettings: AppSettings; desktopSettings: DesktopSettings }
-export interface Bootstrap extends Snapshot { runtimeStatus: RuntimeStatus; isAdmin: boolean; wintunReady: boolean; platform: string; version: string }
+export interface Bootstrap extends Snapshot { runtimeStatus: RuntimeStatus; isAdmin: boolean; wintunReady: boolean; platform: string; version: string; recentLogs?: LogEntry[]; release?: Release | null }
 export interface ImportPreview { token: string; source: string; valid: number; duplicates: number; invalid: number; protocols: Record<string, number>; canImportRaw: boolean; subscriptionName: string | null }
 export type ImportKind = 'clipboard' | 'file' | 'image' | 'screen' | 'deepLink' | 'text';
 export interface ImportRequest { token: string; importRaw: boolean }

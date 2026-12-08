@@ -1,4 +1,4 @@
-use tauri::{Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 pub mod commands;
@@ -13,6 +13,14 @@ pub mod state;
 pub mod storage;
 
 pub fn run() {
+    let _runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("IceDesk async runtime failed to start");
+    tauri::async_runtime::set(_runtime.handle().clone());
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             services::tray::show_window(app);
@@ -128,23 +136,6 @@ pub fn run() {
             let events = state.core.subscribe();
             app.manage(state);
 
-            // The page can invoke bootstrap_state as soon as its webview is created.
-            let main_window = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == "main")
-                .ok_or("Missing main window configuration")?;
-            // Windows draws its own title bar inside the web UI.
-            let builder = WebviewWindowBuilder::from_config(app.handle(), main_window)?
-                .decorations(!cfg!(windows))
-                .shadow(true);
-            #[cfg(windows)]
-            let builder = builder.additional_browser_args(platform::WEBVIEW_BROWSER_ARGS);
-            let main_webview = builder.build()?;
-            platform::apply_webview_memory_target(&main_webview);
-            services::tray::sync_window(app.handle(), snapshot.desktop_settings.always_on_top);
             services::tray::install(app.handle(), &snapshot)?;
             let _ = commands::settings::register_hotkeys(
                 app.handle(),
@@ -166,14 +157,19 @@ pub fn run() {
                     commands::import_export::receive_deep_link(&handle, link.as_str());
                 }
             });
-            if snapshot.desktop_settings.auto_hide_on_start
+            let start_hidden = snapshot.desktop_settings.auto_hide_on_start
                 && app
                     .state::<state::AppState>()
                     .deep_links
                     .lock()
-                    .is_ok_and(|links| links.is_empty())
-            {
-                services::tray::hide_window(app.handle());
+                    .is_ok_and(|links| links.is_empty());
+            if start_hidden {
+                app.state::<state::AppState>().core.set_ui_visible(false);
+                platform::set_process_eco_qos(true);
+                platform::trim_working_set();
+            } else {
+                app.state::<state::AppState>().core.set_ui_visible(true);
+                let _ = services::tray::create_main_window(app.handle(), true)?;
             }
             forward_core_events(app.handle().clone(), events);
             watch_core(app.handle().clone());
@@ -191,7 +187,9 @@ pub fn run() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    app_handle.exit(0);
+                    app_handle
+                        .state::<state::AppState>()
+                        .request_exit(&app_handle);
                 }
             });
             Ok(())
@@ -217,13 +215,23 @@ pub fn run() {
                         if let Some(webview) = window.app_handle().get_webview_window("main") {
                             if webview.is_minimized().unwrap_or(false) {
                                 platform::set_webview_background(&webview, true);
+                                window
+                                    .state::<state::AppState>()
+                                    .core
+                                    .set_ui_visible(false);
+                                platform::set_process_eco_qos(true);
                             }
                         }
                     }
                     WindowEvent::Focused(true) => {
                         if let Some(webview) = window.app_handle().get_webview_window("main") {
                             if !webview.is_minimized().unwrap_or(false) {
+                                platform::set_process_eco_qos(false);
                                 platform::set_webview_background(&webview, false);
+                                window
+                                    .state::<state::AppState>()
+                                    .core
+                                    .set_ui_visible(true);
                             }
                         }
                     }
@@ -243,18 +251,28 @@ pub fn run() {
                         api.prevent_close();
                     } else if cfg!(windows) {
                         api.prevent_close();
-                        window.app_handle().exit(0);
+                        window
+                            .state::<state::AppState>()
+                            .request_exit(window.app_handle());
+                    } else {
+                        window.state::<state::AppState>().mark_exiting();
                     }
                 }
             }
         })
         .build(tauri::generate_context!())
         .expect("IceDesk desktop host failed to start");
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() && !app.state::<state::AppState>().is_exiting() {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             let state = app.state::<state::AppState>();
             tauri::async_runtime::block_on(state.shutdown());
         }
+        _ => {}
     });
 }
 
@@ -272,14 +290,29 @@ fn forward_core_events(
     tauri::async_runtime::spawn(async move {
         let state = app.state::<state::AppState>();
         let mut traffic = services::traffic::Tracker::default();
-        let mut logs = services::logs::LogWriter::default();
         let mut refresh = std::time::Instant::now();
         let mut changed = false;
+        let mut log_flush_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            let flush_future = async {
+                match log_flush_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let event = tokio::select! {
+                _ = flush_future => {
+                    log_flush_deadline = None;
+                    if let Ok(mut writer) = state.log_writer.lock() {
+                        writer.flush_if_due();
+                    }
+                    continue;
+                }
+                received = events.recv() => match received {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
             };
             match event {
                 StreamEvent::Traffic(payload) => {
@@ -288,8 +321,19 @@ fn forward_core_events(
                     }
                 }
                 StreamEvent::Log(entries) => {
-                    let _ = app.emit_to("main", "monitor://log", &entries);
-                    logs.persist(&state, &entries);
+                    if let Ok(mut recent) = state.recent_logs.lock() {
+                        recent.push_batch(&entries);
+                    }
+                    if main_window_visible(&app) {
+                        let _ = app.emit_to("main", "monitor://log", &entries);
+                    }
+                    if let Ok(mut writer) = state.log_writer.lock() {
+                        writer.persist(&state, &entries);
+                    }
+                    if log_flush_deadline.is_none() {
+                        log_flush_deadline =
+                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
                 }
                 StreamEvent::Connections {
                     port,
@@ -316,9 +360,9 @@ fn forward_core_events(
 fn watch_core(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<state::AppState>();
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        let core_exit = state.core.core_exit();
         loop {
-            interval.tick().await;
+            core_exit.notified().await;
             let _ = state.poll_runtime(&app).await;
         }
     });

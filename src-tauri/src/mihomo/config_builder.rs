@@ -415,7 +415,7 @@ fn runtime_settings(
         "bind-address": if app.allow_lan { "*" } else { "127.0.0.1" },
         "mode": mode_text(app.routing_mode), "external-controller": format!("127.0.0.1:{port}"), "secret": secret,
         "log-level": desk.log_level, "find-process-mode": desk.find_process_mode, "ipv6": app.ipv6_enabled,
-        "unified-delay": true, "tcp-concurrent": true, "geodata-mode": true, "geodata-loader":"standard",
+        "unified-delay": true, "tcp-concurrent": true, "geodata-mode": true, "geodata-loader":"memconservative",
         "profile": {"store-selected":false, "store-fake-ip":true},
         "tun": {"enable":desk.tun_enabled, "stack":desk.tun_stack, "mtu":app.tun_mtu, "auto-route":desk.tun_auto_route,
             "auto-detect-interface":desk.tun_auto_route, "strict-route":desk.tun_strict_route, "dns-hijack":desk.tun_dns_hijack},

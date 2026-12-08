@@ -8,11 +8,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     error::{Error, Result},
-    mihomo::process::RuntimeStatus,
+    mihomo::{process::RuntimeStatus, streams::LogEntry},
     platform::UwpApp,
     services::{
         subscription,
-        updater::{self, UpdateInfo, UpdateProgress},
+        updater::{self, UpdateInfo, UpdateProgress, Upgrade},
     },
     state::AppState,
     storage::db::{NodeTraffic, Snapshot},
@@ -28,11 +28,13 @@ pub struct Bootstrap {
     wintun_ready: bool,
     platform: &'static str,
     version: &'static str,
+    recent_logs: Vec<LogEntry>,
+    release: Option<Upgrade>,
 }
 
 #[tauri::command]
 pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
-    let snapshot = state.database.snapshot()?;
+    let snapshot = state.snapshot_with_pending_traffic()?;
     let mut runtime_status = state.bootstrap_runtime(&snapshot.desktop_settings).await?;
     if !runtime_status.running {
         runtime_status.active_server_id = snapshot.store.selected_id.clone();
@@ -43,6 +45,16 @@ pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
             .find(|node| Some(&node.id) == snapshot.store.selected_id.as_ref())
             .map(|node| node.name.clone());
     }
+    let recent_logs = state
+        .recent_logs
+        .lock()
+        .map(|logs| logs.snapshot())
+        .unwrap_or_default();
+    let release = state
+        .latest_release
+        .lock()
+        .ok()
+        .and_then(|release| release.clone());
     Ok(Bootstrap {
         snapshot,
         runtime_status,
@@ -50,6 +62,8 @@ pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
         wintun_ready: state.wintun_ready(),
         platform: std::env::consts::OS,
         version: env!("CARGO_PKG_VERSION"),
+        recent_logs,
+        release,
     })
 }
 
@@ -57,7 +71,7 @@ pub async fn bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap> {
 pub async fn get_node_traffic_totals(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, NodeTraffic>> {
-    state.database.traffic_totals()
+    state.traffic_totals()
 }
 
 #[tauri::command]
@@ -67,6 +81,7 @@ pub fn open_config_dir(state: State<'_, AppState>) -> Result<()> {
 
 #[tauri::command]
 pub fn open_log_dir(state: State<'_, AppState>) -> Result<()> {
+    state.flush_logs();
     let logs = state.directory.join("logs");
     std::fs::create_dir_all(&logs)?;
     state.platform.open_directory(&logs)
@@ -96,6 +111,7 @@ pub async fn restart_as_admin(
     })
     .await
     .map_err(|_| Error::Platform)??;
+    state.mark_exiting();
     state.core_change.cancel();
     state.shutdown().await;
     app.exit(0);
@@ -241,7 +257,7 @@ pub async fn update_app(app: AppHandle, state: State<'_, AppState>) -> Result<St
     let exit_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(180)).await;
-        exit_handle.exit(0);
+        exit_handle.state::<AppState>().request_exit(&exit_handle);
     });
     Ok(version)
 }
@@ -351,14 +367,41 @@ pub async fn update_geo_assets(app: AppHandle, state: State<'_, AppState>) -> Re
 pub fn schedule_geo_updates(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        let mut next = Duration::from_secs(15);
+        let notify = state.schedule_notify.clone();
+        let mut retry_delay: Option<Duration> = Some(Duration::from_secs(15));
         loop {
-            tokio::time::sleep(next).await;
-            next = Duration::from_secs(60);
+            let wait = if let Some(delay) = retry_delay.take() {
+                Some(delay)
+            } else {
+                state
+                    .database
+                    .desktop_settings()
+                    .ok()
+                    .and_then(|settings| {
+                        let interval =
+                            Duration::from_secs(settings.geo_update_interval_hours.min(720) * 3600);
+                        updater::geo_next_due_in(state.core.directory(), interval, SystemTime::now())
+                    })
+                    .map(|wait| wait.max(Duration::from_secs(1)))
+            };
+            match wait {
+                Some(delay) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = notify.notified() => continue,
+                    }
+                }
+                None => {
+                    notify.notified().await;
+                    continue;
+                }
+            }
             let Ok(_guard) = state.geo_updates.try_lock() else {
+                retry_delay = Some(Duration::from_secs(60));
                 continue;
             };
             let Ok(settings) = state.database.desktop_settings() else {
+                retry_delay = Some(Duration::from_secs(300));
                 continue;
             };
             let directory = state.core.directory();
@@ -367,6 +410,7 @@ pub fn schedule_geo_updates(app: AppHandle) {
                 continue;
             }
             let Some(controller) = state.core.geo_controller().await else {
+                retry_delay = Some(Duration::from_secs(120));
                 continue;
             };
             let result = controller
@@ -374,7 +418,7 @@ pub fn schedule_geo_updates(app: AppHandle) {
                 .await
                 .and_then(|()| updater::record_geo_check(directory));
             if result.is_err() {
-                next = Duration::from_secs(30 * 60);
+                retry_delay = Some(Duration::from_secs(30 * 60));
                 state.core.log(
                     "warning",
                     "Geo routing update failed. Retrying in 30 minutes.".into(),
@@ -416,7 +460,7 @@ pub async fn export_diagnostics(state: State<'_, AppState>, path: String) -> Res
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
-    app.exit(0);
+    app.state::<AppState>().request_exit(&app);
 }
 
 pub fn start_update_check(app: AppHandle) {
@@ -439,6 +483,9 @@ pub fn start_update_check(app: AppHandle) {
             };
             if let Ok(info) = updater::check(state.core.directory(), channel.as_ref()).await {
                 if let Some(release) = info.app {
+                    if let Ok(mut cached) = state.latest_release.lock() {
+                        *cached = Some(release.clone());
+                    }
                     let _ = app.emit_to("main", "app://update", release);
                 }
             }

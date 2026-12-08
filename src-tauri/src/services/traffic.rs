@@ -1,8 +1,101 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
+use chrono::NaiveDate;
 use serde_json::{json, Value};
 
-use crate::state::AppState;
+use crate::{
+    state::AppState,
+    storage::db::{Database, NodeTraffic},
+};
+
+const DB_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+const DB_FLUSH_ENTRIES: usize = 64;
+
+pub struct PendingTraffic {
+    entries: HashMap<(NaiveDate, String), (u64, u64)>,
+    last_flush: Instant,
+}
+
+impl Default for PendingTraffic {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_flush: Instant::now(),
+        }
+    }
+}
+
+impl PendingTraffic {
+    pub fn add(&mut self, day: NaiveDate, deltas: HashMap<String, (u64, u64)>) {
+        for (id, (up, down)) in deltas {
+            if up == 0 && down == 0 {
+                continue;
+            }
+            let total = self.entries.entry((day, id)).or_default();
+            total.0 = total.0.saturating_add(up);
+            total.1 = total.1.saturating_add(down);
+        }
+    }
+
+    pub fn should_flush(&self) -> bool {
+        !self.entries.is_empty()
+            && (self.entries.len() >= DB_FLUSH_ENTRIES
+                || self.last_flush.elapsed() >= DB_FLUSH_INTERVAL)
+    }
+
+    pub fn flush(&mut self, database: &Database) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let by_day = {
+            let mut grouped = HashMap::<NaiveDate, Vec<(String, u64, u64)>>::new();
+            for ((day, id), (up, down)) in self.entries.drain() {
+                grouped.entry(day).or_default().push((id, up, down));
+            }
+            grouped
+        };
+        let mut failed = Vec::new();
+        for (day, batch) in by_day {
+            if database
+                .record_traffic(
+                    day,
+                    batch.iter().map(|(id, up, down)| (id.as_str(), *up, *down)),
+                )
+                .is_err()
+            {
+                failed.push((day, batch));
+            }
+        }
+        for (day, batch) in failed {
+            for (id, up, down) in batch {
+                let total = self.entries.entry((day, id)).or_default();
+                total.0 = total.0.saturating_add(up);
+                total.1 = total.1.saturating_add(down);
+            }
+        }
+        self.last_flush = Instant::now();
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.last_flush = Instant::now();
+    }
+
+    pub fn merge_into(&self, today: NaiveDate, totals: &mut HashMap<String, NodeTraffic>) {
+        for ((day, id), &(up, down)) in &self.entries {
+            let item = totals.entry(id.clone()).or_default();
+            item.upload_bytes = item.upload_bytes.saturating_add(up);
+            item.download_bytes = item.download_bytes.saturating_add(down);
+            if *day == today {
+                item.today_upload_bytes = item.today_upload_bytes.saturating_add(up);
+                item.today_download_bytes = item.today_download_bytes.saturating_add(down);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Tracker {
@@ -79,20 +172,21 @@ impl Tracker {
             payload["uploadTotal"].as_u64().unwrap_or_default(),
             payload["downloadTotal"].as_u64().unwrap_or_default(),
         );
-        !node_totals.is_empty()
-            && state
+        if node_totals.is_empty()
+            || !state
                 .database
                 .app_settings()
                 .is_ok_and(|settings| settings.show_traffic_stats)
-            && state
-                .database
-                .record_traffic(
-                    chrono::Local::now().date_naive(),
-                    node_totals
-                        .iter()
-                        .map(|(id, &(up, down))| (id.as_str(), up, down)),
-                )
-                .is_ok()
+        {
+            return false;
+        }
+        if let Ok(mut pending) = state.pending_traffic.lock() {
+            pending.add(chrono::Local::now().date_naive(), node_totals);
+            if pending.should_flush() {
+                pending.flush(&state.database);
+            }
+        }
+        true
     }
 
     pub fn rates(&self, payload: &Value) -> Value {

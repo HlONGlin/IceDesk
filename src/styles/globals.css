@@ -273,7 +273,7 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
   min-width: 174px;
   padding: 5px;
   background: var(--ice-material);
-  backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: blur(10px);
   border: 0;
   border-radius: var(--ice-radius-row);
   box-shadow: var(--ice-shadow);
@@ -766,7 +766,7 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
   align-items: center;
   border: 0;
   background: var(--ice-material);
-  backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: blur(10px);
   padding: 4px 6px 4px 11px;
   color: var(--ice-text-primary);
   box-shadow: var(--ice-shadow);
@@ -884,6 +884,9 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
 .status-dot.active {
   background: var(--ice-success);
 }
+.status-dot.pulse.active {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ice-success) 24%, transparent);
+}
 .status-dot.pulse.active::after {
   content: '';
   position: absolute;
@@ -892,7 +895,10 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
   background: var(--ice-success);
   opacity: 0;
   pointer-events: none;
-  animation: ice-pulse 2.4s ease-out infinite;
+  animation: ice-pulse 0.9s ease-out 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.pulse.active::after { animation: none; }
 }
 @keyframes ice-pulse {
   0% { transform: scale(1); opacity: 0.35; }
@@ -976,7 +982,7 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
   gap: 10px;
   padding: 11px 10px 11px 12px;
   background: var(--ice-material);
-  backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: blur(10px);
   border: 0;
   border-radius: var(--ice-radius-card);
   box-shadow: var(--ice-shadow);

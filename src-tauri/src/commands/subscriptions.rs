@@ -351,33 +351,61 @@ async fn update(
 pub fn schedule(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        let mut timer = tokio::time::interval(Duration::from_secs(60));
-        timer.tick().await;
-        let mut attempts = std::collections::HashMap::new();
+        let notify = state.schedule_notify.clone();
+        let mut attempts = std::collections::HashMap::<String, u64>::new();
+        // Let startup settle before checking whether any subscription is overdue.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = notify.notified() => {}
+        }
         loop {
-            timer.tick().await;
-            let Ok(snapshot) = state.database.base_snapshot() else {
+            let Ok(subscriptions) = state.database.subscription_schedule_items() else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                    _ = notify.notified() => {}
+                }
                 continue;
             };
             let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-            let due: Vec<_> = snapshot
-                .store
-                .subscriptions
-                .into_iter()
-                .filter(|item| {
-                    let last_attempt = attempts.get(&item.id).copied().unwrap_or(0);
-                    item.enabled.unwrap_or(true)
-                        && item.update_interval_hours > 0
-                        && now.saturating_sub(item.updated_at)
-                            >= item.update_interval_hours.saturating_mul(3_600_000)
-                        && now.saturating_sub(last_attempt) >= 300_000
-                })
-                .collect();
+            let mut due = Vec::new();
+            let mut next_wait_ms: Option<u64> = None;
+            for item in subscriptions {
+                if !item.enabled.unwrap_or(true) || item.update_interval_hours == 0 {
+                    continue;
+                }
+                let interval_ms = item.update_interval_hours.saturating_mul(3_600_000);
+                let due_at = item.updated_at.saturating_add(interval_ms);
+                let retry_at = attempts
+                    .get(&item.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(300_000);
+                let ready_at = due_at.max(retry_at);
+                if now >= ready_at {
+                    due.push(item);
+                } else {
+                    let wait = ready_at.saturating_sub(now);
+                    next_wait_ms = Some(next_wait_ms.map_or(wait, |cur| cur.min(wait)));
+                }
+            }
             if !due.is_empty() {
                 for sub in &due {
                     attempts.insert(sub.id.clone(), now);
                 }
                 let _ = update(&app, &state, due, false).await;
+                continue;
+            }
+            match next_wait_ms {
+                Some(wait_ms) => {
+                    let wait = Duration::from_millis(wait_ms.max(1_000));
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = notify.notified() => {}
+                    }
+                }
+                None => {
+                    notify.notified().await;
+                }
             }
         }
     });

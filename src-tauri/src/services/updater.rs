@@ -213,14 +213,25 @@ pub fn geo_url(name: &str, mirror: &str) -> String {
 }
 
 pub fn geo_update_due(directory: &Path, interval: Duration, now: std::time::SystemTime) -> bool {
+    geo_next_due_in(directory, interval, now).is_some_and(|wait| wait.is_zero())
+}
+
+pub fn geo_next_due_in(
+    directory: &Path,
+    interval: Duration,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
     if interval.is_zero() {
-        return false;
+        return None;
     }
     let elapsed = std::fs::metadata(directory.join(GEO_CHECK))
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|checked| now.duration_since(checked).ok());
-    elapsed.is_none_or(|elapsed| elapsed >= interval)
+    Some(match elapsed {
+        Some(elapsed) => interval.saturating_sub(elapsed),
+        None => Duration::ZERO,
+    })
 }
 
 pub fn record_geo_check(directory: &Path) -> Result<()> {

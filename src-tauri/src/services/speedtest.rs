@@ -194,6 +194,10 @@ impl Task {
         *task = Some(cancel.clone());
         Ok(Token(self, cancel))
     }
+    pub fn is_running(&self) -> bool {
+        self.0.lock().is_ok_and(|task| task.is_some())
+    }
+
     pub fn cancel(&self) {
         if let Ok(task) = self.0.lock() {
             if let Some(task) = task.as_ref() {

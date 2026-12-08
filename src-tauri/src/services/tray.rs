@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, OnceLock},
+    time::Duration,
+};
 
 #[cfg(windows)]
 #[path = "tray_popup.rs"]
@@ -10,7 +14,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{
     image::Image,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State,
+    AppHandle, Emitter, Manager, State, WebviewWindow, WebviewWindowBuilder,
 };
 
 use crate::{
@@ -161,6 +165,36 @@ fn image(status: &RuntimeStatus) -> tauri::Result<Image<'static>> {
     }
 }
 
+const MAIN_DESTROY_DELAY: Duration = Duration::from_secs(12);
+
+pub fn create_main_window(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok(window);
+    }
+    let main_window = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or_else(|| tauri::Error::AssetNotFound("main window config".into()))?;
+    // Windows draws its own title bar inside the web UI.
+    let builder = WebviewWindowBuilder::from_config(app, main_window)?
+        .decorations(!cfg!(windows))
+        .shadow(true)
+        .visible(visible);
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS);
+    let webview = builder.build()?;
+    crate::platform::apply_webview_memory_target(&webview);
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(settings) = state.database.desktop_settings() {
+            sync_window(app, settings.always_on_top);
+        }
+    }
+    Ok(webview)
+}
+
 pub fn sync_window(app: &AppHandle, always_on_top: bool) {
     if let Some(window) = app.get_webview_window("main") {
         if window
@@ -173,30 +207,80 @@ pub fn sync_window(app: &AppHandle, always_on_top: bool) {
 }
 
 pub fn show_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        crate::platform::set_webview_background(&window, false);
-        let _ = window.set_focus();
+    if let Some(state) = app.try_state::<AppState>() {
+        state.main_window_gen.fetch_add(1, Ordering::AcqRel);
+        state.core.set_ui_visible(true);
     }
+    crate::platform::set_process_eco_qos(false);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let window = handle
+            .get_webview_window("main")
+            .or_else(|| create_main_window(&handle, true).ok());
+        if let Some(window) = window {
+            let _ = window.show();
+            let _ = window.unminimize();
+            crate::platform::set_webview_background(&window, false);
+            let _ = window.set_focus();
+        }
+    });
 }
 
 pub fn hide_window(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let generation = state.main_window_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    state.core.set_ui_visible(false);
     if let Some(window) = app.get_webview_window("main") {
         if window.hide().is_ok() {
             crate::platform::set_webview_background(&window, true);
         }
     }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MAIN_DESTROY_DELAY).await;
+        let state = handle.state::<AppState>();
+        if state.is_exiting() || state.main_window_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if state.tests.is_running() || state.subscriptions.is_running() {
+            return;
+        }
+        let ui = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let state = ui.state::<AppState>();
+            if state.is_exiting() || state.main_window_gen.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Some(window) = ui.get_webview_window("main") {
+                let visible = window.is_visible().unwrap_or(false)
+                    && !window.is_minimized().unwrap_or(false);
+                if !visible {
+                    use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+                    let _ = ui.save_window_state(
+                        StateFlags::all().difference(StateFlags::DECORATIONS),
+                    );
+                    let _ = window.destroy();
+                    crate::platform::set_process_eco_qos(true);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if handle.get_webview_window("main").is_none() {
+            crate::platform::trim_working_set();
+        }
+    });
 }
 
 pub fn toggle_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
             hide_window(app);
-        } else {
-            show_window(app);
+            return;
         }
     }
+    show_window(app);
 }
 
 fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
@@ -469,7 +553,7 @@ fn dispatch(app: &AppHandle, id: String) {
             show_window(app);
             let _ = app.emit_to("main", "tray://choose-node", ());
         }
-        "exit" => app.exit(0),
+        "exit" => app.state::<AppState>().request_exit(app),
         _ => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {

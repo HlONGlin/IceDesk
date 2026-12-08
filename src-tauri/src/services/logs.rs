@@ -1,20 +1,46 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     fmt::Write as _,
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use chrono::NaiveDate;
 
 use crate::{mihomo::streams::LogEntry, state::AppState};
 
+const FLUSH_BYTES: usize = 4096;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const RECENT_CAPACITY: usize = 500;
+
+#[derive(Default)]
+pub struct RecentLogs(VecDeque<LogEntry>);
+
+impl RecentLogs {
+    pub fn push_batch(&mut self, entries: &[LogEntry]) {
+        for entry in entries {
+            if self.0.len() == RECENT_CAPACITY {
+                self.0.pop_front();
+            }
+            self.0.push_back(entry.clone());
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<LogEntry> {
+        self.0.iter().cloned().collect()
+    }
+}
+
 #[derive(Default)]
 pub struct LogWriter {
     last_cleanup: Option<(NaiveDate, u64)>,
     open_file: Option<(PathBuf, NaiveDate, BufWriter<fs::File>)>,
     buffer: String,
+    unflushed_bytes: usize,
+    last_flush: Option<Instant>,
 }
 
 impl LogWriter {
@@ -30,10 +56,39 @@ impl LogWriter {
         );
     }
 
+    pub fn flush(&mut self) {
+        if self.unflushed_bytes == 0 {
+            return;
+        }
+        let ok = self
+            .open_file
+            .as_mut()
+            .is_none_or(|(_, _, writer)| writer.flush().is_ok());
+        if ok {
+            self.unflushed_bytes = 0;
+            self.last_flush = Some(Instant::now());
+        } else {
+            self.open_file = None;
+            self.last_cleanup = None;
+            self.unflushed_bytes = 0;
+        }
+    }
+
+    pub fn flush_if_due(&mut self) {
+        if self.unflushed_bytes > 0
+            && self
+                .last_flush
+                .is_none_or(|last| last.elapsed() >= FLUSH_INTERVAL)
+        {
+            self.flush();
+        }
+    }
+
     fn write_batch(&mut self, dir: &Path, today: NaiveDate, days: u64, entries: &[LogEntry]) {
         let days = days.min(365);
         if self.last_cleanup != Some((today, days)) {
             if days == 0 {
+                self.flush();
                 self.open_file = None;
             }
             if fs::create_dir_all(dir).is_err() {
@@ -66,6 +121,7 @@ impl LogWriter {
             .as_ref()
             .is_none_or(|(open_dir, open_day, _)| open_dir != dir || *open_day != today);
         if needs_reopen {
+            self.flush();
             self.open_file = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -74,13 +130,31 @@ impl LogWriter {
                 .map(|file| (dir.to_path_buf(), today, BufWriter::new(file)));
         }
 
-        let ok = self.open_file.as_mut().is_some_and(|(_, _, writer)| {
-            writer.write_all(self.buffer.as_bytes()).is_ok() && writer.flush().is_ok()
-        });
-        if !ok {
+        let bytes = self.buffer.as_bytes();
+        let written = self
+            .open_file
+            .as_mut()
+            .is_some_and(|(_, _, writer)| writer.write_all(bytes).is_ok());
+        if !written {
             self.open_file = None;
             self.last_cleanup = None;
+            self.unflushed_bytes = 0;
+            return;
         }
+        self.unflushed_bytes = self.unflushed_bytes.saturating_add(bytes.len());
+        let should_flush = self.unflushed_bytes >= FLUSH_BYTES
+            || self
+                .last_flush
+                .is_none_or(|last| last.elapsed() >= FLUSH_INTERVAL);
+        if should_flush {
+            self.flush();
+        }
+    }
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -122,6 +196,7 @@ mod tests {
         let mut writer = LogWriter::default();
         writer.write_batch(dir.path(), today, 3, &logs);
         writer.write_batch(dir.path(), today, 3, &logs);
+        writer.flush();
         assert!(!expired.exists());
         assert!(keep.exists());
         let text = fs::read_to_string(&current).unwrap();

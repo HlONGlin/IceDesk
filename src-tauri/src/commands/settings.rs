@@ -118,8 +118,11 @@ pub async fn save_workspace(
 
 #[tauri::command]
 pub async fn clear_traffic_stats(state: State<'_, AppState>) -> Result<crate::models::ServerStore> {
+    if let Ok(mut pending) = state.pending_traffic.lock() {
+        pending.clear();
+    }
     state.database.clear_traffic()?;
-    Ok(state.database.snapshot()?.store)
+    Ok(state.snapshot_with_pending_traffic()?.store)
 }
 
 pub fn register_hotkeys(app: &AppHandle, keys: &HashMap<HotkeyAction, String>) -> Result<()> {

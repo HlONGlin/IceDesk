@@ -35,10 +35,10 @@ pub struct Snapshot {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeTraffic {
-    upload_bytes: u64,
-    download_bytes: u64,
-    today_upload_bytes: u64,
-    today_download_bytes: u64,
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
+    pub(crate) today_upload_bytes: u64,
+    pub(crate) today_download_bytes: u64,
 }
 
 fn store_metadata(store: &ServerStore) -> ServerStore {
@@ -65,7 +65,7 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -8000;
+            PRAGMA cache_size = -1024;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, position INTEGER NOT NULL, document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, position INTEGER NOT NULL, document TEXT NOT NULL);
@@ -297,6 +297,7 @@ impl Database {
             }
             merge_traffic(&transaction, &mut committed, today)?;
             transaction.commit()?;
+            let _ = connection.execute_batch("PRAGMA shrink_memory;");
             *base = after;
             if let Some(enabled) = next_resume {
                 *current_resume = enabled;
@@ -324,7 +325,13 @@ impl Database {
             }
         }
         transaction.commit()?;
+        let _ = inner.connection.execute_batch("PRAGMA shrink_memory;");
         Ok(())
+    }
+
+    pub fn subscription_schedule_items(&self) -> Result<Vec<crate::models::Subscription>> {
+        let inner = self.0.lock().map_err(|_| Error::InvalidData)?;
+        Ok(inner.base.store.subscriptions.clone())
     }
 
     pub fn traffic_totals(&self) -> Result<HashMap<String, NodeTraffic>> {
@@ -364,6 +371,7 @@ impl Database {
                 |node| &node.id,
             )?;
             transaction.commit()?;
+            let _ = connection.execute_batch("PRAGMA shrink_memory;");
             base.store.servers = cleared_nodes;
         }
         Ok(())

@@ -81,7 +81,7 @@ pub fn hook_shutdown(app: &tauri::AppHandle) {
 }
 
 #[cfg(windows)]
-pub const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-sync --disable-extensions --disable-default-apps --renderer-process-limit=2 --js-flags=--max-old-space-size=128";
+pub const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-sync --disable-extensions --disable-default-apps --disable-component-update --disable-gpu-shader-disk-cache --renderer-process-limit=2 --js-flags=--max-old-space-size=64";
 
 pub fn apply_webview_memory_target(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
@@ -95,6 +95,18 @@ pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
     windows::set_webview_background(window, background);
     #[cfg(not(windows))]
     let _ = (window, background);
+}
+
+pub fn set_process_eco_qos(enabled: bool) {
+    #[cfg(windows)]
+    windows::set_process_eco_qos(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    windows::trim_working_set();
 }
 
 pub fn direct_outbound_interface() -> Option<String> {

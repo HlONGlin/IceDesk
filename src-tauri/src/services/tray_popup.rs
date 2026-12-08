@@ -1,4 +1,10 @@
-use std::sync::Mutex;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
@@ -11,6 +17,9 @@ use crate::error::{Error, Result};
 pub const LABEL: &str = "tray-menu";
 const WIDTH: f64 = 328.0;
 const HEIGHT: f64 = 492.0;
+const POPUP_DESTROY_DELAY: Duration = Duration::from_secs(3);
+
+static POPUP_GEN: AtomicU64 = AtomicU64::new(0);
 
 struct MenuState(Mutex<TrayMenu>);
 
@@ -51,6 +60,7 @@ pub(super) fn update(app: &AppHandle, content: TrayMenu) {
 }
 
 pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Result<()> {
+    POPUP_GEN.fetch_add(1, Ordering::AcqRel);
     let window = ensure_window(app)?;
     if let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y)? {
         let area = monitor.work_area();
@@ -80,9 +90,34 @@ pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Res
 }
 
 pub fn hide_popup(window: &WebviewWindow) {
+    let generation = POPUP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if window.hide().is_ok() {
         crate::platform::set_webview_background(window, true);
     }
+    let handle = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(POPUP_DESTROY_DELAY).await;
+        if POPUP_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let ui = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if POPUP_GEN.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Some(popup) = ui.get_webview_window(LABEL) {
+                if !popup.is_visible().unwrap_or(false) {
+                    let _ = popup.destroy();
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if handle.get_webview_window("main").is_none()
+            && handle.get_webview_window(LABEL).is_none()
+        {
+            crate::platform::trim_working_set();
+        }
+    });
 }
 
 pub fn dismiss(app: &AppHandle) {
@@ -122,8 +157,7 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
             dispatch(app, id);
             return Ok(());
         }
-        window.hide().map_err(|_| Error::Platform)?;
-        crate::platform::set_webview_background(&window, true);
+        hide_popup(&window);
         if id == "scan" {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -134,8 +168,7 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
             dispatch(app, id);
         }
     } else {
-        window.hide().map_err(|_| Error::Platform)?;
-        crate::platform::set_webview_background(&window, true);
+        hide_popup(&window);
     }
     Ok(())
 }

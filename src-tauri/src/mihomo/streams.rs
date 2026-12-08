@@ -1,9 +1,6 @@
 use std::{
     collections::HashSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -11,10 +8,53 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::models::LogLevel;
+
 use super::api::Controller;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamMode {
+    pub ui_visible: bool,
+    pub show_connections: bool,
+    pub track_traffic: bool,
+    pub log_level: LogLevel,
+}
+
+impl Default for StreamMode {
+    fn default() -> Self {
+        Self {
+            ui_visible: true,
+            show_connections: false,
+            track_traffic: true,
+            log_level: LogLevel::Info,
+        }
+    }
+}
+
+impl StreamMode {
+    fn log_query(self) -> Option<&'static str> {
+        match self.log_level {
+            LogLevel::Debug => Some("debug"),
+            LogLevel::Info => Some("info"),
+            LogLevel::Warning => Some("warning"),
+            LogLevel::Error => Some("error"),
+            LogLevel::Silent => None,
+        }
+    }
+
+    fn connections_interval_ms(self) -> Option<&'static str> {
+        if self.ui_visible && self.show_connections {
+            Some("1000")
+        } else if self.track_traffic {
+            Some(if self.ui_visible { "2000" } else { "5000" })
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LogEntry {
@@ -126,87 +166,227 @@ pub fn start(
     cancel: CancellationToken,
     events: broadcast::Sender<StreamEvent>,
     redact: Arc<RwLock<Redactor>>,
-    show_connections: Arc<AtomicBool>,
+    mode: watch::Receiver<StreamMode>,
 ) {
-    for endpoint in ["traffic", "logs", "connections"] {
-        let controller = controller.clone();
-        let cancel = cancel.clone();
-        let events = events.clone();
-        let redact = redact.clone();
-        let show_connections = show_connections.clone();
-        tokio::spawn(async move {
-            loop {
-                let query = match endpoint {
-                    "logs" => vec![("level", "debug")],
-                    "connections" => vec![("interval", "1000")],
-                    _ => vec![],
-                };
-                let connected = tokio::select! {
+    spawn_traffic(controller.clone(), cancel.clone(), events.clone(), mode.clone());
+    spawn_logs(controller.clone(), cancel.clone(), events.clone(), redact, mode.clone());
+    spawn_connections(controller, port, cancel, events, mode);
+}
+
+fn spawn_traffic(
+    controller: Controller,
+    cancel: CancellationToken,
+    events: broadcast::Sender<StreamEvent>,
+    mut mode: watch::Receiver<StreamMode>,
+) {
+    tokio::spawn(async move {
+        loop {
+            if !mode.borrow_and_update().ui_visible {
+                tokio::select! {
                     _ = cancel.cancelled() => return,
-                    connected = controller.websocket(endpoint, &query) => connected,
-                };
-                if let Ok(mut socket) = connected {
-                    let mut logs = Vec::new();
-                    let mut log_tick = tokio::time::interval(Duration::from_millis(100));
-                    // 流量数据和连接数据的节流 - 使用时间戳而不是 Interval
-                    let mut last_traffic_emit = std::time::Instant::now();
-                    let mut last_connections_emit = std::time::Instant::now();
-
-                    log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-                    loop {
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            // 日志刷新 - 100ms 批处理
-                            _ = log_tick.tick(), if endpoint == "logs" => {
-                                if !logs.is_empty() { let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs))); }
+                    changed = mode.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                }
+            }
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                connected = controller.websocket("traffic", &[]) => connected,
+            };
+            if let Ok(mut socket) = connected {
+                let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        changed = mode.changed() => {
+                            if changed.is_err() { return; }
+                            if !mode.borrow().ui_visible {
+                                break;
                             }
-                            event = socket.next() => {
-                                let Some(Ok(message)) = event else { break };
-                                if message.is_close() { break; }
-                                let Ok(text) = message.to_text() else { continue; };
-                                let Ok(payload) = serde_json::from_str::<Value>(text) else { continue; };
-                                match endpoint {
-                                    "logs" => {
-                                        if logs.len() == 200 { continue; }
-                                        let level = payload["type"].as_str().filter(|level| matches!(*level, "info" | "debug" | "warning" | "error")).unwrap_or("info");
-                                        let message = redact.read().await.redact(payload["payload"].as_str().unwrap_or_default());
-                                        logs.push(log_entry(level, "mihomo", message));
-                                    }
-                                    // 流量数据 - 节流到 10 FPS (100ms)
-                                    "traffic" => {
-                                        let now = std::time::Instant::now();
-                                        if now.duration_since(last_traffic_emit) >= Duration::from_millis(100) {
-                                            let _ = events.send(StreamEvent::Traffic(payload));
-                                            last_traffic_emit = now;
-                                        }
-                                    }
-                                    // 连接数据 - 副面板可见时 2 FPS (500ms)，隐藏时 1 FPS 仅供后端流量累计
-                                    _ => {
-                                        let visible = show_connections.load(Ordering::Relaxed);
-                                        let min_interval = if visible {
-                                            Duration::from_millis(500)
-                                        } else {
-                                            Duration::from_millis(1000)
-                                        };
-                                        let now = std::time::Instant::now();
-                                        if now.duration_since(last_connections_emit) >= min_interval {
-                                            let _ = events.send(StreamEvent::Connections { port, payload, visible });
-                                            last_connections_emit = now;
-                                        }
-                                    }
-                                }
+                        }
+                        event = socket.next() => {
+                            let Some(Ok(message)) = event else { break };
+                            if message.is_close() { break; }
+                            let Ok(text) = message.to_text() else { continue; };
+                            let Ok(payload) = serde_json::from_str::<Value>(text) else { continue; };
+                            let now = std::time::Instant::now();
+                            if now.duration_since(last_emit) >= Duration::from_millis(200) {
+                                let _ = events.send(StreamEvent::Traffic(payload));
+                                last_emit = now;
                             }
                         }
                     }
                 }
+            }
+            if !mode.borrow().ui_visible {
+                continue;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => { if changed.is_err() { return; } }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    });
+}
+
+fn spawn_logs(
+    controller: Controller,
+    cancel: CancellationToken,
+    events: broadcast::Sender<StreamEvent>,
+    redact: Arc<RwLock<Redactor>>,
+    mut mode: watch::Receiver<StreamMode>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let Some(level_param) = mode.borrow_and_update().log_query() else {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    changed = mode.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                }
+            };
+            let query = [("level", level_param)];
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                connected = controller.websocket("logs", &query) => connected,
+            };
+            if let Ok(mut socket) = connected {
+                let mut logs = Vec::new();
+                let mut flush_deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    let flush_future = async {
+                        match flush_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            if !logs.is_empty() {
+                                let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs)));
+                            }
+                            return;
+                        }
+                        changed = mode.changed() => {
+                            if changed.is_err() { return; }
+                            if mode.borrow().log_query() != Some(level_param) {
+                                if !logs.is_empty() {
+                                    let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs)));
+                                }
+                                break;
+                            }
+                        }
+                        _ = flush_future => {
+                            flush_deadline = None;
+                            if !logs.is_empty() {
+                                let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs)));
+                            }
+                        }
+                        event = socket.next() => {
+                            let Some(Ok(message)) = event else { break };
+                            if message.is_close() { break; }
+                            let Ok(text) = message.to_text() else { continue; };
+                            let Ok(payload) = serde_json::from_str::<Value>(text) else { continue; };
+                            if logs.len() >= 200 { continue; }
+                            let level = payload["type"]
+                                .as_str()
+                                .filter(|level| matches!(*level, "info" | "debug" | "warning" | "error"))
+                                .unwrap_or("info");
+                            let message = redact.read().await.redact(payload["payload"].as_str().unwrap_or_default());
+                            logs.push(log_entry(level, "mihomo", message));
+                            if logs.len() >= 64 {
+                                flush_deadline = None;
+                                let _ = events.send(StreamEvent::Log(std::mem::take(&mut logs)));
+                            } else if flush_deadline.is_none() {
+                                flush_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                            }
+                        }
+                    }
                 }
             }
-        });
-    }
+            if mode.borrow().log_query() != Some(level_param) {
+                continue;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => { if changed.is_err() { return; } }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    });
+}
+
+fn spawn_connections(
+    controller: Controller,
+    port: u16,
+    cancel: CancellationToken,
+    events: broadcast::Sender<StreamEvent>,
+    mut mode: watch::Receiver<StreamMode>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let Some(interval_param) = mode.borrow_and_update().connections_interval_ms() else {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    changed = mode.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                }
+            };
+            let query = [("interval", interval_param)];
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                connected = controller.websocket("connections", &query) => connected,
+            };
+            if let Ok(mut socket) = connected {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        changed = mode.changed() => {
+                            if changed.is_err() { return; }
+                            if mode.borrow().connections_interval_ms() != Some(interval_param) {
+                                break;
+                            }
+                        }
+                        event = socket.next() => {
+                            let Some(Ok(message)) = event else { break };
+                            if message.is_close() { break; }
+                            let Ok(text) = message.to_text() else { continue; };
+                            let Ok(payload) = serde_json::from_str::<Value>(text) else { continue; };
+                            let current = *mode.borrow();
+                            let visible = current.ui_visible && current.show_connections;
+                            let _ = events.send(StreamEvent::Connections { port, payload, visible });
+                        }
+                    }
+                }
+            }
+            if mode.borrow().connections_interval_ms() != Some(interval_param) {
+                continue;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = mode.changed() => { if changed.is_err() { return; } }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -228,5 +408,19 @@ mod tests {
         ] {
             assert!(!safe.contains(secret));
         }
+    }
+
+    #[test]
+    fn stream_mode_scales_intervals_with_visibility() {
+        let mut mode = StreamMode::default();
+        assert_eq!(mode.connections_interval_ms(), Some("2000"));
+        mode.show_connections = true;
+        assert_eq!(mode.connections_interval_ms(), Some("1000"));
+        mode.ui_visible = false;
+        assert_eq!(mode.connections_interval_ms(), Some("5000"));
+        mode.track_traffic = false;
+        assert_eq!(mode.connections_interval_ms(), None);
+        mode.log_level = LogLevel::Silent;
+        assert_eq!(mode.log_query(), None);
     }
 }
