@@ -382,7 +382,8 @@ pub fn export_iceflow_backup(state: State<'_, AppState>, path: String) -> Result
         settings.routing_rules.clone_from(&route.rules);
         settings.routing_mode = route.mode;
     }
-    let bytes = BackupDocument::new(snapshot.store, settings).encode()?;
+    let bytes = BackupDocument::new(snapshot.store, settings)
+        .encode(snapshot.desktop_settings.allow_insecure_subscriptions)?;
     write_export(Path::new(&path), &bytes)
 }
 
@@ -392,7 +393,12 @@ pub async fn import_iceflow_backup(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Snapshot> {
-    let document = BackupDocument::decode(&read_limited(Path::new(&path), MAX_BACKUP_BYTES)?)?;
+    let bytes = read_limited(Path::new(&path), MAX_BACKUP_BYTES)?;
+    let allow_http = state
+        .database
+        .desktop_settings()?
+        .allow_insecure_subscriptions;
+    let document = BackupDocument::decode(&bytes, allow_http)?;
     state.stop(&app).await?;
     let snapshot = state
         .save_ui(&app, false, |snapshot| {

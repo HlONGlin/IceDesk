@@ -90,16 +90,16 @@ impl BackupDocument {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, allow_http: bool) -> Result<()> {
         if self.format != "IceFlow" || self.version != 1 {
             return Err(Error::InvalidData);
         }
         validate_settings(&self.settings)?;
-        validate_store(&self.store, false)
+        validate_store(&self.store, allow_http)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
+    pub fn encode(&self, allow_http: bool) -> Result<Vec<u8>> {
+        self.validate(allow_http)?;
         let mut compatible = self.clone();
         for node in &mut compatible.store.servers {
             node.today_upload_bytes = None;
@@ -112,7 +112,7 @@ impl BackupDocument {
         Ok(bytes)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8], allow_http: bool) -> Result<Self> {
         if bytes.len() > MAX_BACKUP_BYTES {
             return Err(Error::TooLarge);
         }
@@ -130,7 +130,7 @@ impl BackupDocument {
             }
         }
         let document: Self = serde_json::from_value(raw)?;
-        document.validate()?;
+        document.validate(allow_http)?;
         Ok(document)
     }
 }

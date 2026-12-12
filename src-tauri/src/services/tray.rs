@@ -182,7 +182,8 @@ pub fn create_main_window(app: &AppHandle, visible: bool) -> tauri::Result<Webvi
     let builder = WebviewWindowBuilder::from_config(app, main_window)?
         .decorations(!cfg!(windows))
         .shadow(true)
-        .visible(visible);
+        .visible(visible)
+        .disable_drag_drop_handler();
     #[cfg(windows)]
     let builder = builder.additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS);
     let webview = builder.build()?;

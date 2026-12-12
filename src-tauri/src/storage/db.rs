@@ -77,11 +77,24 @@ impl Database {
                 PRIMARY KEY(node_id, day)
             );
         ")?;
-        if connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+        let schema_version = if cfg!(windows) { 2 } else { 1 };
+        let read_version = |db: &Connection| {
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        };
+        if read_version(&connection)? < schema_version {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            migrate_bypass_rule_order(&transaction)?;
-            transaction.pragma_update(None, "user_version", 1)?;
+            let version = read_version(&transaction)?;
+            if version == 0 {
+                migrate_bypass_rule_order(&transaction)?;
+            }
+            #[cfg(windows)]
+            if version < 2 {
+                migrate_windows_tun_stack(&transaction)?;
+            }
+            if version < schema_version {
+                transaction.pragma_update(None, "user_version", schema_version)?;
+            }
             transaction.commit()?;
         }
         let base = load_base(&connection)?;
@@ -464,6 +477,19 @@ fn migrate_bypass_rule_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn migrate_windows_tun_stack(db: &Connection) -> Result<()> {
+    use crate::models::TunStack;
+
+    let mut settings: DesktopSettings = get_setting(db, "desktop")?;
+    // Mixed uses the Windows TCP stack, where the firewall can block TUN traffic.
+    if settings.tun_stack == TunStack::Mixed {
+        settings.tun_stack = TunStack::Gvisor;
+        set_setting(db, "desktop", &settings)?;
+    }
+    Ok(())
+}
+
 fn load_base(db: &Connection) -> Result<Snapshot> {
     let mut store: ServerStore = get_setting(db, "store")?;
     store.servers = load_rows(db, "nodes")?;
@@ -676,6 +702,36 @@ mod tests {
                 reopened.desktop_settings().unwrap().routing_profiles,
                 settings.routing_profiles
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrates_legacy_mixed_tun_stack_once() {
+        use crate::models::TunStack;
+
+        assert_eq!(DesktopSettings::default().tun_stack, TunStack::Gvisor);
+        for (legacy, expected) in [
+            (TunStack::Mixed, TunStack::Gvisor),
+            (TunStack::System, TunStack::System),
+            (TunStack::Gvisor, TunStack::Gvisor),
+        ] {
+            let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            let mut settings = db.desktop_settings().unwrap();
+            settings.tun_stack = legacy;
+            settings.tun_enabled = true;
+            let connection = db.0.into_inner().unwrap().connection;
+            set_setting(&connection, "desktop", &settings).unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+
+            let db = Database::initialize(connection).unwrap();
+            settings.tun_stack = expected;
+            assert_eq!(db.desktop_settings().unwrap(), settings);
+
+            db.update_desktop(|desk| desk.tun_stack = TunStack::Mixed)
+                .unwrap();
+            let db = Database::initialize(db.0.into_inner().unwrap().connection).unwrap();
+            assert_eq!(db.desktop_settings().unwrap().tun_stack, TunStack::Mixed);
         }
     }
 

@@ -495,7 +495,27 @@ input::placeholder, textarea::placeholder { color: var(--ice-text-tertiary); }
   font-variant-numeric: tabular-nums;
   color: var(--ice-text-tertiary);
 }
-.group-list .group-pill { max-width: min(100%, 230px); }
+.group-list .group-pill {
+  position: relative;
+  max-width: min(100%, 230px);
+  flex-shrink: 0;
+}
+.button.group-pill.is-dragging {
+  opacity: 0.45;
+}
+.button.group-pill.is-drop-before::before,
+.button.group-pill.is-drop-after::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--ice-primary);
+  pointer-events: none;
+}
+.button.group-pill.is-drop-before::before { left: -3px; }
+.button.group-pill.is-drop-after::after { right: -3px; }
 .group-pill .group-name { overflow: hidden; text-overflow: ellipsis; font-size: inherit; }
 .button.group-pill.is-selected,
 .button.group-pill.is-selected:not(:disabled):hover {

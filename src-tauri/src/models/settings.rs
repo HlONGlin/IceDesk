@@ -308,7 +308,11 @@ impl Default for DesktopSettings {
             system_proxy_not_local: true,
             pac_port: 10812,
             tun_enabled: Default::default(),
-            tun_stack: TunStack::Mixed,
+            tun_stack: if cfg!(windows) {
+                TunStack::Gvisor
+            } else {
+                TunStack::Mixed
+            },
             tun_auto_route: true,
             tun_strict_route: true,
             find_process_mode: Default::default(),

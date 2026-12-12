@@ -73,6 +73,8 @@
   "top": "置頂",
   "up": "上移",
   "down": "下移",
+  "moveLeft": "左移",
+  "moveRight": "右移",
   "bottom": "置底",
   "selectAll": "全選",
   "share": "分享 QR 碼",

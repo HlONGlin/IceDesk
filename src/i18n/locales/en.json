@@ -73,6 +73,8 @@
   "top": "Move to top",
   "up": "Move up",
   "down": "Move down",
+  "moveLeft": "Move left",
+  "moveRight": "Move right",
   "bottom": "Move to bottom",
   "selectAll": "Select all",
   "share": "Share QR code",

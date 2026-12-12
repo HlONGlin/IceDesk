@@ -259,11 +259,16 @@ fn backup_v1_roundtrip() {
     let store = ServerStore {
         selected_id: Some(node.id.clone()),
         servers: vec![node],
+        subscriptions: vec![Subscription {
+            name: "Example".into(),
+            url: "https://example.test/sub".into(),
+            ..Subscription::default()
+        }],
         ..ServerStore::default()
     };
     let doc = BackupDocument::new(store.clone(), AppSettings::default());
-    let encoded = doc.encode().unwrap();
-    let decoded = BackupDocument::decode(&encoded).unwrap();
+    let encoded = doc.encode(false).unwrap();
+    let decoded = BackupDocument::decode(&encoded, false).unwrap();
     assert_eq!(decoded.store, store);
     assert_eq!(decoded.settings, doc.settings);
 }
@@ -271,7 +276,8 @@ fn backup_v1_roundtrip() {
 #[test]
 fn backup_rejects_invalid_version() {
     assert!(BackupDocument::decode(
-        br#"{"format":"IceFlow","version":2,"store":{},"settings":{}}"#
+        br#"{"format":"IceFlow","version":2,"store":{},"settings":{}}"#,
+        false,
     )
     .is_err());
 }
@@ -284,12 +290,12 @@ fn backup_rejects_duplicate_nodes() {
         ..ServerStore::default()
     };
     assert!(BackupDocument::new(store, AppSettings::default())
-        .encode()
+        .encode(false)
         .is_err());
 }
 
 #[test]
-fn backup_rejects_insecure_subscription() {
+fn backup_http_subscription_requires_opt_in() {
     let sub = Subscription {
         name: "Example".into(),
         url: "http://example.test/sub".into(),
@@ -299,9 +305,11 @@ fn backup_rejects_insecure_subscription() {
         subscriptions: vec![sub],
         ..ServerStore::default()
     };
-    assert!(BackupDocument::new(store, AppSettings::default())
-        .encode()
-        .is_err());
+    let doc = BackupDocument::new(store.clone(), AppSettings::default());
+    assert!(doc.encode(false).is_err());
+    let encoded = doc.encode(true).unwrap();
+    assert!(BackupDocument::decode(&encoded, false).is_err());
+    assert_eq!(BackupDocument::decode(&encoded, true).unwrap().store, store);
 }
 
 #[test]
