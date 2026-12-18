@@ -1,5 +1,6 @@
 use std::{collections::HashSet, time::Duration};
 
+use futures_util::StreamExt;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::servers::drop_group;
@@ -294,28 +295,36 @@ async fn update(
             done: false,
         },
     );
-    for previous in subscriptions {
-        let result = tokio::select! {
-            _ = task.1.cancelled() => break,
-            result = subscription::fetch(previous.clone(), channel.as_ref(), allow_http) => result,
+    let mut fetched = Vec::with_capacity(total);
+    let cancel = task.1.clone();
+    let mut stream = futures_util::stream::iter(subscriptions.into_iter().map(|previous| {
+        let channel = channel.clone();
+        let cancel = cancel.clone();
+        async move {
+            let result = tokio::select! {
+                _ = cancel.cancelled() => None,
+                result = subscription::fetch(previous.clone(), channel.as_ref(), allow_http) => Some(result),
+            };
+            (previous, result)
+        }
+    }))
+    .buffer_unordered(4);
+    while let Some((previous, outcome)) = futures_util::StreamExt::next(&mut stream).await {
+        let Some(result) = outcome else {
+            break;
         };
-        let result = match result {
-            Ok((updated, nodes)) => state
-                .save(app, true, move |snapshot| {
-                    subscription::replace(snapshot, &previous, updated, nodes)
-                })
-                .await
-                .map(|_| ()),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            failed += 1;
-            state
-                .core
-                .log("warning", format!("Subscription refresh failed: {error}"));
+        match result {
+            Ok((updated, nodes)) => fetched.push((previous, updated, nodes)),
+            Err(error) => {
+                failed += 1;
+                state
+                    .core
+                    .log("warning", format!("Subscription refresh failed: {error}"));
+            }
         }
         completed += 1;
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "subscription://progress",
             Progress {
                 completed,
@@ -324,6 +333,35 @@ async fn update(
                 done: false,
             },
         );
+    }
+    if !fetched.is_empty() {
+        let batch_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let errors_out = batch_errors.clone();
+        let save_result = state
+            .save(app, true, move |snapshot| {
+                for (previous, updated, nodes) in fetched {
+                    if let Err(error) = subscription::replace(snapshot, &previous, updated, nodes) {
+                        if let Ok(mut list) = errors_out.lock() {
+                            list.push(error.to_string());
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = save_result {
+            failed = completed;
+            state
+                .core
+                .log("warning", format!("Subscription refresh failed: {error}"));
+        } else if let Ok(list) = batch_errors.lock() {
+            for error in list.iter() {
+                failed += 1;
+                state
+                    .core
+                    .log("warning", format!("Subscription refresh failed: {error}"));
+            }
+        }
     }
     let _ = app.emit_to(
         "main",
@@ -477,7 +515,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config_builder::build(&snapshot, 22022, "").unwrap(), before);
-        assert_eq!(snapshot.store.group_order, [sub.id.clone()]);
+        assert_eq!(snapshot.store.group_order, std::slice::from_ref(&sub.id));
         assert_eq!(snapshot.store.selected_group_id.as_ref(), Some(&sub.id));
         assert_eq!(snapshot.store.selected_id.as_ref(), Some(&node_id));
         assert!(snapshot.store.servers[0].manually_added);
@@ -539,7 +577,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(snapshot.store.subscriptions, [sub.clone()]);
+        assert_eq!(snapshot.store.subscriptions, std::slice::from_ref(&sub));
         assert!(!snapshot.store.servers[0].manually_added);
         assert!(snapshot.store.servers[1].manually_added);
         let remote = share_links::parse("socks://new.example.test:1080").unwrap();

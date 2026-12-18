@@ -13,9 +13,12 @@ pub mod state;
 pub mod storage;
 
 pub fn run() {
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(2, 4))
+        .unwrap_or(4);
     let _runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(4)
+        .worker_threads(workers)
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("IceDesk async runtime failed to start");
@@ -45,6 +48,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(windows)]
             services::tray::popup::tray_menu_state,
+            #[cfg(windows)]
+            services::tray::popup::tray_menu_ready,
             #[cfg(windows)]
             services::tray::popup::tray_menu_action,
             commands::system::bootstrap_state,
@@ -276,12 +281,6 @@ pub fn run() {
     });
 }
 
-fn main_window_visible(app: &tauri::AppHandle) -> bool {
-    app.get_webview_window("main").is_some_and(|window| {
-        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
-    })
-}
-
 fn forward_core_events(
     app: tauri::AppHandle,
     mut events: tokio::sync::broadcast::Receiver<mihomo::streams::StreamEvent>,
@@ -289,6 +288,7 @@ fn forward_core_events(
     use mihomo::streams::StreamEvent;
     tauri::async_runtime::spawn(async move {
         let state = app.state::<state::AppState>();
+        let logs_dir = state.directory.join("logs");
         let mut traffic = services::traffic::Tracker::default();
         let mut refresh = std::time::Instant::now();
         let mut changed = false;
@@ -303,9 +303,12 @@ fn forward_core_events(
             let event = tokio::select! {
                 _ = flush_future => {
                     log_flush_deadline = None;
-                    if let Ok(mut writer) = state.log_writer.lock() {
-                        writer.flush_if_due();
-                    }
+                    let writer = state.log_writer.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(mut writer) = writer.lock() {
+                            writer.flush_if_due();
+                        }
+                    });
                     continue;
                 }
                 received = events.recv() => match received {
@@ -316,7 +319,7 @@ fn forward_core_events(
             };
             match event {
                 StreamEvent::Traffic(payload) => {
-                    if main_window_visible(&app) {
+                    if state.core.is_ui_visible() {
                         let _ = app.emit_to("main", "runtime://traffic", traffic.rates(&payload));
                     }
                 }
@@ -324,11 +327,17 @@ fn forward_core_events(
                     if let Ok(mut recent) = state.recent_logs.lock() {
                         recent.push_batch(&entries);
                     }
-                    if main_window_visible(&app) {
+                    if state.core.is_ui_visible() {
                         let _ = app.emit_to("main", "monitor://log", &entries);
                     }
-                    if let Ok(mut writer) = state.log_writer.lock() {
-                        writer.persist(&state, &entries);
+                    if let Some(retention_days) = state.database.log_retention_days() {
+                        let writer = state.log_writer.clone();
+                        let dir = logs_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(mut writer) = writer.lock() {
+                                writer.persist_entries(&dir, retention_days, &entries);
+                            }
+                        });
                     }
                     if log_flush_deadline.is_none() {
                         log_flush_deadline =
@@ -342,13 +351,13 @@ fn forward_core_events(
                 } => {
                     changed |= traffic.record(&state, port, &payload);
                     if changed && refresh.elapsed().as_secs() >= 3 {
-                        if main_window_visible(&app) {
+                        if state.core.is_ui_visible() {
                             let _ = app.emit_to("main", "traffic://totals-changed", ());
                         }
                         refresh = std::time::Instant::now();
                         changed = false;
                     }
-                    if visible && main_window_visible(&app) {
+                    if visible && state.core.is_ui_visible() {
                         let _ = app.emit_to("main", "monitor://connections", payload);
                     }
                 }

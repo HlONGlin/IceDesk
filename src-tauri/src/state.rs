@@ -28,13 +28,20 @@ use crate::{
     services::{
         logs::{LogWriter, RecentLogs},
         pac_server::PacServer,
-        speedtest::Task,
+        speedtest::{Task, TestPool},
         subscription,
         traffic::PendingTraffic,
         updater::Upgrade,
     },
     storage::db::{Database, NodeTraffic, Snapshot},
 };
+
+struct WintunCacheEntry {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ready: bool,
+}
 
 pub(crate) enum ImportData {
     Nodes(ParsedNodes),
@@ -48,7 +55,7 @@ pub struct AppState {
     pub directory: PathBuf,
     pub platform: Arc<dyn PlatformService>,
     pub pac: PacServer,
-    pub tests: Task,
+    pub tests: TestPool,
     pub subscriptions: Task,
     pub core_change: Task,
     pub changes: Mutex<()>,
@@ -57,10 +64,11 @@ pub struct AppState {
     published_status: std::sync::Mutex<Option<RuntimeStatus>>,
     pub(crate) imports: std::sync::Mutex<HashMap<String, (Instant, ImportData)>>,
     pub(crate) deep_links: std::sync::Mutex<Vec<crate::parser::ImportPreview>>,
-    pub pending_traffic: std::sync::Mutex<PendingTraffic>,
+    pub pending_traffic: Arc<std::sync::Mutex<PendingTraffic>>,
     pub recent_logs: std::sync::Mutex<RecentLogs>,
-    pub log_writer: std::sync::Mutex<LogWriter>,
+    pub log_writer: Arc<std::sync::Mutex<LogWriter>>,
     pub latest_release: std::sync::Mutex<Option<Upgrade>>,
+    wintun_cache: std::sync::Mutex<Option<WintunCacheEntry>>,
     pub schedule_notify: Arc<Notify>,
     pub main_window_gen: AtomicU64,
     exiting: AtomicBool,
@@ -90,6 +98,7 @@ impl AppState {
             (database.app_settings(), database.desktop_settings())
         {
             core.set_stream_settings(app_settings.show_traffic_stats, desktop_settings.log_level);
+            core.try_set_engine_mode(desktop_settings.core_engine_mode);
         }
         let platform = platform::service(&directory);
         let _ = platform.recover_proxy()?;
@@ -99,7 +108,7 @@ impl AppState {
             directory,
             platform,
             pac: PacServer::default(),
-            tests: Task::default(),
+            tests: TestPool::default(),
             subscriptions: Task::default(),
             core_change: Task::default(),
             changes: Mutex::new(()),
@@ -108,10 +117,11 @@ impl AppState {
             published_status: std::sync::Mutex::default(),
             imports: std::sync::Mutex::default(),
             deep_links: std::sync::Mutex::default(),
-            pending_traffic: std::sync::Mutex::default(),
+            pending_traffic: Arc::default(),
             recent_logs: std::sync::Mutex::default(),
-            log_writer: std::sync::Mutex::default(),
+            log_writer: Arc::default(),
             latest_release: std::sync::Mutex::default(),
+            wintun_cache: std::sync::Mutex::default(),
             schedule_notify: Arc::new(Notify::new()),
             main_window_gen: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
@@ -133,8 +143,19 @@ impl AppState {
     }
 
     pub fn flush_traffic(&self) {
-        if let Ok(mut pending) = self.pending_traffic.lock() {
-            pending.flush(&self.database);
+        let by_day = if let Ok(mut pending) = self.pending_traffic.lock() {
+            pending.take_flush_batch()
+        } else {
+            return;
+        };
+        if by_day.is_empty() {
+            return;
+        }
+        let failed = crate::services::traffic::flush_batches_to_db(&self.database, by_day);
+        if !failed.is_empty() {
+            if let Ok(mut pending) = self.pending_traffic.lock() {
+                pending.restore_failed(failed);
+            }
         }
     }
 
@@ -331,9 +352,31 @@ impl AppState {
     }
 
     pub fn wintun_ready(&self) -> bool {
-        self.core
-            .asset_path("wintun.dll")
-            .is_some_and(|path| platform::wintun_matches(&path))
+        let Some(path) = self.core.asset_path("wintun.dll") else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if let Ok(cache) = self.wintun_cache.lock() {
+            if let Some(entry) = cache.as_ref() {
+                if entry.path == path && entry.len == len && entry.modified == modified {
+                    return entry.ready;
+                }
+            }
+        }
+        let ready = platform::wintun_matches(&path);
+        if let Ok(mut cache) = self.wintun_cache.lock() {
+            *cache = Some(WintunCacheEntry {
+                path,
+                len,
+                modified,
+                ready,
+            });
+        }
+        ready
     }
 
     pub async fn activate(&self, app: &AppHandle, id: &str) -> Result<()> {
@@ -639,6 +682,9 @@ impl AppState {
             return Ok(status);
         }
         self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
+        self.core
+            .set_engine_mode(snapshot.desktop_settings.core_engine_mode)
+            .await;
         self.schedule_notify.notify_waiters();
         let status = self
             .core
@@ -703,6 +749,8 @@ impl AppState {
         {
             let needs_reload = before.desktop_settings.core_path
                 != proposal.desktop_settings.core_path
+                || before.desktop_settings.core_engine_mode
+                    != proposal.desktop_settings.core_engine_mode
                 || config_builder::build(&before, 0, "").ok().as_ref()
                     != Some(&config_builder::build(&proposal, 0, "")?);
             if needs_reload {
@@ -718,10 +766,7 @@ impl AppState {
                 set_autostart(app, previous_autostart, next_autostart).await?;
             }
             let resume_core = runtime_changed.then_some(true);
-            let saved = self.database.mutate_with_resume_core(resume_core, |data| {
-                *data = proposal;
-                Ok(())
-            });
+            let saved = self.database.commit_snapshot(proposal, resume_core, false);
             if saved.is_err() && autostart_changed {
                 if let Err(error) = set_autostart(app, next_autostart, previous_autostart).await {
                     self.core.log("error", error.to_string());
@@ -741,6 +786,9 @@ impl AppState {
             }
         };
         self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
+        self.core
+            .set_engine_mode(snapshot.desktop_settings.core_engine_mode)
+            .await;
         self.schedule_notify.notify_waiters();
         let status = self
             .core

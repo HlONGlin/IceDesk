@@ -1,18 +1,11 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { groupNames, groupsInOrder } from '../../lib/profiles';
+import { groupNames } from '../../lib/profiles';
 import { desktop } from '../../lib/tauri';
 import { useWorkspace, type PendingImport } from '../../stores/workspace';
 import type { ServerStore } from '../../types/models';
 import { FormModal, SelectField, ToggleField } from './fields';
-
-export function GroupPicker({ store, value, onChange, required = false }: { store: ServerStore; value: string; onChange: (id: string) => void; required?: boolean }) {
-  const { t } = useTranslation();
-  return <SelectField label={t('targetGroup')} value={value} onChange={onChange} options={[
-    ...(required ? [['', t('chooseGroup')], ['@local', t('local')]] as const : [['', t('local')]] as const),
-    ...groupsInOrder(store).map(group => [group.id, group.name] as const),
-  ]} />;
-}
+import { GroupPicker } from './GroupPicker';
 
 export default function ImportConfirmModal({ preview, store }: { preview: PendingImport; store: ServerStore }) {
   const { t } = useTranslation();

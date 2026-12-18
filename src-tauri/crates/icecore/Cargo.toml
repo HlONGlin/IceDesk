@@ -1,0 +1,104 @@
+[package]
+name = "icecore"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust modular proxy data-plane kernel for IceDesk"
+
+[features]
+default = ["full"]
+full = [
+  "proto-core",
+  "proto-quic",
+  "proto-vpn",
+  "proto-legacy",
+  "proto-ext",
+  "mux-smux",
+  "tun",
+  "dns-doq",
+]
+# Protocol family presets (mix-and-match plug-and-play)
+proto-core = [
+  "proto-vless",
+  "proto-vmess",
+  "proto-trojan",
+  "proto-shadowsocks",
+  "proto-http",
+  "proto-socks",
+]
+proto-quic = [
+  "proto-hysteria",
+  "proto-hysteria2",
+  "proto-tuic",
+  "proto-masque",
+]
+proto-vpn = ["proto-wireguard", "proto-ssh"]
+proto-legacy = ["proto-ssr", "proto-snell"]
+proto-ext = ["proto-anytls", "proto-mieru", "proto-sudoku", "proto-shadowtls"]
+
+# Individual pluggable protocol & subsystem features
+proto-vless = []
+proto-vmess = []
+proto-trojan = []
+proto-shadowsocks = []
+proto-http = []
+proto-socks = []
+proto-hysteria = ["dep:quinn"]
+proto-hysteria2 = ["dep:quinn"]
+proto-tuic = ["dep:quinn"]
+proto-masque = ["dep:quinn", "dep:smoltcp"]
+proto-wireguard = ["dep:boringtun", "dep:smoltcp"]
+proto-ssh = []
+proto-ssr = []
+proto-snell = []
+proto-anytls = []
+proto-mieru = []
+proto-sudoku = []
+proto-shadowtls = []
+mux-smux = []
+tun = ["dep:smoltcp"]
+dns-doq = ["dep:quinn"]
+
+[dependencies]
+aes-gcm = "0.10"
+arc-swap = "1"
+base64 = "0.22"
+blake2 = "0.10"
+blake3 = "1"
+boringtun = { version = "0.6", optional = true }
+brotli-decompressor = "6"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+futures-util = "0.3"
+h2 = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+md-5 = "0.10"
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rand = "0.9"
+regex-lite = "0.1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+smoltcp = { version = "0.14", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-tungstenite = { version = "0.28", default-features = false }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading"] }

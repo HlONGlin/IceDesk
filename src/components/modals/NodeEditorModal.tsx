@@ -6,7 +6,7 @@ import { attempt, useWorkspace, type Modal } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
 import type { DesktopSettings, Protocol, ProxyComposition, ServerProfile } from '../../types/models';
 import { Button } from '../ui';
-import { GroupPicker } from './ImportConfirmModal';
+import { GroupPicker } from './GroupPicker';
 import { Members } from './Members';
 import { FormModal, NumberField, SelectField, Tabs, TextArea, TextField, ToggleField, YamlField, balanceChoices, lines, literals } from './fields';
 

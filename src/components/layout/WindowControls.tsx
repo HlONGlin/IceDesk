@@ -14,10 +14,15 @@ export default function WindowControls() {
     const win = getCurrentWindow();
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const sync = () => void win.isMaximized().then(value => { if (!disposed) setMaximized(value); }).catch(() => {});
+    const onResize = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; sync(); }, 120);
+    };
     sync();
-    void win.onResized(sync).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
-    return () => { disposed = true; unlisten?.(); };
+    void win.onResized(onResize).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
+    return () => { disposed = true; clearTimeout(timer); unlisten?.(); };
   }, []);
   if (!customTitleBar) return null;
   const win = getCurrentWindow();

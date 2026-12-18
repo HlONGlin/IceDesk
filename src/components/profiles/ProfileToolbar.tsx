@@ -16,7 +16,7 @@ export default memo(function ProfileToolbar({ store, columns, onFit }: { store: 
   const sort = useWorkspace(state => state.sort);
   const selected = useWorkspace(state => state.selected);
   const group = useWorkspace(state => state.group);
-  const testBusy = useWorkspace(state => state.testBusy || Boolean(state.test && !state.test.done));
+  const testCancelling = useWorkspace(state => state.testCancelling);
   const sortMeasurements = useWorkspace(state => state.sort === 'LATENCY' ? state.testMeasurements : undefined);
   const coreReady = useWorkspace(state => state.runtime?.coreReady);
   const visible = visibleProfileColumns(columns);
@@ -25,7 +25,7 @@ export default memo(function ProfileToolbar({ store, columns, onFit }: { store: 
     const inView = new Set(ids);
     return selected.filter(id => inView.has(id));
   }, [ids, selected]);
-  const disabled = testBusy || !coreReady || !ids.length;
+  const disabled = testCancelling || !coreReady || !ids.length;
   return <div className="profile-toolbar"><label className="searchbox"><Search size={16} /><input type="search" aria-label={t('search')} value={search} placeholder={t('search')} onChange={event => useWorkspace.setState({ search: event.target.value })} onKeyDown={event => { if (event.key === 'Escape') { useWorkspace.setState({ search: '' }); event.currentTarget.blur(); } }} />{search && <IconButton label={t('clearSearch')} onClick={() => useWorkspace.setState({ search: '' })}><X size={13} /></IconButton>}</label>
     <div className="toolbar-actions"><IconButton label={t('fit')} onClick={onFit}><ChevronsLeftRight size={16} /></IconButton>
       <Menu className="compact-menu" icon={<Columns3 size={16} />} label={t('columns')} arrow={false} actions={() => columnIds.map(id => ({ label: (visible.includes(id) ? '✓ ' : '') + (id === 'row' ? '#' : t(id)), disabled: id === 'alias', run: () => void attempt(() => changeWorkspace({ visibleColumns: visible.includes(id) ? visible.filter(entry => entry !== id) : [...visible, id] })) }))} />

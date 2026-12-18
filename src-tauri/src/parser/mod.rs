@@ -1,5 +1,6 @@
 pub mod clash_yaml;
 pub mod deep_link;
+pub mod formats;
 mod mieru;
 pub mod qrcode;
 pub mod routing;
@@ -9,7 +10,7 @@ pub mod v2rayn;
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::{
     error::{Error, Result},
@@ -37,25 +38,88 @@ pub struct ImportPreview {
     pub subscription_name: Option<String>,
 }
 
-pub fn identity(node: &ServerProfile) -> String {
-    let mut raw = node.clash_config.clone();
-    if let Some(proxy) = raw.as_mut() {
-        proxy.remove("name");
+fn hash_str(h: &mut sha2::Sha256, s: &str) {
+    use sha2::Digest;
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_json_value(h: &mut sha2::Sha256, value: &serde_json::Value) {
+    use sha2::Digest;
+    match value {
+        serde_json::Value::Null => h.update([0u8]),
+        serde_json::Value::Bool(b) => h.update([1u8, u8::from(*b)]),
+        serde_json::Value::Number(n) => {
+            h.update([2u8]);
+            hash_str(h, &n.to_string());
+        }
+        serde_json::Value::String(s) => {
+            h.update([3u8]);
+            hash_str(h, s);
+        }
+        serde_json::Value::Array(items) => {
+            h.update([4u8]);
+            h.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_json_value(h, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            h.update([5u8]);
+            h.update((map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                hash_str(h, k);
+                hash_json_value(h, v);
+            }
+        }
     }
-    json!([
-        node.protocol,
-        node.address.to_ascii_lowercase(),
-        node.port,
-        node.uuid,
-        node.password,
-        node.security,
-        node.username,
-        node.protocol_options,
-        raw,
-        node.composition,
-        node.custom_raw_yaml
-    ])
-    .to_string()
+}
+
+pub fn identity(node: &ServerProfile) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    if let Ok(proto) = serde_json::to_string(&node.protocol) {
+        hash_str(&mut h, &proto);
+    }
+    hash_str(&mut h, &node.address.to_ascii_lowercase());
+    h.update(node.port.to_le_bytes());
+    hash_str(&mut h, &node.uuid);
+    hash_str(&mut h, &node.password);
+    hash_str(&mut h, &node.security);
+    hash_str(&mut h, &node.username);
+    h.update((node.protocol_options.len() as u64).to_le_bytes());
+    for (k, v) in &node.protocol_options {
+        hash_str(&mut h, k);
+        hash_str(&mut h, v);
+    }
+    if let Some(map) = &node.clash_config {
+        h.update([1u8]);
+        let count = map.keys().filter(|k| k.as_str() != "name").count();
+        h.update((count as u64).to_le_bytes());
+        for (k, v) in map {
+            if k != "name" {
+                hash_str(&mut h, k);
+                hash_json_value(&mut h, v);
+            }
+        }
+    } else {
+        h.update([0u8]);
+    }
+    if let Some(comp) = &node.composition {
+        h.update([1u8]);
+        if let Ok(json) = serde_json::to_string(comp) {
+            hash_str(&mut h, &json);
+        }
+    } else {
+        h.update([0u8]);
+    }
+    if let Some(raw) = &node.custom_raw_yaml {
+        h.update([1u8]);
+        hash_str(&mut h, raw);
+    } else {
+        h.update([0u8]);
+    }
+    format!("{:x}", h.finalize())
 }
 
 pub fn parse_text(input: &str) -> Result<ParsedNodes> {
@@ -111,6 +175,9 @@ fn link_list(text: &str) -> ParsedNodes {
 fn parse_document(text: &str) -> Result<ParsedNodes> {
     if text.starts_with('{') {
         let object: Value = serde_json::from_str(text)?;
+        if let Some(parsed) = formats::parse_json_outbounds(&object) {
+            return Ok(parsed);
+        }
         if let Some(servers) = object.get("servers").and_then(Value::as_array) {
             let mut nodes = Vec::new();
             let mut invalid = 0;
@@ -153,6 +220,12 @@ fn parse_document(text: &str) -> Result<ParsedNodes> {
                 custom_yaml: None,
             });
         }
+    }
+    if let Some(parsed) = formats::parse_wireguard_conf(text) {
+        return Ok(parsed);
+    }
+    if let Some(parsed) = formats::parse_surge_or_qx(text)? {
+        return Ok(parsed);
     }
     let (nodes, invalid, custom) = clash_yaml::parse(text)?;
     Ok(ParsedNodes {

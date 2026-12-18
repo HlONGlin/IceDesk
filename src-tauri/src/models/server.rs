@@ -32,6 +32,14 @@ pub enum Protocol {
     Anytls,
     #[serde(rename = "SUDOKU")]
     Sudoku,
+    #[serde(rename = "SHADOWTLS")]
+    Shadowtls,
+    #[serde(rename = "SNELL")]
+    Snell,
+    #[serde(rename = "SSH")]
+    Ssh,
+    #[serde(rename = "MASQUE")]
+    Masque,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]

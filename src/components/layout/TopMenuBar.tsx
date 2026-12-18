@@ -24,6 +24,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   const release = useWorkspace(state => state.release);
   const coreOperation = useWorkspace(state => state.coreOperation);
   const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
+  const missingExternalCore = data.desktopSettings.coreEngineMode === 'MIHOMO' && !runtime.coreReady;
   const set = useWorkspace.getState();
   const open = (name: ModalName, tab?: string) => () => set.open({ name, tab });
   const run = (operation: () => Promise<unknown>) => () => { void attempt(operation); };
@@ -63,7 +64,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
         <Menu label={t('settings')} actions={settings} />
         <Menu label={t('help')} actions={help} />
         <span className="nav-rule" aria-hidden="true" />
-        <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || !runtime.coreReady} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>
+        <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || missingExternalCore} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>
       </nav>
       <div className="header-drag" data-tauri-drag-region />
       <div className="header-tools">
@@ -87,12 +88,13 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
       </div>
       <WindowControls />
     </header>
-    {!runtime.coreReady && <div className="core-banner" role="status"><span className="banner-icon"><Terminal size={16} /></span><strong>{t('mihomoMissing')}</strong><div><Button variant="primary" onClick={run(async () => set.setSnapshot(await desktop.installCore()))}><Upload size={14} />{t('downloadCore')}</Button><Button variant="ghost" onClick={run(chooseCore)}>{t('chooseCore')}</Button></div></div>}
+    {missingExternalCore && <div className="core-banner" role="status"><span className="banner-icon"><Terminal size={16} /></span><strong>{t('mihomoMissing')}</strong><div><Button variant="primary" onClick={run(async () => set.setSnapshot(await desktop.installCore()))}><Upload size={14} />{t('downloadCore')}</Button><Button variant="ghost" onClick={run(chooseCore)}>{t('chooseCore')}</Button></div></div>}
   </>;
 }, (prev, next) =>
   prev.data.appSettings.theme === next.data.appSettings.theme
   && prev.data.appSettings.nightMode === next.data.appSettings.nightMode
   && prev.data.desktopSettings.layoutMode === next.data.desktopSettings.layoutMode
+  && prev.data.desktopSettings.coreEngineMode === next.data.desktopSettings.coreEngineMode
   && prev.data.store.selectedId === next.data.store.selectedId
   && prev.data.store.subscriptions === next.data.store.subscriptions
   && prev.data.runtimeStatus === next.data.runtimeStatus

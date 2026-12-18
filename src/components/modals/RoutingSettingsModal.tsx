@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, Ellipsis, GripVertical, Plus, Search, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import { routeName } from '../../i18n';
@@ -35,6 +35,15 @@ function RuleDetails({ rule, index, name, onChange, targets }: { rule: RoutingRu
   const actionChoices = actions.map(([key, title]) => [key, t(title)] as const);
   const target = rule.outboundTargetId ?? '';
   const matchField = (key: typeof alternatives[number], placeholder: string) => <TextArea key={key} label={t(key)} rows={2} value={(rule[key] ?? []).join('\n')} onChange={value => onChange({ [key]: value.split('\n') })} placeholder={placeholder} />;
+  const activeConditionCount = [
+    rule.domains.some(v => v.trim()),
+    rule.ips.some(v => v.trim()),
+    (rule.processNames ?? []).some(v => v.trim()),
+    rule.source.some(v => v.trim()),
+    Boolean(rule.port.trim()),
+    Boolean(rule.sourcePort.trim()),
+    Boolean(rule.network),
+  ].filter(Boolean).length;
 
   return <div className="routing-detail-scroll">
     <div className="routing-detail-heading"><h3 title={label}>{index + 1}. {label}</h3><ToggleField label={t('enabled')} checked={rule.enabled} onChange={enabled => onChange({ enabled })} /></div>
@@ -45,6 +54,7 @@ function RuleDetails({ rule, index, name, onChange, targets }: { rule: RoutingRu
     </div>
     <div className="routing-detail-fields field-grid">
       <header className="full"><h4>{t('matchConditions')}</h4><p className="muted">{t('matchConditionsHint')}</p></header>
+      {activeConditionCount >= 2 && <div className="full" role="note" style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', color: 'var(--text-primary)', fontSize: 12, lineHeight: 1.5 }}>{t('multiConditionAndWarning')}</div>}
       {matchField('domains', 'example.com\ngeosite:cn')}
       {matchField('ips', '192.0.2.0/24\ngeoip:cn')}
       <details className="routing-advanced full" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
@@ -92,20 +102,21 @@ export default function RoutingSettingsModal({ data, onClose }: { data: Bootstra
   const provider = remote.find(item => item.id === remoteId);
   const actionChoices = actions.map(([key, label]) => [key, t(label)] as const);
   const targets = useTargetCatalog(data.store, 'routing');
-  const ruleName = (item: RoutingRule) => {
+  const ruleName = useCallback((item: RoutingRule) => {
     const stock = profile?.isBuiltin && stockRuleNames[item.id];
     return stock && stock[0] === item.name ? t(stock[1]) : item.name;
-  };
-  const ruleAction = (item: RoutingRule) => {
+  }, [profile?.isBuiltin, t]);
+  const ruleAction = useCallback((item: RoutingRule) => {
     if (!item.outboundTargetId) return t(actions.find(([key]) => key === item.action)?.[1] ?? 'proxy');
     const target = targets.entries.get(item.outboundTargetId);
     return target ? t(target.id.startsWith('group:') ? 'group' : 'node') + ' · ' + target.name : t('missingOutbound');
-  };
-  const term = query.trim().toLocaleLowerCase();
-  const filtered = (profile?.rules ?? []).map((item, index) => ({ item, index })).filter(({ item }) => !term || [
+  }, [t, targets.entries]);
+  const deferredQuery = useDeferredValue(query);
+  const term = deferredQuery.trim().toLocaleLowerCase();
+  const filtered = useMemo(() => (profile?.rules ?? []).map((item, index) => ({ item, index })).filter(({ item }) => !term || [
     ruleName(item) || t('unnamedRule'), item.name, ruleAction(item), item.action,
     ...alternatives.flatMap(field => item[field] ?? []), item.port, item.sourcePort, item.network, ...item.protocols,
-  ].some(value => value.toLocaleLowerCase().includes(term)));
+  ].some(value => value.toLocaleLowerCase().includes(term))), [profile?.rules, term, ruleName, ruleAction, t]);
   const edit = (change: Partial<RoutingProfile>) => setProfiles(old => old.map(item => item.id === profile?.id ? { ...item, ...change } : item));
   const changeRule = (id: string, change: Partial<RoutingRule>) => edit({ rules: (profile?.rules ?? []).map(item => item.id === id ? { ...item, ...change } : item) });
   const editRemote = (change: Partial<RemoteRoutingRuleSet>) => setRemote(old => old.map(item => item.id === remoteId ? { ...item, ...change } : item));

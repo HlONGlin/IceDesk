@@ -232,6 +232,9 @@
   padding: 8px 10px 10px;
   overflow: auto;
 }
+.proxy-list.proxy-list-virtual {
+  display: block;
+}
 .button.proxy-node {
   position: relative;
   min-height: 54px;
@@ -273,37 +276,47 @@
 }
 .inspector-scroll { flex: 1; min-height: 0; overflow: auto; scroll-padding-top: 32px; border-top: 1px solid var(--ice-line); }
 .inspector-table {
-  min-width: 100%;
-  table-layout: fixed;
-  border-collapse: separate;
-  border-spacing: 0;
   font-size: var(--ice-tiny);
   font-variant-numeric: tabular-nums;
   text-align: left;
   white-space: nowrap;
 }
-.inspector-table th, .inspector-table td {
+.connection-grid {
+  display: grid;
+  grid-template-columns: var(--connection-columns);
   height: 32px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 0 9px;
-  border-bottom: 1px solid var(--ice-border-subtle);
 }
-.inspector-table .connection-spacer td { padding: 0; border: 0; }
-.inspector-table th {
+.connection-head {
   position: sticky;
   top: 0;
   z-index: 1;
   background: var(--ice-surface);
   color: var(--ice-text-secondary);
   font-weight: 500;
-  border-bottom-color: var(--ice-line);
 }
-.inspector-table td button {
-  display: block;
+.connection-virtual {
+  position: relative;
+  contain: content;
+}
+.connection-row {
+  position: absolute;
+  inset: 0 0 auto;
+  contain: layout style paint;
+}
+.connection-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 9px;
+  line-height: 31px;
+  border-bottom: 1px solid var(--ice-border-subtle);
+}
+.connection-head .connection-cell { border-bottom-color: var(--ice-line); }
+.connection-cell button {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  vertical-align: top;
+  line-height: inherit;
   color: var(--ice-text-primary);
   font-weight: 500;
   font-family: var(--ice-mono);
@@ -311,10 +324,10 @@
   background: transparent;
   padding: 0;
   text-align: left;
+  white-space: inherit;
 }
-.inspector-table tbody tr { transition: background 80ms ease; }
-.inspector-table tbody tr:hover { background: var(--ice-surface-hover); }
-.inspector-table tbody tr[aria-selected="true"] { background: var(--ice-primary-soft); }
+.connection-row:hover { background: var(--ice-surface-hover); }
+.connection-row[data-selected="true"] { background: var(--ice-primary-soft); }
 
 .connection-detail {
   max-height: 30%;
@@ -334,7 +347,6 @@
   z-index: 19;
   inset: 0;
   background: var(--ice-overlay);
-  backdrop-filter: blur(4px);
   animation: ice-fade var(--ice-duration-fast) var(--ice-ease) both;
 }
 .modal-content {
@@ -845,9 +857,6 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
 .asset-dot.is-missing { background: var(--ice-warning); }
 .asset-meta-cell { font: 400 var(--ice-tiny) var(--ice-mono); color: var(--ice-text-secondary); font-variant-numeric: tabular-nums; }
 
-@keyframes ice-spin {
-  to { transform: rotate(360deg); }
-}
 @keyframes ice-progress-slide {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(300%); }

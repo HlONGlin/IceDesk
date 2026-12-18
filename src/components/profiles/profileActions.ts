@@ -8,11 +8,63 @@ import type { MenuAction } from '../ui';
 
 export const testLabels: Record<TestKind, string> = { tcp: 'tcp', delay: 'realDelay', udp: 'udpTest', download: 'downloadTest', combined: 'combinedTest', exitIp: 'ipLookup' };
 
+let activeRunCount = 0;
+let optimisticSeq = 0;
+
 export async function runTest(type: TestKind, ids: string[]) {
   const state = useWorkspace.getState();
-  const first = ids[0];
-  if (!first || state.testBusy || (state.test && !state.test.done)) return;
-  useWorkspace.setState({ testBusy: true });
+  if (state.testCancelling) return;
+  const optimisticColumns: ('latency' | 'udpLatency' | 'speed' | 'exitIp')[] =
+    type === 'udp' ? ['udpLatency'] : type === 'exitIp' ? ['exitIp'] : ['latency'];
+  if (type === 'download' || type === 'combined') optimisticColumns.push('speed');
+  const primaryCol = optimisticColumns[0]!;
+  // Filter out only nodes that are already actively running this exact metric, allowing additive concurrent tests.
+  const targetIds = (type === 'exitIp' ? ids.slice(0, 1) : ids).filter(
+    id => state.testCells[id]?.[primaryCol]?.outcome !== 'running',
+  );
+  const first = targetIds[0];
+  if (!first) return;
+  const optimisticKey = `optimistic:${++optimisticSeq}`;
+  activeRunCount += 1;
+  useWorkspace.setState(current => {
+    const nextCells = { ...current.testCells };
+    for (const id of targetIds) {
+      const row = { ...nextCells[id] };
+      for (const column of optimisticColumns) row[column] = { outcome: 'running' };
+      nextCells[id] = row;
+    }
+    const nextActive = {
+      ...current.activeTests,
+      [optimisticKey]: {
+        operation: type,
+        completed: 0,
+        total: targetIds.length,
+        targetIds,
+        columns: optimisticColumns,
+      },
+    };
+    const values = Object.values(nextActive);
+    return {
+      testBusy: true,
+      testCells: nextCells,
+      activeTests: nextActive,
+      test: {
+        taskId: optimisticKey,
+        operation: type,
+        kind: type,
+        completed: values.reduce((sum, item) => sum + item.completed, 0),
+        total: values.reduce((sum, item) => sum + item.total, 0),
+        serverId: '',
+        latencyMs: null,
+        speedMbps: null,
+        exitIpInfo: null,
+        outcome: 'running',
+        targetIds,
+        done: false,
+        cancelled: false,
+      },
+    };
+  });
   const actions = { tcp: desktop.tcping, delay: desktop.delay, udp: desktop.udp, download: desktop.speed, combined: desktop.combined };
   try {
     await changeStore(async () => {
@@ -23,16 +75,42 @@ export async function runTest(type: TestKind, ids: string[]) {
       if (columns.includes('latency') && useWorkspace.getState().data?.appSettings.showNodeLatency === false) {
         await changeAppearance({ showNodeLatency: true });
       }
-      return type === 'exitIp' ? desktop.exitIp(first) : actions[type](ids);
+      return type === 'exitIp' ? desktop.exitIp(first) : actions[type](targetIds);
     });
   } finally {
-    useWorkspace.setState({ testBusy: false, testCancelling: false });
+    activeRunCount = Math.max(0, activeRunCount - 1);
+    useWorkspace.setState(current => {
+      const nextActive = { ...current.activeTests };
+      const orphaned = nextActive[optimisticKey];
+      delete nextActive[optimisticKey];
+      const stillRunning = Object.keys(nextActive).length > 0;
+      const nextCells = { ...current.testCells };
+      if (orphaned) {
+        for (const id of orphaned.targetIds) {
+          const row = nextCells[id];
+          if (!row) continue;
+          const kept = Object.fromEntries(
+            Object.entries(row).filter(([col, val]) => val.outcome !== 'running' || !orphaned.columns.includes(col as typeof optimisticColumns[number])),
+          );
+          if (Object.keys(kept).length) nextCells[id] = kept;
+          else delete nextCells[id];
+        }
+      }
+      return {
+        testBusy: activeRunCount > 0 || stillRunning,
+        testCancelling: stillRunning ? current.testCancelling : false,
+        activeTests: nextActive,
+        testCells: nextCells,
+        ...(!stillRunning && current.test?.taskId.startsWith('optimistic:') ? { test: undefined } : {}),
+      };
+    });
   }
 }
 
 export async function cancelTest() {
   const state = useWorkspace.getState();
-  if (!state.test || state.test.done || state.testCancelling) return;
+  const running = Object.keys(state.activeTests).length > 0 || Boolean(state.test && !state.test.done);
+  if (!running || state.testCancelling) return;
   useWorkspace.setState({ testCancelling: true });
   await attempt(desktop.cancelTests, false);
 }
@@ -66,7 +144,6 @@ export async function activateProfile(id?: string) {
 
 export function testActions(t: TFunction, selected: string[], all: string[]): MenuAction[] {
   const state = useWorkspace.getState();
-  const busy = state.testBusy || Boolean(state.test && !state.test.done);
   const entries: [TestKind, string?, string?][] = [
     ['tcp', 'Ctrl+O'], ['delay', 'Ctrl+R'], ['udp'], ['download', 'Ctrl+T'],
     ['combined', 'Ctrl+E', 'testAllCombined'], ['exitIp'],
@@ -75,7 +152,7 @@ export function testActions(t: TFunction, selected: string[], all: string[]): Me
     const ids = kind === 'combined' ? all : selected;
     return {
       label: t(label ?? testLabels[kind]), shortcut,
-      disabled: busy || !ids.length || (kind !== 'tcp' && !state.runtime?.coreReady),
+      disabled: state.testCancelling || !ids.length || (kind !== 'tcp' && !state.runtime?.coreReady),
       run: () => void runTest(kind, ids),
     };
   });

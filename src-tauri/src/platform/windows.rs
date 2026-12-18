@@ -5,7 +5,10 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -17,17 +20,17 @@ use windows_sys::Win32::{
     },
     NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GetIfEntry2, GetIpForwardTable2, IF_TYPE_PROP_VIRTUAL,
-            IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-            MIB_IPFORWARD_TABLE2,
+            CancelMibChangeNotify2, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
+            GetIpInterfaceEntry, GetUnicastIpAddressTable, NotifyIpInterfaceChange,
+            NotifyRouteChange2, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+            MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+            MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_TABLE,
         },
         Ndis::IfOperStatusUp,
     },
     Networking::{
-        WinInet::{
-            InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
-        },
-        WinSock::{AF_INET, AF_INET6},
+        WinInet::{InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED},
+        WinSock::{AF_INET, AF_INET6, AF_UNSPEC},
     },
     Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
     System::{
@@ -36,8 +39,7 @@ use windows_sys::Win32::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
             QueryFullProcessImageNameW, SetProcessInformation, WaitForSingleObject,
             PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE,
+            PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
     },
     UI::{
@@ -627,6 +629,11 @@ pub fn set_webview_background(window: &tauri::WebviewWindow, background: bool) {
 }
 
 pub fn set_process_eco_qos(enabled: bool) {
+    static STATE: Mutex<Option<bool>> = Mutex::new(None);
+    let mut cached = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if *cached == Some(enabled) {
+        return;
+    }
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -636,13 +643,156 @@ pub fn set_process_eco_qos(enabled: bool) {
             0
         },
     };
-    unsafe {
-        let _ = SetProcessInformation(
+    let ok = unsafe {
+        SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
             std::mem::size_of_val(&state) as u32,
-        );
+        ) != 0
+    };
+    if ok {
+        *cached = Some(enabled);
+    }
+}
+
+struct NetworkCallbackState {
+    notify: Arc<tokio::sync::Notify>,
+    active: AtomicBool,
+    in_flight: AtomicUsize,
+    drain_lock: Mutex<()>,
+    drain_cond: Condvar,
+}
+
+impl NetworkCallbackState {
+    fn fire(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self.active.load(Ordering::Acquire) {
+            self.notify.notify_one();
+        }
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.active.load(Ordering::Acquire)
+        {
+            let _guard = self
+                .drain_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.drain_cond.notify_all();
+        }
+    }
+}
+
+pub struct NetworkChangeWatcher {
+    route_handle: HANDLE,
+    iface_handle: HANDLE,
+    context: *const NetworkCallbackState,
+}
+
+// SAFETY: Handles and context pointer are owned exclusively by NetworkChangeWatcher.
+// Drop marks `active = false`, checks both CancelMibChangeNotify2 return codes,
+// waits for `in_flight == 0`, and only frees the Arc when both cancellations succeed.
+unsafe impl Send for NetworkChangeWatcher {}
+unsafe impl Sync for NetworkChangeWatcher {}
+
+unsafe extern "system" fn on_route_change(
+    context: *const std::ffi::c_void,
+    _row: *const MIB_IPFORWARD_ROW2,
+    _notification: MIB_NOTIFICATION_TYPE,
+) {
+    if !context.is_null() {
+        let state = &*(context as *const NetworkCallbackState);
+        state.fire();
+    }
+}
+
+unsafe extern "system" fn on_iface_change(
+    context: *const std::ffi::c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    _notification: MIB_NOTIFICATION_TYPE,
+) {
+    if !context.is_null() {
+        let state = &*(context as *const NetworkCallbackState);
+        state.fire();
+    }
+}
+
+pub fn watch_network_changes(notify: Arc<tokio::sync::Notify>) -> Option<NetworkChangeWatcher> {
+    let state = Arc::new(NetworkCallbackState {
+        notify,
+        active: AtomicBool::new(true),
+        in_flight: AtomicUsize::new(0),
+        drain_lock: Mutex::new(()),
+        drain_cond: Condvar::new(),
+    });
+    let context = Arc::into_raw(state);
+    let mut route_handle: HANDLE = std::ptr::null_mut();
+    let mut iface_handle: HANDLE = std::ptr::null_mut();
+    let route_ok = unsafe {
+        NotifyRouteChange2(
+            AF_UNSPEC,
+            Some(on_route_change),
+            context.cast(),
+            false,
+            &mut route_handle,
+        ) == NO_ERROR
+    };
+    let iface_ok = unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(on_iface_change),
+            context.cast(),
+            false,
+            &mut iface_handle,
+        ) == NO_ERROR
+    };
+    if !route_ok && !iface_ok {
+        unsafe { drop(Arc::from_raw(context)) };
+        return None;
+    }
+    Some(NetworkChangeWatcher {
+        route_handle: if route_ok {
+            route_handle
+        } else {
+            std::ptr::null_mut()
+        },
+        iface_handle: if iface_ok {
+            iface_handle
+        } else {
+            std::ptr::null_mut()
+        },
+        context,
+    })
+}
+
+impl Drop for NetworkChangeWatcher {
+    fn drop(&mut self) {
+        // SAFETY: `self.context` was created via `Arc::into_raw` and remains valid until freed below.
+        let state = unsafe { &*self.context };
+        state.active.store(false, Ordering::Release);
+        let route_cancelled = self.route_handle.is_null()
+            || unsafe { CancelMibChangeNotify2(self.route_handle) } == NO_ERROR;
+        let iface_cancelled = self.iface_handle.is_null()
+            || unsafe { CancelMibChangeNotify2(self.iface_handle) } == NO_ERROR;
+        if route_cancelled && iface_cancelled {
+            let mut guard = state
+                .drain_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            while state.in_flight.load(Ordering::Acquire) != 0 {
+                guard = state
+                    .drain_cond
+                    .wait(guard)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            drop(guard);
+            // Both OS registrations succeeded in cancelling and all in-flight callbacks drained.
+            unsafe { drop(Arc::from_raw(self.context)) };
+        }
+        // If OS cancellation failed, intentionally leak `NetworkCallbackState` (~64 B) rather
+        // than ever risking a use-after-free on a still-registered Windows callback.
     }
 }
 
@@ -768,7 +918,7 @@ fn is_virtual_tunnel_adapter(if_type: u32, alias: &str, description: &str) -> bo
     .any(|keyword| combined.contains(keyword))
 }
 
-fn best_physical_default_interface(family: u16) -> Option<String> {
+fn best_physical_default_interface(family: u16) -> Option<(u32, String)> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let status = unsafe { GetIpForwardTable2(family, &mut table) };
     if status != NO_ERROR || table.is_null() {
@@ -787,7 +937,7 @@ fn best_physical_default_interface(family: u16) -> Option<String> {
     let rows: &[MIB_IPFORWARD_ROW2] =
         unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
 
-    let mut best: Option<(u32, String)> = None;
+    let mut best: Option<(u32, u32, String)> = None;
     for row in rows {
         if row.DestinationPrefix.PrefixLength != 0 {
             continue;
@@ -797,35 +947,90 @@ fn best_physical_default_interface(family: u16) -> Option<String> {
         if unsafe { GetIfEntry2(&mut if_row) } != NO_ERROR {
             continue;
         }
-        if if_row.OperStatus != IfOperStatusUp {
+        if if_row.OperStatus != IfOperStatusUp || if_row.InterfaceIndex == 0 {
             continue;
         }
         let alias = wide_cstr(&if_row.Alias);
         let description = wide_cstr(&if_row.Description);
-        if alias.trim().is_empty()
-            || is_virtual_tunnel_adapter(if_row.Type, &alias, &description)
-        {
+        if alias.trim().is_empty() || is_virtual_tunnel_adapter(if_row.Type, &alias, &description) {
             continue;
         }
-        let score = row.Metric;
+        let mut ip_interface = MIB_IPINTERFACE_ROW {
+            Family: family,
+            InterfaceLuid: row.InterfaceLuid,
+            ..Default::default()
+        };
+        if unsafe { GetIpInterfaceEntry(&mut ip_interface) } != NO_ERROR {
+            continue;
+        }
+        let score = row.Metric.saturating_add(ip_interface.Metric);
         if best
             .as_ref()
-            .is_none_or(|(best_score, _)| score < *best_score)
+            .is_none_or(|(best_score, _, _)| score < *best_score)
         {
-            best = Some((score, alias));
+            best = Some((score, if_row.InterfaceIndex, alias));
         }
     }
-    best.map(|(_, alias)| alias)
+    best.map(|(_, index, alias)| (index, alias))
+}
+
+fn physical_default_interface() -> Option<(u32, String)> {
+    best_physical_default_interface(AF_INET).or_else(|| best_physical_default_interface(AF_INET6))
 }
 
 pub fn direct_outbound_interface() -> Option<String> {
-    best_physical_default_interface(AF_INET)
-        .or_else(|| best_physical_default_interface(AF_INET6))
+    physical_default_interface().map(|(_, alias)| alias)
+}
+
+pub fn direct_outbound_interface_index() -> Option<u32> {
+    physical_default_interface().map(|(index, _)| index)
+}
+
+pub fn direct_outbound_network_fingerprint() -> Option<(u32, Vec<std::net::IpAddr>)> {
+    let index = direct_outbound_interface_index()?;
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    let mut ips = Vec::new();
+    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } == NO_ERROR && !table.is_null() {
+        let count = unsafe { (*table).NumEntries as usize };
+        let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+        for row in rows {
+            if row.InterfaceIndex != index {
+                continue;
+            }
+            let family = unsafe { row.Address.si_family };
+            let ip = if family == AF_INET {
+                let raw = unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+                let v4 = std::net::Ipv4Addr::from(raw);
+                (!v4.is_link_local() && !v4.is_loopback()).then_some(std::net::IpAddr::V4(v4))
+            } else if family == AF_INET6 {
+                let raw = unsafe { row.Address.Ipv6.sin6_addr.u.Byte };
+                let v6 = std::net::Ipv6Addr::from(raw);
+                (!v6.is_unicast_link_local() && !v6.is_loopback())
+                    .then_some(std::net::IpAddr::V6(v6))
+            } else {
+                None
+            };
+            if let Some(ip) = ip {
+                ips.push(ip);
+            }
+        }
+        unsafe { FreeMibTable(table.cast()) };
+    }
+    ips.sort();
+    ips.dedup();
+    Some((index, ips))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_outbound_interface_index_can_be_probed_without_a_default_route() {
+        if let Some(index) = crate::platform::direct_outbound_interface_index() {
+            assert_ne!(index, 0);
+        }
+    }
 
     #[test]
     fn registry_snapshot_restores_exact_original_values() {
@@ -885,5 +1090,27 @@ mod tests {
             assert!(!iface.trim().is_empty());
             assert!(!is_virtual_tunnel_adapter(6, &iface, ""));
         }
+    }
+
+    #[test]
+    fn network_change_watcher_and_eco_qos_survive_repeated_lifecycle() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        for _ in 0..20 {
+            let watcher = watch_network_changes(notify.clone());
+            drop(watcher);
+        }
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                std::thread::spawn(move || {
+                    for step in 0..10 {
+                        set_process_eco_qos((idx + step) % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        set_process_eco_qos(false);
     }
 }

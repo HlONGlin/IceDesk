@@ -74,3 +74,20 @@ it('requests Windows elevation when the backend reports it is needed', async () 
   await useWorkspace.getState().modal?.confirm?.();
   expect(restart).toHaveBeenCalledExactlyOnceWith(true);
 });
+
+it.each([
+  ['IceCore 0.1.0 (Rust)', 'IceCore'],
+  ['v1.19.34', 'Mihomo'],
+])('shows the running engine for %s and opens its settings', (version, engine) => {
+  renderStatus({ ...running, coreVersion: version }, false, false);
+  const badge = screen.getByRole('button', { name: new RegExp(engine) });
+  expect(badge.textContent).toBe(engine);
+  expect(badge.title).toBe(version);
+  fireEvent.click(badge);
+  expect(useWorkspace.getState().modal).toEqual({ name: 'options', tab: 'resources' });
+});
+
+it('hides the engine badge while the core is stopped, even with a cached version', () => {
+  renderStatus({ ...stopped, coreVersion: 'IceCore 0.1.0 (Rust)' }, false, false);
+  expect(screen.queryByRole('button', { name: /IceCore/ })).toBeNull();
+});

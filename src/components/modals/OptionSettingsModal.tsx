@@ -5,13 +5,19 @@ import { nightModes } from '../../lib/theme';
 import { chooseCore } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
 import type { Bootstrap, GeoVersion } from '../../types/ipc';
-import type { AppSettings, DesktopSettings, NightMode } from '../../types/models';
+import type { AppSettings, CoreEngineMode, DesktopSettings, NightMode } from '../../types/models';
 import { Button, ThemeCards } from '../ui';
 import { FormModal, NumberField, SelectField, Tabs, TextArea, TextField, ToggleField, YamlField, literals, type Choice } from './fields';
 import { GeoList, UpdateProgressCard } from './AboutUpdateModal';
 
 const tabs = ['inbound', 'appearance', 'testingSettings', 'systemProxy', 'tunSettings', 'resources'];
 const autostartChoices = [['off', 'off'], ['standard', 'startOnBootStandard'], ['administrator', 'startOnBootAdmin']] as const;
+
+const engineChoices: readonly Choice<CoreEngineMode>[] = [
+  ['AUTO', 'coreEngineAuto'],
+  ['NATIVE', 'coreEngineNative'],
+  ['MIHOMO', 'coreEngineMihomo'],
+];
 
 function SettingsGroup({ title, children }: { title?: string; children: ReactNode }) {
   return <section className="option-group" aria-label={title}>
@@ -32,7 +38,8 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   const d = { ...data.desktopSettings, ...desk };
   const autostartMode = d.startOnBoot ? (d.startOnBootAsAdmin ? 'administrator' : 'standard') : 'off';
   const hadAdminAutostart = data.desktopSettings.startOnBoot && data.desktopSettings.startOnBootAsAdmin;
-  const runtime = useWorkspace(state => state.runtime);
+  const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
+  const nativeCore = runtime?.coreVersion?.startsWith('IceCore');
   const updateProgress = useWorkspace(state => state.updateProgress);
   const changeApp = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setApp(old => ({ ...old, [key]: value }));
   const changeDesk = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) => setDesk(old => ({ ...old, [key]: value }));
@@ -127,7 +134,8 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
         <div className="full inline-actions"><Button disabled={data.isAdmin || data.platform !== 'windows'} onClick={() => void attempt(() => desktop.restartElevated())}>{t('restartAdmin')}</Button></div>
       </SettingsGroup>}
       {tab === 'resources' && <SettingsGroup>
-        <p className="full"><strong>Mihomo</strong> {runtime?.coreVersion ?? t(runtime?.coreReady ? 'ready' : 'mihomoMissing')}<br /><span className="muted">{d.corePath || t('defaultCorePath')}</span></p>
+        <SelectField label={t('coreEngineMode')} value={d.coreEngineMode ?? 'AUTO'} options={localized(engineChoices)} onChange={value => changeDesk('coreEngineMode', value)} />
+        <p className="full"><strong>Mihomo</strong>{runtime?.running && !nativeCore && runtime.coreVersion && ' ' + runtime.coreVersion}{d.corePath && <><br /><span className="muted">{d.corePath}</span></>}</p>
         <div className="inline-actions full"><Button onClick={() => asset(chooseCore)} disabled={assetBusy}>{t('chooseCore')}</Button><Button onClick={() => asset(async () => useWorkspace.getState().setSnapshot(await desktop.installCore()))} disabled={assetBusy}>{t('downloadCore')}</Button><Button disabled={assetBusy} onClick={() => asset(() => desktop.updateGeo())}>{t('updateGeo')}</Button><Button disabled={assetBusy} onClick={() => asset()}>{t('geoStatus')}</Button></div>
         {updateProgress && updateProgress.target !== 'check' && <div className="full"><UpdateProgressCard progress={updateProgress} /></div>}
         {geo.length > 0 && <GeoList versions={geo} />}

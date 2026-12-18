@@ -1,7 +1,7 @@
 import type { GroupSort, LatencyKind, Protocol, ServerProfile, ServerStore } from '../types/models';
 
-export const protocols: Protocol[] = ['VMESS', 'VLESS', 'TROJAN', 'SHADOWSOCKS', 'HYSTERIA', 'HYSTERIA2', 'TUIC', 'WIREGUARD', 'SHADOWSOCKSR', 'HTTP', 'SOCKS', 'MIERU', 'ANYTLS', 'SUDOKU'];
-export const protocolLabels: Record<Protocol, string> = { VMESS: 'VMess', VLESS: 'VLESS', TROJAN: 'Trojan', SHADOWSOCKS: 'SS', HYSTERIA: 'Hysteria', HYSTERIA2: 'Hysteria2', TUIC: 'TUIC', WIREGUARD: 'WireGuard', SHADOWSOCKSR: 'SSR', HTTP: 'HTTP', SOCKS: 'SOCKS5', MIERU: 'Mieru', ANYTLS: 'AnyTLS', SUDOKU: 'Sudoku' };
+export const protocols: Protocol[] = ['VMESS', 'VLESS', 'TROJAN', 'SHADOWSOCKS', 'HYSTERIA', 'HYSTERIA2', 'TUIC', 'WIREGUARD', 'SHADOWSOCKSR', 'HTTP', 'SOCKS', 'MIERU', 'ANYTLS', 'SUDOKU', 'SHADOWTLS', 'SNELL', 'SSH', 'MASQUE'];
+export const protocolLabels: Record<Protocol, string> = { VMESS: 'VMess', VLESS: 'VLESS', TROJAN: 'Trojan', SHADOWSOCKS: 'SS', HYSTERIA: 'Hysteria', HYSTERIA2: 'Hysteria2', TUIC: 'TUIC', WIREGUARD: 'WireGuard', SHADOWSOCKSR: 'SSR', HTTP: 'HTTP', SOCKS: 'SOCKS5', MIERU: 'Mieru', ANYTLS: 'AnyTLS', SUDOKU: 'Sudoku', SHADOWTLS: 'ShadowTLS', SNELL: 'Snell', SSH: 'SSH', MASQUE: 'MASQUE' };
 
 export function groupsInOrder(store: Pick<ServerStore, 'localGroups' | 'subscriptions' | 'groupOrder'>) {
   const groups = [...store.localGroups.map(item => ({ ...item, subscription: false as const })), ...store.subscriptions.map(item => ({ ...item, subscription: true as const }))];

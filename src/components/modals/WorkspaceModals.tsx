@@ -1,20 +1,22 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
 import { useWorkspace } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
-import AboutUpdateModal from './AboutUpdateModal';
-import BackupRestoreModal from './BackupRestoreModal';
-import DnsSettingsModal from './DnsSettingsModal';
-import HotkeyModal from './HotkeyModal';
-import ImportConfirmModal, { GroupPicker } from './ImportConfirmModal';
-import NodeEditorModal from './NodeEditorModal';
-import OptionSettingsModal from './OptionSettingsModal';
-import RoutingSettingsModal from './RoutingSettingsModal';
-import ShareQrModal from './ShareQrModal';
-import SubscriptionSettingsModal from './SubscriptionSettingsModal';
-import UwpLoopbackModal from './UwpLoopbackModal';
+import { GroupPicker } from './GroupPicker';
 import { FormModal, TextArea } from './fields';
+
+const AboutUpdateModal = lazy(() => import('./AboutUpdateModal'));
+const BackupRestoreModal = lazy(() => import('./BackupRestoreModal'));
+const DnsSettingsModal = lazy(() => import('./DnsSettingsModal'));
+const HotkeyModal = lazy(() => import('./HotkeyModal'));
+const ImportConfirmModal = lazy(() => import('./ImportConfirmModal'));
+const NodeEditorModal = lazy(() => import('./NodeEditorModal'));
+const OptionSettingsModal = lazy(() => import('./OptionSettingsModal'));
+const RoutingSettingsModal = lazy(() => import('./RoutingSettingsModal'));
+const ShareQrModal = lazy(() => import('./ShareQrModal'));
+const SubscriptionSettingsModal = lazy(() => import('./SubscriptionSettingsModal'));
+const UwpLoopbackModal = lazy(() => import('./UwpLoopbackModal'));
 
 function Paste({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
@@ -51,5 +53,5 @@ export default function WorkspaceModals({ data }: { data: Bootstrap }) {
       default: return preview ? <ImportConfirmModal key={preview.token} preview={preview} store={data.store} /> : null;
     }
   };
-  return render();
+  return <Suspense fallback={null}>{render()}</Suspense>;
 }

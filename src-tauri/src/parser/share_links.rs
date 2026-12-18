@@ -27,6 +27,10 @@ pub fn protocol(scheme: &str) -> Option<Protocol> {
         "mieru" | "mierus" => Protocol::Mieru,
         "anytls" => Protocol::Anytls,
         "sudoku" => Protocol::Sudoku,
+        "shadowtls" | "shadow-tls" => Protocol::Shadowtls,
+        "snell" => Protocol::Snell,
+        "ssh" => Protocol::Ssh,
+        "masque" => Protocol::Masque,
         _ => return None,
     })
 }
@@ -47,6 +51,10 @@ pub fn scheme(protocol: Protocol) -> &'static str {
         Protocol::Mieru => "mieru",
         Protocol::Anytls => "anytls",
         Protocol::Sudoku => "sudoku",
+        Protocol::Shadowtls => "shadowtls",
+        Protocol::Snell => "snell",
+        Protocol::Ssh => "ssh",
+        Protocol::Masque => "masque",
     }
 }
 
@@ -221,8 +229,29 @@ pub(super) fn default_reality_mlkem768(node: &ServerProfile) -> bool {
         && !node.short_id.is_empty()
 }
 
+fn sanitize_authority_userinfo(input: &str) -> std::borrow::Cow<'_, str> {
+    let Some((scheme, rest)) = input.split_once("://") else {
+        return std::borrow::Cow::Borrowed(input);
+    };
+    let authority_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return std::borrow::Cow::Borrowed(input);
+    };
+    let userinfo = &authority[..at_pos];
+    if !userinfo.contains('/') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let encoded_userinfo = userinfo.replace('/', "%2F");
+    std::borrow::Cow::Owned(format!(
+        "{scheme}://{encoded_userinfo}{}",
+        &rest[at_pos..]
+    ))
+}
+
 fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
-    let url = Url::parse(input).map_err(|_| Error::InvalidLink)?;
+    let normalized = sanitize_authority_userinfo(input);
+    let url = Url::parse(&normalized).map_err(|_| Error::InvalidLink)?;
     let address = address(&url)?;
     let user = decode(url.username())?;
     let password = url.password().map(decode).transpose()?;
@@ -316,7 +345,9 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
             "sni" | "peer" | "servername" => node.sni = value,
             "alpn" => node.alpn = value,
             "fp" | "client-fingerprint" | "clientFingerprint" => node.fingerprint = value,
-            "pbk" | "publicKey" | "public-key" | "publickey" => node.public_key = value,
+            "pbk" | "publicKey" | "public-key" | "publickey" => {
+                node.public_key = value.replace(' ', "+");
+            }
             "sid" => node.short_id = value,
             "spx" | "spiderX" => node.spider_x = value,
             "supportX25519Mlkem768" | "support-x25519mlkem768" => {
@@ -328,6 +359,10 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
             "flow" => node.flow = value,
             "encryption" => node.encryption = value,
             "auth" | "password" if node.password.is_empty() => node.password = value,
+            "pre-shared-key" | "preshared-key" | "psk" if protocol == Protocol::Wireguard => {
+                node.protocol_options
+                    .insert("pre-shared-key".into(), value.replace(' ', "+"));
+            }
             _ => {
                 node.protocol_options.insert(key, value);
             }
@@ -364,7 +399,7 @@ pub fn parse_many(input: &str) -> Result<Vec<ServerProfile>> {
         Protocol::Shadowsocks | Protocol::Shadowsocksr => {
             !node.password.is_empty() && !node.security.is_empty()
         }
-        Protocol::Trojan | Protocol::Anytls | Protocol::Sudoku => !node.password.is_empty(),
+        Protocol::Trojan | Protocol::Anytls | Protocol::Sudoku | Protocol::Shadowtls | Protocol::Snell => !node.password.is_empty(),
         _ => true,
     };
     if node.address.is_empty() || node.port == 0 || !has_required_auth {

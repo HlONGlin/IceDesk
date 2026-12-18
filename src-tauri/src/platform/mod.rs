@@ -119,3 +119,45 @@ pub fn direct_outbound_interface() -> Option<String> {
         None
     }
 }
+
+pub fn direct_outbound_interface_index() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows::direct_outbound_interface_index()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn direct_outbound_network_fingerprint() -> Option<(u32, Vec<std::net::IpAddr>)> {
+    #[cfg(windows)]
+    {
+        windows::direct_outbound_network_fingerprint()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub use windows::NetworkChangeWatcher;
+
+#[cfg(not(windows))]
+pub struct NetworkChangeWatcher;
+
+pub fn watch_network_changes(
+    notify: std::sync::Arc<tokio::sync::Notify>,
+) -> Option<NetworkChangeWatcher> {
+    #[cfg(windows)]
+    {
+        windows::watch_network_changes(notify)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = notify;
+        None
+    }
+}

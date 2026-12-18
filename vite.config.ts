@@ -35,7 +35,7 @@ export default defineConfig({
           // 国际化
           'vendor-i18n': ['i18next', 'react-i18next'],
           // 其他工具库
-          'vendor-utils': ['lucide-react', 'qrcode', 'react-resizable-panels'],
+          'vendor-utils': ['lucide-react', 'react-resizable-panels'],
           // YAML 编辑器（按需懒加载）
           'vendor-codemirror': ['@codemirror/state', '@codemirror/view', '@codemirror/lang-yaml'],
           // Tauri API

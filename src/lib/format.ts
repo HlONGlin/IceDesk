@@ -1,9 +1,20 @@
+const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+const fmtInt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const fmtOneDecimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const fmtDateTime = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 export function bytes(value = 0) {
   if (value < 1024) return value + ' B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const exponent = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+  const exponent = Math.min(byteUnits.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
   const scaled = value / 1024 ** exponent;
-  return scaled.toLocaleString(undefined, { maximumFractionDigits: scaled < 10 ? 1 : 0 }) + ' ' + units[exponent];
+  return (scaled < 10 ? fmtOneDecimal : fmtInt).format(scaled) + ' ' + byteUnits[exponent];
 }
 
 export function latencyTone(ms: number | null | undefined) {
@@ -16,7 +27,9 @@ export function hostPort(host: string, port: number) {
   return (host.includes(':') ? '[' + host + ']' : host) + ':' + port;
 }
 
-export function dateTime(value: number | undefined) { return value ? new Date(value).toLocaleString() : '—'; }
+export function dateTime(value: number | undefined) {
+  return value ? fmtDateTime.format(value) : '—';
+}
 
 export function safeHost(input: string) {
   try { return new URL(input).hostname; } catch { return '—'; }

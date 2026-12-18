@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { desktop, isTauri, onEvent } from '../lib/tauri';
 import { appendLogs, useWorkspace } from '../stores/workspace';
 import { EventBatcher } from '../lib/eventBatcher';
-import type { Connections, LogEntry, Traffic } from '../types/ipc';
+import type { Connections, LogEntry, TestProgress, Traffic } from '../types/ipc';
 
 function showsTrafficTotals(columns?: string[]) {
   return columns?.includes('today') || columns?.includes('total');
@@ -31,9 +31,10 @@ export function useTauriEvents() {
     let lastGroupSelection: { id: string | null } | undefined;
     let lastActivation: { id: string } | undefined;
 
-    // 高频事件聚合器：合并高频流更新并过滤空闲重复帧
-    const batcher = new EventBatcher(32);
-    const logBatcher = new EventBatcher(80);
+    // 高频事件聚合器：60fps 对齐帧间隔合并流更新并过滤空闲重复帧
+    const batcher = new EventBatcher(16);
+    const logBatcher = new EventBatcher(64);
+    const testBatcher = new EventBatcher(16);
 
     const update = () => {
       const request = ++refreshId;
@@ -85,9 +86,20 @@ export function useTauriEvents() {
     });
 
     logBatcher.on('logs', (payloads) => {
+      if (document.hidden) return;
       const allLogs = payloads.flat() as LogEntry[];
       if (allLogs.length > 0) {
         useWorkspace.setState(state => ({ logs: appendLogs(state.logs, allLogs) }));
+      }
+    });
+
+    testBatcher.on('test', (payloads) => {
+      const merged = payloads.flat() as TestProgress[];
+      if (merged.length === 0) return;
+      set.updateTest(merged);
+      const test = merged.at(-1);
+      if (test?.done && (test.cancelled || test.completed === test.total)) {
+        set.toast({ level: 'info', title: test.cancelled ? 'testCancelled' : 'testFinished' });
       }
     });
 
@@ -106,11 +118,8 @@ export function useTauriEvents() {
       onEvent('monitor://log', entries => logBatcher.add('logs', entries)),
       onEvent('monitor://connections', connections => batcher.add('connections', connections)),
       onEvent('test://progress', progress => {
-        set.updateTest(progress);
-        const test = progress.at(-1);
-        if (test?.done && (test.cancelled || test.completed === test.total)) {
-          set.toast({ level: 'info', title: test.cancelled ? 'testCancelled' : 'testFinished' });
-        }
+        testBatcher.add('test', progress);
+        if (progress.at(-1)?.done) testBatcher.flush();
       }),
       onEvent('subscription://progress', subscription => useWorkspace.setState({ subscription })),
       onEvent('data://changed', update),
@@ -143,6 +152,7 @@ export function useTauriEvents() {
       clearTimeout(refresh);
       batcher.clear();
       logBatcher.clear();
+      testBatcher.clear();
       document.removeEventListener('visibilitychange', resume);
       listeners.forEach(listener => { void listener.then(off => off()).catch(() => {}); });
     };

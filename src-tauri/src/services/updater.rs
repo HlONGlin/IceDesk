@@ -427,7 +427,16 @@ pub async fn core(
         total_files: 1,
         done: false,
     });
-    verify_digest(&compressed, expected_digest.as_deref())?;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        verify_digest(&compressed, expected_digest.as_deref())?;
+        extract(
+            compressed,
+            |name| name.starts_with("mihomo") && name.ends_with(".exe"),
+            128 * 1024 * 1024,
+        )
+    })
+    .await
+    .map_err(|_| Error::InvalidData)??;
     emit(UpdateProgress {
         target: "core".into(),
         stage: "extracting".into(),
@@ -440,11 +449,6 @@ pub async fn core(
         total_files: 1,
         done: false,
     });
-    let bytes = extract(
-        compressed,
-        |name| name.starts_with("mihomo") && name.ends_with(".exe"),
-        128 * 1024 * 1024,
-    )?;
     let versioned = directory
         .join(format!("v{major}.{minor}.{patch}"))
         .join(crate::models::new_id());
@@ -459,12 +463,18 @@ pub async fn core(
             |_, _| {},
         )
         .await?;
-        let dll = extract(
-            dll,
-            |name| name == format!("wintun/bin/{arch}/wintun.dll"),
-            2 * 1024 * 1024,
-        )?;
-        install(&directory.join("wintun.dll"), &dll, false)?;
+        let dest = directory.join("wintun.dll");
+        let arch = arch.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let dll = extract(
+                dll,
+                |name| name == format!("wintun/bin/{arch}/wintun.dll"),
+                2 * 1024 * 1024,
+            )?;
+            install(&dest, &dll, false)
+        })
+        .await
+        .map_err(|_| Error::InvalidData)??;
     }
     emit(UpdateProgress {
         target: "core".into(),
@@ -478,8 +488,15 @@ pub async fn core(
         total_files: 1,
         done: false,
     });
-    std::fs::copy(directory.join("wintun.dll"), versioned.join("wintun.dll"))?;
-    install(&path, &bytes, true)?;
+    let src_wintun = directory.join("wintun.dll");
+    let dst_wintun = versioned.join("wintun.dll");
+    let install_path = path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::copy(src_wintun, dst_wintun)?;
+        install(&install_path, &bytes, true)
+    })
+    .await
+    .map_err(|_| Error::InvalidData)??;
     Ok(path)
 }
 
@@ -613,7 +630,7 @@ async fn geo_assets(
                 total_files,
                 done: false,
             });
-            Ok::<_, Error>((name, bytes, digest))
+            Ok::<_, Error>((name.to_owned(), bytes, digest))
         }
     });
 
@@ -631,9 +648,14 @@ async fn geo_assets(
         total_files,
         done: false,
     });
-    for (_, bytes, digest) in &incoming {
-        verify_digest(bytes, digest.as_deref())?;
-    }
+    let incoming = tokio::task::spawn_blocking(move || -> Result<_> {
+        for (_, bytes, digest) in &incoming {
+            verify_digest(bytes, digest.as_deref())?;
+        }
+        Ok(incoming)
+    })
+    .await
+    .map_err(|_| Error::InvalidData)??;
     emit(UpdateProgress {
         target: "geo".into(),
         stage: "installing".into(),
@@ -646,9 +668,15 @@ async fn geo_assets(
         total_files,
         done: false,
     });
-    for (name, bytes, _) in incoming {
-        install(&directory.join(name), &bytes, false)?;
-    }
+    let dir = directory.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for (name, bytes, _) in incoming {
+            install(&dir.join(name), &bytes, false)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::InvalidData)??;
     Ok(names.iter().map(|name| (*name).into()).collect())
 }
 

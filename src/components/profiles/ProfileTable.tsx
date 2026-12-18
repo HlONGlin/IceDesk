@@ -1,6 +1,6 @@
 import { flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type ColumnDef, type ColumnSizingState, type Row, type SortingState } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ArrowDown, ArrowUp, ClipboardPaste, Database, Ellipsis, Plus, Search } from 'lucide-react';
+import { ArrowDown, ArrowUp, ClipboardPaste, Database, Ellipsis, Gauge, LoaderCircle, Play, Plus, Search } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,7 +12,7 @@ import { attempt, useWorkspace, withTestMeasurements, type TestCell, type TestRo
 import type { Bootstrap } from '../../types/ipc';
 import type { ServerProfile } from '../../types/models';
 import { Button, ContextMenu, Empty, Menu } from '../ui';
-import { profileActions } from './profileActions';
+import { activateProfile, profileActions, runTest } from './profileActions';
 
 function cellMessage(t: TFunction, cell: TestCell | undefined) {
   if (!cell) return undefined;
@@ -50,9 +50,13 @@ interface ProfileRowProps {
   showNodeLatency: boolean;
   tracksTraffic: boolean;
   activeLabel: string;
+  canActivate: boolean;
+  testBusy: boolean;
   t: TFunction;
   onSelect: (id: string, control: boolean, shift: boolean) => void;
   onEdit: (id: string) => void;
+  onActivate: (id: string) => void;
+  onTestDelay: (id: string) => void;
 }
 
 const ProfileRow = React.memo(function ProfileRow({
@@ -68,9 +72,13 @@ const ProfileRow = React.memo(function ProfileRow({
   showNodeLatency,
   tracksTraffic,
   activeLabel,
+  canActivate,
+  testBusy,
   t,
   onSelect,
   onEdit,
+  onActivate,
+  onTestDelay,
 }: ProfileRowProps) {
   const id = row.id;
   const node = row.original;
@@ -100,18 +108,44 @@ const ProfileRow = React.memo(function ProfileRow({
             <div role="cell" key={cell.id} className="profile-cell col-alias" title={node.name}>
               <span className="node-name">
                 {isActive && <i className="status-dot active" />}
-                {node.name}
+                <span className="node-name-text">{node.name}</span>
                 {isActive && <span className="active-chip">{activeLabel}</span>}
+              </span>
+              <span className="row-quick-actions" onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
+                {!isActive && (
+                  <button
+                    type="button"
+                    className="row-action-btn"
+                    title={t('setActive')}
+                    aria-label={t('setActive')}
+                    disabled={!canActivate || isActivating}
+                    onClick={() => onActivate(id)}
+                  >
+                    {isActivating ? <LoaderCircle size={13} className="spinning" /> : <Play size={12} />}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="row-action-btn"
+                  title={t('realDelay')}
+                  aria-label={t('realDelay')}
+                  disabled={!canActivate || tests?.latency?.outcome === 'running'}
+                  onClick={() => onTestDelay(id)}
+                >
+                  <Gauge size={13} />
+                </button>
               </span>
             </div>
           );
         }
         if (colId === 'latency') {
           const { protocol, label, tone } = nodeLatency(t, mergedNode, tests, showNodeLatency);
+          const isTesting = tests?.latency?.outcome === 'running' || tests?.udpLatency?.outcome === 'running';
           const full = protocol ? protocol + ' ' + label : undefined;
           return (
             <div role="cell" key={cell.id} className="profile-cell col-latency">
-              <span className={'profile-latency latency ' + tone} title={full}>
+              <span className={'profile-latency latency ' + tone + (isTesting ? ' is-testing' : '')} title={full}>
+                {isTesting && <span className="testing-dot" aria-hidden="true" />}
                 {protocol && <span className="latency-protocol">{protocol}</span>}{protocol ? ' ' : ''}{label}
               </span>
             </div>
@@ -158,7 +192,7 @@ const ProfileRow = React.memo(function ProfileRow({
 
 const EMPTY_SORTING: SortingState = [];
 
-export default function ProfileTable({ data, fitRequest, compact }: { data: Bootstrap; fitRequest: number; compact: boolean }) {
+function ProfileTableInner({ data, fitRequest, compact }: { data: Bootstrap; fitRequest: number; compact: boolean }) {
   const { t, i18n } = useTranslation();
   const { store, desktopSettings } = data;
   const group = useWorkspace(state => state.group);
@@ -169,6 +203,7 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
   const selection = useWorkspace(state => state.selected);
   const startupNode = useWorkspace(state => state.startupNode);
   const active = useWorkspace(state => state.runtime?.running ? state.runtime.activeServerId : undefined);
+  const coreReady = useWorkspace(state => Boolean(state.runtime?.coreReady ?? data.runtimeStatus?.coreReady));
   const activatingId = useWorkspace(state => state.activatingId);
   const testBusy = useWorkspace(state => state.testBusy);
   const scroll = useRef<HTMLDivElement>(null);
@@ -176,7 +211,9 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
   const [sorting, setSorting] = useState<SortingState>([]);
   const ref = useRef<ColumnSizingState | undefined>(undefined);
   const [pendingSizing, setPendingSizing] = useState<ColumnSizingState>();
+  const resizeRafRef = useRef<number | undefined>(undefined);
   const resizeTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => { if (resizeRafRef.current != null) cancelAnimationFrame(resizeRafRef.current); }, []);
 
   const { servers, localGroups, subscriptions } = store;
   const profiles = useMemo(() => ({ servers, localGroups, subscriptions }), [servers, localGroups, subscriptions]);
@@ -241,7 +278,12 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     onColumnSizingChange: change => {
       const next = typeof change === 'function' ? change(ref.current ?? desktopSettings.columnWidths) : change;
       ref.current = next;
-      setPendingSizing(next);
+      if (resizeRafRef.current == null) {
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = undefined;
+          if (ref.current) setPendingSizing(ref.current);
+        });
+      }
     },
     columnResizeMode: 'onChange',
     defaultColumn: { minSize: 46, maxSize: 400 },
@@ -359,6 +401,14 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     useWorkspace.getState().open({ name: 'node', id });
   }, []);
 
+  const handleRowActivate = useCallback((id: string) => {
+    void activateProfile(id);
+  }, []);
+
+  const handleRowTestDelay = useCallback((id: string) => {
+    void runTest('delay', [id]);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (resizeTimeoutRef.current) clearTimeout(resizeTimeoutRef.current);
@@ -368,7 +418,13 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
   const activeLabel = t('active');
 
   return <div className="profiles-table-area" aria-label={t('nodes')} data-profile-area data-testing={testBusy} tabIndex={0} onKeyDown={event => {
-    if (event.target !== event.currentTarget || !model.length || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    if (event.target !== event.currentTarget || !model.length) return;
+    if (event.key === 'Enter') {
+      const targetId = selection.at(-1);
+      if (targetId && coreReady) { event.preventDefault(); void activateProfile(targetId); }
+      return;
+    }
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const index = model.findIndex(row => row.id === selection.at(-1));
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? model.length - 1 : Math.max(0, Math.min(model.length - 1, index + (event.key === 'ArrowUp' ? -1 : 1)));
@@ -414,9 +470,13 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
                   showNodeLatency={showNodeLatency}
                   tracksTraffic={tracksTraffic}
                   activeLabel={activeLabel}
+                  canActivate={coreReady}
+                  testBusy={testBusy}
                   t={t}
                   onSelect={handleRowSelect}
                   onEdit={handleRowEdit}
+                  onActivate={handleRowActivate}
+                  onTestDelay={handleRowTestDelay}
                 />
               );
             })}
@@ -430,3 +490,14 @@ export default function ProfileTable({ data, fitRequest, compact }: { data: Boot
     <div className="table-footer"><span>{t('serverCount', { count: model.length })}{selection.length > 0 && <> · {t('selected', { count: selection.length })}</>}</span><Menu className="compact-menu" label={t('more')} icon={<Ellipsis size={17} />} align="end" arrow={false} actions={() => profileActions(t, selection, inView)} /></div>
   </div>;
 }
+
+const ProfileTable = React.memo(ProfileTableInner, (prev, next) =>
+  prev.fitRequest === next.fitRequest
+  && prev.compact === next.compact
+  && prev.data.store === next.data.store
+  && prev.data.desktopSettings.visibleColumns === next.data.desktopSettings.visibleColumns
+  && prev.data.desktopSettings.columnWidths === next.data.desktopSettings.columnWidths
+  && prev.data.appSettings.showNodeLatency === next.data.appSettings.showNodeLatency,
+);
+
+export default ProfileTable;

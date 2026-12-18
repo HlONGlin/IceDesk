@@ -13,8 +13,8 @@ interface PendingRequest<T> {
 
 export class IPCMerger {
   private pending = new Map<string, PendingRequest<any>>();
-  // 请求合并的最大等待时间（毫秒）
-  private readonly maxWaitTime = 50;
+  // 同 key 在途请求的安全上限（毫秒），覆盖冷启动 chunk 加载耗时
+  private readonly maxWaitTime = 5000;
 
   /**
    * 合并相同的 IPC 请求
@@ -33,24 +33,25 @@ export class IPCMerger {
       const age = Date.now() - existing.createdAt;
       if (age < this.maxWaitTime) {
         return existing.promise;
-      } else {
-        // 请求已过期，删除它
-        this.pending.delete(key);
       }
+      this.pending.delete(key);
     }
 
     // 创建新请求
     const promise = fn();
-
-    this.pending.set(key, {
+    const entry: PendingRequest<T> = {
       promise,
       createdAt: Date.now(),
-    });
+    };
 
-    // 请求完成后清理
+    this.pending.set(key, entry);
+
+    // 仅清理自身对应的 entry，避免误删后续新请求
     promise
       .finally(() => {
-        this.pending.delete(key);
+        if (this.pending.get(key) === entry) {
+          this.pending.delete(key);
+        }
       })
       .catch(() => {
         // 忽略错误，允许重试

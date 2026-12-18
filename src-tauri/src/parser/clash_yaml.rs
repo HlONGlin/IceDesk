@@ -130,6 +130,7 @@ pub fn profile_from_proxy(raw: Map<String, Value>) -> Result<ServerProfile> {
                 | Protocol::Hysteria
                 | Protocol::Hysteria2
                 | Protocol::Tuic
+                | Protocol::Masque
         )
     {
         "tls"
@@ -150,10 +151,22 @@ pub fn profile_from_proxy(raw: Map<String, Value>) -> Result<ServerProfile> {
         password: match protocol {
             Protocol::Wireguard => string("private-key"),
             Protocol::Hysteria => string("auth-str"),
+            Protocol::Snell => {
+                let psk = string("psk");
+                if psk.is_empty() {
+                    string("password")
+                } else {
+                    psk
+                }
+            }
             Protocol::Tuic if string("uuid").is_empty() => string("token"),
             _ => string("password"),
         },
-        username: string("username"),
+        username: if raw.contains_key("user") && !raw.contains_key("username") {
+            string("user")
+        } else {
+            string("username")
+        },
         network: if network.is_empty() {
             "tcp".into()
         } else {
@@ -209,6 +222,34 @@ pub fn profile_from_proxy(raw: Map<String, Value>) -> Result<ServerProfile> {
         profile.host = options["host"].as_str().unwrap_or_default().into();
         if let Some(mode) = options["mode"].as_str() {
             profile.protocol_options.insert("mode".into(), mode.into());
+        }
+    }
+    if let Some(options) = raw.get("h2-opts") {
+        profile.path = options["path"].as_str().unwrap_or_default().into();
+        if let Some(first) = options["host"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+        {
+            profile.host = first.into();
+        }
+    }
+    if let Some(options) = raw.get("http-opts") {
+        if let Some(first) = options["path"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .or_else(|| options["path"].as_str())
+        {
+            profile.path = first.into();
+        }
+        if let Some(first) = options["headers"]["Host"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .or_else(|| options["headers"]["Host"].as_str())
+        {
+            profile.host = first.into();
         }
     }
     if let Some(options) = raw.get("reality-opts") {

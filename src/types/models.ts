@@ -12,7 +12,11 @@ export type Protocol =
   | "SOCKS"
   | "MIERU"
   | "ANYTLS"
-  | "SUDOKU";
+  | "SUDOKU"
+  | "SHADOWTLS"
+  | "SNELL"
+  | "SSH"
+  | "MASQUE";
 
 export type ProxyCompositionKind = "CHAIN" | "BALANCE";
 export type LatencyKind = "tcp" | "udp";
@@ -226,7 +230,10 @@ export interface AppSettings {
   logRetentionDays: number;
 }
 
+export type CoreEngineMode = 'AUTO' | 'NATIVE' | 'MIHOMO';
+
 export interface DesktopSettings {
+  coreEngineMode?: CoreEngineMode;
   mixedPortEnabled: boolean;
   systemProxyMode: SystemProxyMode;
   systemProxyExceptions: string;

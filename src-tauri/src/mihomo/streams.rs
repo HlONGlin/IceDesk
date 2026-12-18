@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -85,7 +85,9 @@ pub fn log_entry(level: &str, source: &'static str, message: String) -> LogEntry
 }
 
 #[derive(Default)]
-pub struct Redactor(Vec<String>);
+pub struct Redactor {
+    by_first_byte: HashMap<u8, Vec<String>>,
+}
 
 impl Redactor {
     pub fn from_config(config: &Value) -> Self {
@@ -122,9 +124,16 @@ impl Redactor {
         }
         let mut out = HashSet::new();
         collect(config, false, &mut out);
-        let mut values: Vec<_> = out.into_iter().collect();
-        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        Self(values)
+        let mut by_first_byte = HashMap::<u8, Vec<String>>::new();
+        for value in out {
+            if let Some(&first) = value.as_bytes().first() {
+                by_first_byte.entry(first).or_default().push(value);
+            }
+        }
+        for bucket in by_first_byte.values_mut() {
+            bucket.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        }
+        Self { by_first_byte }
     }
 
     pub fn redact(&self, message: &str) -> String {
@@ -133,11 +142,16 @@ impl Redactor {
         static LABEL: OnceLock<Regex> = OnceLock::new();
         let mut original = message.chars().take(2048).collect::<String>();
         // Replace in one scan so an unusually short credential cannot mutate replacement markers.
-        if !self.0.is_empty() {
-            let mut safe = String::new();
+        if !self.by_first_byte.is_empty() {
+            let mut safe = String::with_capacity(original.len());
             let mut rest = original.as_str();
             while !rest.is_empty() {
-                if let Some(value) = self.0.iter().find(|value| rest.starts_with(value.as_str())) {
+                let first_byte = rest.as_bytes()[0];
+                if let Some(value) = self
+                    .by_first_byte
+                    .get(&first_byte)
+                    .and_then(|bucket| bucket.iter().find(|value| rest.starts_with(value.as_str())))
+                {
                     safe.push_str("[redacted]");
                     rest = &rest[value.len()..];
                 } else if let Some(first) = rest.chars().next() {

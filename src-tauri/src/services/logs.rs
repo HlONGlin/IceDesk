@@ -45,13 +45,17 @@ pub struct LogWriter {
 
 impl LogWriter {
     pub fn persist(&mut self, state: &AppState, entries: &[LogEntry]) {
-        let Ok(settings) = state.database.app_settings() else {
+        let Some(retention_days) = state.database.log_retention_days() else {
             return;
         };
+        self.persist_entries(&state.directory.join("logs"), retention_days, entries);
+    }
+
+    pub fn persist_entries(&mut self, logs_dir: &Path, retention_days: u64, entries: &[LogEntry]) {
         self.write_batch(
-            &state.directory.join("logs"),
+            logs_dir,
             chrono::Local::now().date_naive(),
-            settings.log_retention_days,
+            retention_days,
             entries,
         );
     }

@@ -1,5 +1,6 @@
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { Network, RefreshCcw, Zap } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { latencyTone } from '../../lib/format';
 import { latencyOrder } from '../../lib/profiles';
@@ -11,6 +12,22 @@ import { Button, ContextMenu, Empty, IceSwitch, IconButton } from '../ui';
 
 const modes: Record<RoutingMode, string> = { RULE: 'rule', GLOBAL: 'global', DIRECT: 'direct' };
 
+function sameProxies(a: Record<string, ClashProxy>, b: Record<string, ClashProxy>) {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    const left = a[key];
+    const right = b[key];
+    if (!left || !right || left.now !== right.now || left.type !== right.type) return false;
+    const leftAll = left.all;
+    const rightAll = right.all;
+    if ((leftAll?.length ?? 0) !== (rightAll?.length ?? 0)) return false;
+    if (left.history?.at(-1)?.delay !== right.history?.at(-1)?.delay) return false;
+  }
+  return true;
+}
+
 export default function ProxiesView({ running }: { running: boolean }) {
   const { t } = useTranslation();
   const [proxies, setProxies] = useState<Record<string, ClashProxy>>({});
@@ -19,11 +36,13 @@ export default function ProxiesView({ running }: { running: boolean }) {
   const [group, setGroup] = useState('');
   const [auto, setAuto] = useState(true);
   const [delays, setDelays] = useState<Record<string, number>>({});
+  const [columns, setColumns] = useState(3);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const contextProxyRef = useRef<string | undefined>(undefined);
   const refresh = useCallback(async () => {
     const [data, currentMode] = await Promise.all([desktop.proxies(), desktop.clashMode()]);
-    setProxies(data.proxies);
-    setMode(currentMode);
+    setProxies(current => sameProxies(current, data.proxies) ? current : data.proxies);
+    setMode(current => current === currentMode ? current : currentMode);
   }, []);
   useEffect(() => {
     if (!running) { setProxies({}); setDelays({}); return; }
@@ -33,12 +52,43 @@ export default function ProxiesView({ running }: { running: boolean }) {
       return () => clearInterval(interval);
     }
   }, [running, auto, refresh]);
-  const groups = Object.values(proxies).filter(proxy => proxy.all?.length);
-  const selected = groups.find(proxy => proxy.name === group) ?? groups.find(proxy => proxy.name === 'PROXY') ?? groups[0];
-  const list = [...(selected?.all ?? [])];
-  const delay = (name: string) => delays[name] ?? proxies[name]?.history?.at(-1)?.delay;
-  if (sort === 'name') list.sort((a, b) => a.localeCompare(b));
-  if (sort === 'latency') list.sort((a, b) => latencyOrder(delay(a)) - latencyOrder(delay(b)));
+  const groups = useMemo(() => Object.values(proxies).filter(proxy => proxy.all?.length), [proxies]);
+  const selected = useMemo(
+    () => groups.find(proxy => proxy.name === group) ?? groups.find(proxy => proxy.name === 'PROXY') ?? groups[0],
+    [groups, group],
+  );
+  const delay = useCallback((name: string) => delays[name] ?? proxies[name]?.history?.at(-1)?.delay, [delays, proxies]);
+  const list = useMemo(() => {
+    const items = [...(selected?.all ?? [])];
+    if (sort === 'name') items.sort((a, b) => a.localeCompare(b));
+    if (sort === 'latency') items.sort((a, b) => latencyOrder(delay(a)) - latencyOrder(delay(b)));
+    return items;
+  }, [selected?.all, sort, delay]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateCols = () => {
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      const minCard = width <= 520 ? 150 : 176;
+      const next = Math.max(1, Math.floor((width - 20 + 8) / (minCard + 8)));
+      setColumns(current => current === next ? current : next);
+    };
+    updateCols();
+    const observer = new ResizeObserver(updateCols);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [running, selected?.name]);
+
+  const rowCount = Math.ceil(list.length / columns);
+  const virtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 62,
+    overscan: 4,
+  });
+
   return <div className="inspector-body">
     <div className="inspector-toolbar">
       <select className="field-control" aria-label={t('proxyMode')} disabled={!running} value={mode} onChange={event => {
@@ -62,24 +112,49 @@ export default function ProxiesView({ running }: { running: boolean }) {
         if (!name) return [];
         return [{ label: t('realDelay'), run: () => void attempt(async () => { const response = await desktop.testProxy(name); setDelays(current => ({ ...current, [name]: response.delay || -1 })); }) }];
       }}>
-        <div className="proxy-list" onContextMenuCapture={event => {
+        <div ref={scrollRef} className="proxy-list proxy-list-virtual" onContextMenuCapture={event => {
           const btn = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-proxy-name]');
           contextProxyRef.current = btn?.dataset.proxyName;
           if (!contextProxyRef.current) event.stopPropagation();
-        }}>{list.map(name => {
-          const ms = delay(name);
-          return <Button key={name} data-proxy-name={name} aria-pressed={selected.now === name} className="proxy-node" onClick={() => {
-            const groupName = selected.name;
-            const previousNow = selected.now;
-            setProxies(current => current[groupName] ? { ...current, [groupName]: { ...current[groupName], now: name } } : current);
-            void attempt(async () => {
-              try { await desktop.selectProxy(groupName, name); await refresh(); }
-              catch (error) { setProxies(current => current[groupName] ? { ...current, [groupName]: { ...current[groupName], now: previousNow } } : current); throw error; }
-            });
-          }}>
-            <strong title={name}>{name}</strong><span>{proxies[name]?.type ?? '—'}<span className={'latency ' + latencyTone(ms)}>{ms == null ? '—' : ms <= 0 ? t('timedOut') : ms + ' ms'}</span></span>
-          </Button>;
-        })}</div>
+        }}>
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+            {virtualizer.getVirtualItems().map(virtualRow => {
+              const start = virtualRow.index * columns;
+              const slice = list.slice(start, start + columns);
+              return (
+                <div
+                  key={virtualRow.key}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start}px)`,
+                    display: 'grid',
+                    gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+                    gap: '8px',
+                    paddingBottom: '8px',
+                  }}
+                >
+                  {slice.map(name => {
+                    const ms = delay(name);
+                    return <Button key={name} data-proxy-name={name} aria-pressed={selected.now === name} className="proxy-node" onClick={() => {
+                      const groupName = selected.name;
+                      const previousNow = selected.now;
+                      setProxies(current => current[groupName] ? { ...current, [groupName]: { ...current[groupName], now: name } } : current);
+                      void attempt(async () => {
+                        try { await desktop.selectProxy(groupName, name); await refresh(); }
+                        catch (error) { setProxies(current => current[groupName] ? { ...current, [groupName]: { ...current[groupName], now: previousNow } } : current); throw error; }
+                      });
+                    }}>
+                      <strong title={name}>{name}</strong><span>{proxies[name]?.type ?? '—'}<span className={'latency ' + latencyTone(ms)}>{ms == null ? '—' : ms <= 0 ? t('timedOut') : ms + ' ms'}</span></span>
+                    </Button>;
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </ContextMenu>
     </div>}
   </div>;

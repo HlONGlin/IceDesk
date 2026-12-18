@@ -150,19 +150,46 @@ fn selected_group(store: &ServerStore) -> Option<(&str, &str)> {
     profile_groups(store).find(|&(id, _)| id == selected)
 }
 
-fn image(status: &RuntimeStatus) -> tauri::Result<Image<'static>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayIconKind {
+    Idle,
+    Tun,
+    Proxy,
+    Running,
+}
+
+fn icon_kind(status: &RuntimeStatus) -> TrayIconKind {
     if !status.running {
-        Image::from_bytes(include_bytes!("../../icons/tray-idle.png"))
+        TrayIconKind::Idle
     } else if status.tun_enabled {
-        Image::from_bytes(include_bytes!("../../icons/tray-tun.png"))
+        TrayIconKind::Tun
     } else if matches!(
         status.system_proxy_mode,
         SystemProxyMode::Auto | SystemProxyMode::Pac
     ) {
-        Image::from_bytes(include_bytes!("../../icons/tray-proxy.png"))
+        TrayIconKind::Proxy
     } else {
-        Image::from_bytes(include_bytes!("../../icons/tray-running.png"))
+        TrayIconKind::Running
     }
+}
+
+fn image(status: &RuntimeStatus) -> tauri::Result<Image<'static>> {
+    static IDLE: OnceLock<Image<'static>> = OnceLock::new();
+    static TUN: OnceLock<Image<'static>> = OnceLock::new();
+    static PROXY: OnceLock<Image<'static>> = OnceLock::new();
+    static RUNNING: OnceLock<Image<'static>> = OnceLock::new();
+    let (slot, bytes): (&OnceLock<Image<'static>>, &[u8]) = match icon_kind(status) {
+        TrayIconKind::Idle => (&IDLE, include_bytes!("../../icons/tray-idle.png")),
+        TrayIconKind::Tun => (&TUN, include_bytes!("../../icons/tray-tun.png")),
+        TrayIconKind::Proxy => (&PROXY, include_bytes!("../../icons/tray-proxy.png")),
+        TrayIconKind::Running => (&RUNNING, include_bytes!("../../icons/tray-running.png")),
+    };
+    if let Some(cached) = slot.get() {
+        return Ok(cached.clone());
+    }
+    let decoded = Image::from_bytes(bytes)?.to_owned();
+    let _ = slot.set(decoded.clone());
+    Ok(decoded)
 }
 
 const MAIN_DESTROY_DELAY: Duration = Duration::from_secs(12);
@@ -263,7 +290,9 @@ pub fn hide_window(app: &AppHandle) {
                         StateFlags::all().difference(StateFlags::DECORATIONS),
                     );
                     let _ = window.destroy();
-                    crate::platform::set_process_eco_qos(true);
+                    if !state.core.is_native_active() {
+                        crate::platform::set_process_eco_qos(true);
+                    }
                 }
             }
         });
@@ -528,9 +557,23 @@ pub fn install(app: &AppHandle, snapshot: &Snapshot) -> tauri::Result<()> {
 }
 
 pub fn schedule_refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {
+    static LAST_ICON: std::sync::Mutex<Option<TrayIconKind>> = std::sync::Mutex::new(None);
     let always_on_top = snapshot.desktop_settings.always_on_top;
     let content = menu_content(snapshot, status);
-    let icon = image(status).ok();
+    let next_kind = icon_kind(status);
+    let icon_changed = LAST_ICON
+        .lock()
+        .map(|mut last| {
+            let changed = *last != Some(next_kind);
+            *last = Some(next_kind);
+            changed
+        })
+        .unwrap_or(true);
+    let icon = if icon_changed {
+        image(status).ok()
+    } else {
+        None
+    };
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         sync_window(&handle, always_on_top);

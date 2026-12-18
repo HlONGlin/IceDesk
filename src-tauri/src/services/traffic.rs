@@ -14,6 +14,9 @@ use crate::{
 const DB_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const DB_FLUSH_ENTRIES: usize = 64;
 
+pub type TrafficDayEntry = (String, u64, u64);
+pub type TrafficDayBatch = (NaiveDate, Vec<TrafficDayEntry>);
+
 pub struct PendingTraffic {
     entries: HashMap<(NaiveDate, String), (u64, u64)>,
     last_flush: Instant,
@@ -46,29 +49,16 @@ impl PendingTraffic {
                 || self.last_flush.elapsed() >= DB_FLUSH_INTERVAL)
     }
 
-    pub fn flush(&mut self, database: &Database) {
-        if self.entries.is_empty() {
-            return;
+    pub fn take_flush_batch(&mut self) -> HashMap<NaiveDate, Vec<TrafficDayEntry>> {
+        let mut grouped = HashMap::<NaiveDate, Vec<TrafficDayEntry>>::new();
+        for ((day, id), (up, down)) in self.entries.drain() {
+            grouped.entry(day).or_default().push((id, up, down));
         }
-        let by_day = {
-            let mut grouped = HashMap::<NaiveDate, Vec<(String, u64, u64)>>::new();
-            for ((day, id), (up, down)) in self.entries.drain() {
-                grouped.entry(day).or_default().push((id, up, down));
-            }
-            grouped
-        };
-        let mut failed = Vec::new();
-        for (day, batch) in by_day {
-            if database
-                .record_traffic(
-                    day,
-                    batch.iter().map(|(id, up, down)| (id.as_str(), *up, *down)),
-                )
-                .is_err()
-            {
-                failed.push((day, batch));
-            }
-        }
+        self.last_flush = Instant::now();
+        grouped
+    }
+
+    pub fn restore_failed(&mut self, failed: Vec<TrafficDayBatch>) {
         for (day, batch) in failed {
             for (id, up, down) in batch {
                 let total = self.entries.entry((day, id)).or_default();
@@ -76,7 +66,15 @@ impl PendingTraffic {
                 total.1 = total.1.saturating_add(down);
             }
         }
-        self.last_flush = Instant::now();
+    }
+
+    pub fn flush(&mut self, database: &Database) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let by_day = self.take_flush_batch();
+        let failed = flush_batches_to_db(database, by_day);
+        self.restore_failed(failed);
     }
 
     pub fn clear(&mut self) {
@@ -172,19 +170,30 @@ impl Tracker {
             payload["uploadTotal"].as_u64().unwrap_or_default(),
             payload["downloadTotal"].as_u64().unwrap_or_default(),
         );
-        if node_totals.is_empty()
-            || !state
-                .database
-                .app_settings()
-                .is_ok_and(|settings| settings.show_traffic_stats)
-        {
+        if node_totals.is_empty() || !state.database.show_traffic_stats() {
             return false;
         }
-        if let Ok(mut pending) = state.pending_traffic.lock() {
+        let flush_batch = if let Ok(mut pending) = state.pending_traffic.lock() {
             pending.add(chrono::Local::now().date_naive(), node_totals);
             if pending.should_flush() {
-                pending.flush(&state.database);
+                Some(pending.take_flush_batch())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(by_day) = flush_batch {
+            let database = state.database.clone();
+            let pending = state.pending_traffic.clone();
+            tokio::task::spawn_blocking(move || {
+                let failed = flush_batches_to_db(&database, by_day);
+                if !failed.is_empty() {
+                    if let Ok(mut pending) = pending.lock() {
+                        pending.restore_failed(failed);
+                    }
+                }
+            });
         }
         true
     }
@@ -195,4 +204,23 @@ impl Tracker {
         json!({ "proxyUp":up.saturating_sub(self.direct.0.min(up)), "proxyDown":down.saturating_sub(self.direct.1.min(down)),
             "directUp":self.direct.0.min(up),"directDown":self.direct.1.min(down),"sessionUp":self.session.0,"sessionDown":self.session.1 })
     }
+}
+
+pub fn flush_batches_to_db(
+    database: &Database,
+    by_day: HashMap<NaiveDate, Vec<TrafficDayEntry>>,
+) -> Vec<TrafficDayBatch> {
+    let mut failed = Vec::new();
+    for (day, batch) in by_day {
+        if database
+            .record_traffic(
+                day,
+                batch.iter().map(|(id, up, down)| (id.as_str(), *up, *down)),
+            )
+            .is_err()
+        {
+            failed.push((day, batch));
+        }
+    }
+    failed
 }

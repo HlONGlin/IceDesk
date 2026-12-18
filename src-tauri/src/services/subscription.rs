@@ -43,6 +43,7 @@ fn user_info(header: &str) -> UserInfo {
     info
 }
 
+#[derive(Clone)]
 pub struct Channel {
     pub endpoint: String,
     pub credentials: Option<(String, String)>,

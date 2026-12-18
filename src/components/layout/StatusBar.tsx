@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Cable, ChevronDown, Globe, LoaderCircle, Route, ShieldCheck } from 'lucide-react';
+import { ArrowDown, ArrowUp, Cable, ChevronDown, Cpu, Globe, LoaderCircle, Route, ShieldCheck } from 'lucide-react';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { errorMessage, routeName } from '../../i18n';
@@ -32,6 +32,8 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   const tunSwitchDisabled = Boolean(coreOperation) || (!tunEnabled && (!runtime.coreReady || !data.store.selectedId));
   const applyingTun = coreOperation === 'tun';
   const savedTunInactive = desktopSettings.tunEnabled && !tunEnabled;
+  const nativeCore = runtime.coreVersion?.startsWith('IceCore');
+  const engine = nativeCore ? 'IceCore' : 'Mihomo';
   const hasPort = settings.socksEnabled || settings.httpEnabled;
   const ports = desktopSettings.mixedPortEnabled && hasPort ? t('mixedPort') + ' ' + settings.socksPort : [settings.socksEnabled && 'SOCKS ' + settings.socksPort, settings.httpEnabled && 'HTTP ' + settings.httpPort].filter(Boolean).join(' / ');
   const portDetails = [ports, runtime.controllerPort && 'Controller ' + runtime.controllerPort].filter(Boolean).join(' · ');
@@ -93,6 +95,13 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
       });
     }}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
     <div className={'status-active' + (runtime.running ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : activeName ?? t('noActive')}><i className={'status-dot pulse' + (runtime.running ? ' active' : '')} /><span>{activeName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className="exit-ip" type="button" onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
+    {runtime.running && <button
+      type="button"
+      className={'status-engine' + (nativeCore ? ' status-engine-native' : '')}
+      title={runtime.coreVersion ?? engine}
+      aria-label={t('openCoreEngineSettings', { engine })}
+      onClick={() => useWorkspace.getState().open({ name: 'options', tab: 'resources' })}
+    ><Cpu size={13} aria-hidden="true" />{engine}</button>}
     {settings.showTrafficStats && <TrafficRates />}
   </footer>;
 }, (prev, next) =>

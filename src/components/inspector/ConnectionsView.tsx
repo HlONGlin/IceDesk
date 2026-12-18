@@ -1,5 +1,5 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Cable, ChevronsLeftRight, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { bytes } from '../../lib/format';
@@ -24,10 +24,9 @@ function connectionCells(row: ClashConnection, now: number) {
     m.process || m.processPath || '—', '↑ ' + bytes(row.upload) + ' ↓ ' + bytes(row.download), Number.isFinite(duration) ? duration + ' s' : '—'] as const;
 }
 
-function fitConnectionColumns(table: HTMLTableElement, rows: ClashConnection[]) {
+function fitConnectionColumns(table: HTMLDivElement, headers: readonly string[], rows: ClashConnection[]) {
   const canvas = document.createElement('canvas').getContext('2d');
-  const headers = table.tHead?.rows[0]?.cells;
-  if (!canvas || !headers) return columnWidths;
+  if (!canvas) return columnWidths;
   const style = getComputedStyle(table);
   const headerFont = '500 ' + style.fontSize + ' ' + style.fontFamily;
   const bodyFont = style.fontSize + ' ' + style.fontFamily;
@@ -35,9 +34,9 @@ function fitConnectionColumns(table: HTMLTableElement, rows: ClashConnection[]) 
   const padding = 20;
   const now = Date.now();
   const formattedRows = rows.map(row => connectionCells(row, now));
-  return Array.from(headers, (cell, index) => {
+  return headers.map((label, index) => {
     canvas.font = headerFont;
-    let width = canvas.measureText(cell.textContent ?? '').width;
+    let width = canvas.measureText(label).width;
     canvas.font = index === 0 ? addressFont : bodyFont;
     const values = new Set(formattedRows.map(cells => cells[index] ?? ''));
     for (const value of values) width = Math.max(width, canvas.measureText(value).width);
@@ -53,12 +52,19 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
   const [fittedWidths, setFittedWidths] = useState<number[]>();
   const [selection, setSelection] = useState<ClashConnection>();
   const scroll = useRef<HTMLDivElement>(null);
-  const table = useRef<HTMLTableElement>(null);
+  const table = useRef<HTMLDivElement>(null);
   const contextRowRef = useRef<ClashConnection | undefined>(undefined);
   useEffect(() => {
     if (!running || !auto) return;
-    void attempt(() => desktop.showConnections(true), false);
-    return () => { void desktop.showConnections(false).catch(() => {}); };
+    const syncVisibility = () => {
+      void attempt(() => desktop.showConnections(!document.hidden), false);
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      void desktop.showConnections(false).catch(() => {});
+    };
   }, [auto, running]);
   const list = running ? snapshot?.connections ?? emptyConnections : emptyConnections;
   const query = useDeferredValue(term.trim().toLowerCase());
@@ -68,9 +74,14 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
   const getItemKey = useCallback((index: number) => filtered[index]?.id ?? index, [filtered]);
   const virtualizer = useVirtualizer({ count: filtered.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, scrollMargin: rowHeight, getItemKey, overscan: 6 });
   const virtualRows = virtualizer.getVirtualItems();
-  const before = (virtualRows[0]?.start ?? rowHeight) - rowHeight;
-  const after = virtualizer.getTotalSize() - ((virtualRows.at(-1)?.end ?? rowHeight) - rowHeight);
-  const widths = fittedWidths ?? columnWidths;
+  const headers = columns.map(key => t(key));
+  const tableStyle = useMemo(() => {
+    const widths = fittedWidths ?? columnWidths;
+    return {
+      minWidth: widths.reduce((total, width) => total + width, 0),
+      '--connection-columns': widths.map(width => 'minmax(' + width + 'px, ' + width + 'fr)').join(' '),
+    } as CSSProperties;
+  }, [fittedWidths]);
   const now = Date.now();
   const addRule = async (row: ClashConnection, action: RouteAction) => {
     const host = row.metadata.host;
@@ -87,7 +98,7 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
       <label className="searchbox"><Search size={14} /><input type="search" aria-label={t('searchConnections')} placeholder={t('searchConnections')} value={term} onChange={event => setTerm(event.target.value)} /></label>
       <IconButton label={t('fit')} aria-pressed={Boolean(fittedWidths)} disabled={!filtered.length && !fittedWidths} onClick={() => {
         if (fittedWidths) setFittedWidths(undefined);
-        else if (table.current) setFittedWidths(fitConnectionColumns(table.current, filtered));
+        else if (table.current) setFittedWidths(fitConnectionColumns(table.current, headers, filtered));
       }}><ChevronsLeftRight size={15} /></IconButton>
       <Button disabled={!list.length} onClick={() => useWorkspace.getState().open({ name: 'confirm', text: t('disconnectAll') + '?', confirm: desktop.disconnectAll })}>{t('disconnectAll')}</Button>
       <IceSwitch checked={auto} label={t('autoRefresh')} onChange={setAuto} />
@@ -103,22 +114,31 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
         { label: t('addRule'), disabled: !host, children: ([['DIRECT', 'direct'], ['PROXY', 'proxy'], ['BLOCK', 'block']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => addRule(row, action)) })) },
       ];
     }}><div ref={scroll} className="inspector-scroll" onContextMenuCapture={event => {
-      const tr = (event.target as HTMLElement | null)?.closest<HTMLElement>('tr[data-conn-id]');
-      const id = tr?.dataset.connId;
+      const row = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-conn-id]');
+      const id = row?.dataset.connId;
       contextRowRef.current = id ? filtered.find(item => item.id === id) : undefined;
       if (!contextRowRef.current) event.stopPropagation();
-    }}><table ref={table} className="inspector-table" aria-rowcount={filtered.length + 1} style={{ width: widths.reduce((sum, width) => sum + width, 0) }}>
-      <colgroup>{widths.map((width, index) => <col key={columns[index]} style={{ width }} />)}</colgroup>
-      <thead><tr aria-rowindex={1}>{columns.map(key => <th key={key} scope="col">{t(key)}</th>)}</tr></thead>
-      <tbody>{before > 0 && <tr className="connection-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: before }} /></tr>}{virtualRows.map(({ index }) => {
-      const row = filtered[index];
-      if (!row) return null;
-      const cells = connectionCells(row, now);
-      return <tr key={row.id} data-conn-id={row.id} aria-rowindex={index + 2} aria-selected={selection?.id === row.id}>
-        <td><button type="button" title={cells[0]} onClick={() => setSelection(selection?.id === row.id ? undefined : row)}>{cells[0]}</button></td>
-        {cells.slice(1).map((value, column) => <td key={columns[column + 1]} title={columns[column + 1] === 'process' ? row.metadata.processPath || value : value}>{value}</td>)}
-      </tr>;
-    })}{after > 0 && <tr className="connection-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: after }} /></tr>}</tbody></table></div></ContextMenu>}
+    }}>
+      <div ref={table} className="inspector-table" role="table" aria-label={t('connections')} aria-rowcount={filtered.length + 1} style={tableStyle}>
+        <div className="connection-head" role="rowgroup">
+          <div className="connection-grid" role="row" aria-rowindex={1}>
+            {headers.map((label, index) => <div key={columns[index]} className="connection-cell" role="columnheader">{label}</div>)}
+          </div>
+        </div>
+        <div className="connection-virtual" role="rowgroup" style={{ height: virtualizer.getTotalSize() }}>
+          {virtualRows.map(({ index, start }) => {
+            const row = filtered[index];
+            if (!row) return null;
+            const cells = connectionCells(row, now);
+            const selected = selection?.id === row.id;
+            return <div key={row.id} className="connection-grid connection-row" role="row" data-conn-id={row.id} data-selected={selected} aria-rowindex={index + 2} style={{ transform: 'translateY(' + (start - rowHeight) + 'px)' }}>
+              <div className="connection-cell" role="cell"><button type="button" title={cells[0]} aria-expanded={selected} onClick={() => setSelection(selected ? undefined : row)}>{cells[0]}</button></div>
+              {cells.slice(1).map((value, column) => <div key={columns[column + 1]} className="connection-cell" role="cell" title={columns[column + 1] === 'process' ? row.metadata.processPath || value : value}>{value}</div>)}
+            </div>;
+          })}
+        </div>
+      </div>
+    </div></ContextMenu>}
     {selection && <div className="connection-detail"><Button variant="ghost" onClick={() => setSelection(undefined)}>{t('close')}</Button><dl>{Object.entries(selection.metadata).filter(([, value]) => value != null && value !== '').map(([key, value]) => <div key={key}><dt>{t(key)}</dt><dd>{String(value)}</dd></div>)}</dl></div>}
   </div>;
 }

@@ -25,6 +25,14 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn request(&self) -> Result<Vec<u8>> {
+        self.protocol.request()
+    }
+
+    pub(crate) fn matches(&self, request: &[u8], response: &[u8]) -> bool {
+        self.protocol.matches(request, response)
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
         let (protocol, host) = value.trim().split_once(':').unwrap_or((value.trim(), ""));
         let (protocol, default_host, default_port) = match protocol.to_ascii_lowercase().as_str() {

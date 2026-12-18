@@ -117,6 +117,17 @@ pub enum FindProcessMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum CoreEngineMode {
+    #[serde(rename = "AUTO")]
+    #[default]
+    Auto,
+    #[serde(rename = "NATIVE")]
+    Native,
+    #[serde(rename = "MIHOMO")]
+    Mihomo,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum LogLevel {
     #[serde(rename = "debug")]
     #[default]
@@ -268,6 +279,7 @@ pub struct DesktopSettings {
     pub check_update_via_proxy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_path: Option<String>,
+    pub core_engine_mode: CoreEngineMode,
     pub allow_insecure_subscriptions: bool,
     pub fake_ip_range: String,
     pub fake_ip_range6: String,
@@ -347,6 +359,7 @@ impl Default for DesktopSettings {
             auto_check_update: true,
             check_update_via_proxy: false,
             core_path: None,
+            core_engine_mode: CoreEngineMode::Auto,
             allow_insecure_subscriptions: Default::default(),
             fake_ip_range: "198.18.0.1/16".into(),
             fake_ip_range6: "fc00::/18".into(),

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestProgress, Toast, Traffic, UpdateProgress } from '../types/ipc';
+import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestKind, TestProgress, Toast, Traffic, UpdateProgress } from '../types/ipc';
 import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
 export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
@@ -19,6 +19,14 @@ export function withTestMeasurements<T extends Pick<ServerStore, 'servers'>>(sto
   }) };
 }
 
+export interface ActiveTestTask {
+  operation: TestKind;
+  completed: number;
+  total: number;
+  targetIds: string[];
+  columns: TestColumn[];
+}
+
 interface Workspace {
   data?: Bootstrap;
   runtime?: RuntimeStatus;
@@ -27,6 +35,7 @@ interface Workspace {
   logs: LogEntry[];
   connections?: Connections;
   test?: TestProgress;
+  activeTests: Record<string, ActiveTestTask>;
   testBusy: boolean;
   testCancelling: boolean;
   testCells: Record<string, TestRow>;
@@ -69,18 +78,33 @@ function groupSelection(store: ServerStore, current: Workspace) {
 
 export const useWorkspace = create<Workspace>((set) => ({
   logs: [], group: '', search: '', sort: 'ORIGINAL', selected: [], tab: 'logs', imports: [], toasts: [], busy: 0,
-  testBusy: false, testCancelling: false, testCells: {}, testMeasurements: new Map(),
+  activeTests: {}, testBusy: false, testCancelling: false, testCells: {}, testMeasurements: new Map(),
   updateTest: progress => set(state => {
-    const test = progress.at(-1);
-    if (!test) return state;
+    const last = progress.at(-1);
+    if (!last) return state;
+    const activeTests: Record<string, ActiveTestTask> = { ...state.activeTests };
     const testCells = { ...state.testCells };
     const measurements = new Map(state.testMeasurements);
+    let anyDone = false;
     for (const item of progress) {
       if (item.targetIds) {
-        measurements.clear();
+        // Adopt any matching optimistic placeholder for the same operation.
+        for (const [key, entry] of Object.entries(activeTests)) {
+          if (key.startsWith('optimistic:') && entry.operation === item.operation) {
+            delete activeTests[key];
+            break;
+          }
+        }
         const columns: TestColumn[] = item.operation === 'udp' ? ['udpLatency'] : item.operation === 'exitIp' ? ['exitIp'] : ['latency'];
         if (item.operation === 'download' || item.operation === 'combined') columns.push('speed');
         if (item.operation !== 'tcp' && columns.includes('latency') && state.data?.desktopSettings.visibleColumns.includes('exitIp') && state.data.desktopSettings.ipLookupUrl.trim()) columns.push('exitIp');
+        activeTests[item.taskId] = {
+          operation: item.operation,
+          completed: 0,
+          total: item.total,
+          targetIds: item.targetIds,
+          columns,
+        };
         for (const id of item.targetIds) {
           const cells = { ...testCells[id] };
           for (const column of columns) cells[column] = { outcome: 'running' };
@@ -89,12 +113,34 @@ export const useWorkspace = create<Workspace>((set) => ({
         continue;
       }
       if (item.done) {
-        for (const [id, row] of Object.entries(testCells)) {
-          const cells = Object.fromEntries(Object.entries(row).filter(([, value]) => value.outcome !== 'running'));
+        anyDone = true;
+        const finished = activeTests[item.taskId];
+        delete activeTests[item.taskId];
+        // Collect columns still actively running in other concurrent tasks.
+        const stillRunning = new Map<string, Set<TestColumn>>();
+        for (const task of Object.values(activeTests)) {
+          for (const id of task.targetIds) {
+            let set = stillRunning.get(id);
+            if (!set) { set = new Set(); stillRunning.set(id, set); }
+            for (const col of task.columns) set.add(col);
+          }
+        }
+        const clearIds = finished ? finished.targetIds : Object.keys(testCells);
+        for (const id of clearIds) {
+          const row = testCells[id];
+          if (!row) continue;
+          const keepCols = stillRunning.get(id);
+          const cells = Object.fromEntries(
+            Object.entries(row).filter(([col, value]) => value.outcome !== 'running' || Boolean(keepCols?.has(col as TestColumn))),
+          );
           if (Object.keys(cells).length) testCells[id] = cells;
           else delete testCells[id];
         }
         continue;
+      }
+      const existing = activeTests[item.taskId];
+      if (existing && item.completed > existing.completed) {
+        activeTests[item.taskId] = { ...existing, completed: item.completed, total: item.total };
       }
       if (!state.data || !item.serverId) continue;
       const column = item.kind === 'udp' ? 'udpLatency' : item.kind === 'download' ? 'speed' : item.kind === 'exitIp' ? 'exitIp' : 'latency';
@@ -114,8 +160,26 @@ export const useWorkspace = create<Workspace>((set) => ({
       }
       measurements.set(item.serverId, measurement);
     }
-    if (!test.done) return { test, testCells, testMeasurements: measurements };
-    const next = { test, testCells, testMeasurements: new Map<string, TestMeasurement>(), testCancelling: false };
+    const remaining = Object.values(activeTests);
+    const hasActive = remaining.length > 0;
+    const summaryTest: TestProgress = hasActive
+      ? {
+          ...last,
+          done: false,
+          cancelled: false,
+          operation: remaining[remaining.length - 1]!.operation,
+          completed: remaining.reduce((sum, task) => sum + task.completed, 0),
+          total: remaining.reduce((sum, task) => sum + task.total, 0),
+        }
+      : last;
+    if (!anyDone) return { test: summaryTest, activeTests, testCells, testMeasurements: measurements };
+    const next = {
+      test: summaryTest,
+      activeTests,
+      testCells,
+      testMeasurements: hasActive ? measurements : new Map<string, TestMeasurement>(),
+      testCancelling: hasActive ? state.testCancelling : false,
+    };
     if (!state.data || !measurements.size) return next;
     return { ...next, data: { ...state.data, store: withTestMeasurements(state.data.store, measurements) } };
   }),
