@@ -87,5 +87,11 @@ pub async fn set_tun(app: &AppHandle, state: &AppState, enabled: bool) -> Result
 #[tauri::command]
 pub async fn set_clash_mode(state: State<'_, AppState>, mode: RoutingMode) -> Result<()> {
     let _guard = state.changes.lock().await;
+    if !state.core.is_native_active() {
+        let snapshot = state.database.base_snapshot()?;
+        if crate::mihomo::config_builder::has_active_app_locks(&snapshot.desktop_settings) {
+            return state.core.set_mihomo_logical_mode(&snapshot, mode).await;
+        }
+    }
     state.core.set_routing_mode(mode).await
 }

@@ -458,6 +458,18 @@ impl AppState {
             .await
     }
 
+    pub async fn reload_for_app_locks(&self, snapshot: &Snapshot) -> Result<RuntimeStatus> {
+        let snapshot = if snapshot.desktop_settings.tun_enabled && !self.platform.is_elevated() {
+            let mut without_tun = snapshot.clone();
+            without_tun.desktop_settings.tun_enabled = false;
+            Cow::Owned(without_tun)
+        } else {
+            Cow::Borrowed(snapshot)
+        };
+        self.verify_tun(&snapshot)?;
+        self.core.start_for_app_lock_reload(&snapshot).await
+    }
+
     async fn start_cancellable(
         &self,
         snapshot: &Snapshot,
@@ -751,6 +763,13 @@ impl AppState {
                 != proposal.desktop_settings.core_path
                 || before.desktop_settings.core_engine_mode
                     != proposal.desktop_settings.core_engine_mode
+                || before.desktop_settings.app_locks_enabled
+                    != proposal.desktop_settings.app_locks_enabled
+                || before.desktop_settings.app_lock_close_connections
+                    != proposal.desktop_settings.app_lock_close_connections
+                || before.desktop_settings.app_lock_strict_unknown
+                    != proposal.desktop_settings.app_lock_strict_unknown
+                || before.desktop_settings.app_locks != proposal.desktop_settings.app_locks
                 || config_builder::build(&before, 0, "").ok().as_ref()
                     != Some(&config_builder::build(&proposal, 0, "")?);
             if needs_reload {

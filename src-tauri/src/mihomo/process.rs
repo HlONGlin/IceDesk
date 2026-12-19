@@ -186,6 +186,8 @@ struct Active {
     managed_geo: bool,
     selector_targets: HashMap<String, String>,
     live_selection: Option<String>,
+    logical_mode: RoutingMode,
+    app_lock_active: bool,
 }
 
 impl Active {
@@ -452,14 +454,31 @@ impl CoreManager {
         snapshot: &Snapshot,
         cancel: &CancellationToken,
     ) -> Result<RuntimeStatus> {
-        self.start_with_selection(snapshot, cancel, true).await
+        self.start_with_options(snapshot, cancel, true, false).await
     }
 
+    pub async fn start_for_app_lock_reload(&self, snapshot: &Snapshot) -> Result<RuntimeStatus> {
+        self.start_with_options(snapshot, &CancellationToken::new(), true, true)
+            .await
+    }
+
+    #[cfg(test)]
     async fn start_with_selection(
         &self,
         snapshot: &Snapshot,
         cancel: &CancellationToken,
         allow_native: bool,
+    ) -> Result<RuntimeStatus> {
+        self.start_with_options(snapshot, cancel, allow_native, false)
+            .await
+    }
+
+    async fn start_with_options(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &CancellationToken,
+        allow_native: bool,
+        app_lock_reload: bool,
     ) -> Result<RuntimeStatus> {
         let mut state = cancel
             .run_until_cancelled(self.state.lock())
@@ -472,7 +491,7 @@ impl CoreManager {
         if effective_native {
             if let Some(config) = icecore_adapter::compile_native_config(snapshot) {
                 return self
-                    .start_native(&mut state, snapshot, config, cancel)
+                    .start_native_with_options(&mut state, snapshot, config, cancel, app_lock_reload)
                     .await;
             }
             let reason = icecore_adapter::explain_native_fallback(snapshot);
@@ -580,10 +599,13 @@ impl CoreManager {
                 active.inbound_ports = desired_ports;
                 // Close connections opened under the previous node/routing rules in the background
                 // so browsers and long-lived sessions immediately use the new config without blocking reload.
-                let controller = active.controller.clone();
-                tokio::spawn(async move {
-                    let _ = controller.close_all_connections().await;
-                });
+                // During App Lock updates, respect the user's close_connections preference.
+                if !app_lock_reload || snapshot.desktop_settings.app_lock_close_connections {
+                    let controller = active.controller.clone();
+                    tokio::spawn(async move {
+                        let _ = controller.close_all_connections().await;
+                    });
+                }
                 reloaded = true;
             } else {
                 // A process that failed the reload probe can be restarted with the validated file.
@@ -630,10 +652,19 @@ impl CoreManager {
         state.set_active_server(snapshot);
         state.status.tun_enabled = next_tun;
         state.status.last_error = None;
+        let logical_mode = snapshot
+            .desktop_settings
+            .routing_profiles
+            .iter()
+            .find(|p| p.id == snapshot.desktop_settings.active_routing_profile_id)
+            .map_or(snapshot.app_settings.routing_mode, |p| p.mode);
+        let app_lock_active = config_builder::has_active_app_locks(&snapshot.desktop_settings);
         if let Some(active) = state.mihomo_mut() {
             active.managed_geo = managed_geo;
             active.selector_targets = selector_targets;
             active.live_selection = None;
+            active.logical_mode = logical_mode;
+            active.app_lock_active = app_lock_active;
             self.set_live_controller(Some((active.controller.clone(), managed_geo)));
         }
         if let Some(port) = state.status.controller_port {
@@ -655,12 +686,25 @@ impl CoreManager {
         Ok(state.status.clone())
     }
 
+    #[cfg(test)]
     async fn start_native(
+        &self,
+        state: &mut CoreState,
+        snapshot: &Snapshot,
+        config: CoreConfig,
+        cancel: &CancellationToken,
+    ) -> Result<RuntimeStatus> {
+        self.start_native_with_options(state, snapshot, config, cancel, false)
+            .await
+    }
+
+    async fn start_native_with_options(
         &self,
         state: &mut CoreState,
         snapshot: &Snapshot,
         mut config: CoreConfig,
         cancel: &CancellationToken,
+        app_lock_reload: bool,
     ) -> Result<RuntimeStatus> {
         if let Some(tun) = config.tun.as_mut() {
             if tun.wintun_path.is_none() {
@@ -694,7 +738,9 @@ impl CoreManager {
             if let Some(geo) = geo {
                 active.engine.set_geo(geo);
             }
-            active.engine.telemetry().close_all();
+            if !app_lock_reload {
+                active.engine.telemetry().close_all();
+            }
             active
                 .tun_active
                 .store(tun_enabled, std::sync::atomic::Ordering::Relaxed);
@@ -720,7 +766,7 @@ impl CoreManager {
         self.set_native_traffic_context(state);
         state.status.running = true;
         state.status.core_ready = true;
-        state.status.core_version = Some("IceCore 0.1.0 (Rust)".into());
+        state.status.core_version = Some(format!("IceCore {} (Rust)", icecore::VERSION));
         state.status.tun_enabled = tun_enabled;
         state.status.controller_port = None;
         state.status.last_error = None;
@@ -941,8 +987,50 @@ impl CoreManager {
         if mode == crate::models::RoutingMode::Global {
             let _ = active.controller.select_proxy("GLOBAL", "PROXY").await;
         }
+        active.logical_mode = mode;
         let _ = active.controller.close_all_connections().await;
         Ok(())
+    }
+
+    /// Re-compiles and reloads Mihomo when App Lock rules are active so switching between
+    /// Rule / Global / Direct keeps `mode: rule` with App Lock rules pinned at the top.
+    pub async fn set_mihomo_logical_mode(
+        &self,
+        snapshot: &Snapshot,
+        mode: RoutingMode,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let previous_tun = state.status.tun_enabled;
+        let Some(active) = state.mihomo_mut() else {
+            return Err(Error::CoreUnavailable);
+        };
+        if !matches!(active.child.try_wait(), Ok(None)) {
+            return Err(Error::CoreUnavailable);
+        }
+        let config_builder::RuntimeConfig { config, .. } =
+            config_builder::compile_with_mode(snapshot, active.port, &active.secret, Some(mode))?;
+        let new_file = write_config_async(self.directory.clone(), config.clone()).await?;
+        validate(&active.executable, &self.directory, &new_file.0).await?;
+        active.controller.reload(&new_file.0, previous_tun).await?;
+        *active.redactor.write().await = Redactor::from_config(&config);
+        active.config = new_file;
+        active.config_value = config;
+        active.selector_targets.clear();
+        active.logical_mode = mode;
+        active.app_lock_active = config_builder::has_active_app_locks(&snapshot.desktop_settings);
+        let controller = active.controller.clone();
+        tokio::spawn(async move {
+            let _ = controller.close_all_connections().await;
+        });
+        Ok(())
+    }
+
+    pub async fn mihomo_logical_mode(&self) -> Option<RoutingMode> {
+        let state = self.state.lock().await;
+        state
+            .mihomo()
+            .filter(|active| active.app_lock_active)
+            .map(|active| active.logical_mode)
     }
 
     pub async fn switch_tun(
@@ -1049,6 +1137,48 @@ impl CoreManager {
             active.engine.telemetry().close_all();
             true
         })
+    }
+
+    pub async fn apply_native_app_locks(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<Option<icecore::AppLockUpdateResult>> {
+        let mut state = self.state.lock().await;
+        let Some(Backend::Native(active)) = state.active.as_mut() else {
+            return Ok(None);
+        };
+        let Some(app_lock) = icecore_adapter::compile_hot_native_app_lock(snapshot) else {
+            return Ok(None);
+        };
+        let result = active
+            .engine
+            .update_app_locks(app_lock.clone())
+            .await
+            .map_err(native_error)?;
+        active.config.app_lock = app_lock;
+        let has_active = active
+            .config
+            .app_lock
+            .as_ref()
+            .is_some_and(|cfg| cfg.enabled && cfg.rules.iter().any(|r| r.enabled));
+        active.config.find_process =
+            snapshot.desktop_settings.find_process_mode != crate::models::FindProcessMode::Off
+                || has_active;
+        self.log(
+            "info",
+            format!(
+                "IceCore app locks updated (gen {}, closed {} connection(s))",
+                result.policy_generation, result.closed.cancelled
+            ),
+        );
+        Ok(Some(result))
+    }
+
+    pub async fn native_app_lock_diagnostics(&self) -> Option<icecore::AppLockDiagnostics> {
+        let state = self.state.lock().await;
+        state
+            .native()
+            .map(|active| active.engine.app_lock_diagnostics())
     }
 
     pub async fn native_routing_mode(&self) -> Option<RoutingMode> {
@@ -1551,6 +1681,11 @@ async fn pump_native_telemetry(
                                 "sourcePort": source.map(|addr| addr.port().to_string()),
                                 "network": conn.network,
                                 "type": conn.inbound,
+                                "process": conn.process_name,
+                                "processPath": conn.process_path,
+                                "processId": conn.process_id,
+                                "appLockId": conn.app_lock_id,
+                                "policyGeneration": conn.policy_generation,
                             },
                             "chains": [conn.outbound],
                             "rule": conn.rule,
@@ -1736,6 +1871,8 @@ async fn new_active(
         inbound_ports: inbound,
         selector_targets: HashMap::new(),
         live_selection: None,
+        logical_mode: RoutingMode::Rule,
+        app_lock_active: false,
     })));
     state.status.running = true;
     state.status.core_ready = true;

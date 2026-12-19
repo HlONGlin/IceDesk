@@ -168,17 +168,19 @@ pub(super) async fn resolve_with_dns(
     dns: Option<&crate::DnsResolver>,
 ) -> Result<Vec<SocketAddr>> {
     let (host, port) = match target {
-        TargetAddr::Ip(addr) => return Ok(vec![socket::canonical_addr(*addr)]),
+        TargetAddr::Ip(addr) => {
+            super::direct::check_literal(*addr, dns)?;
+            return Ok(vec![socket::canonical_addr(*addr)]);
+        }
         TargetAddr::Domain(host, port) => (host, port),
     };
     if let Some(dns) = dns {
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(2), dns.resolve_ip(host)).await;
         if let Ok(Ok(ips)) = result {
-            let addresses = super::direct::interleave(
-                ips.into_iter()
-                    .filter(|ip| !dns.is_fake_ip(*ip))
-                    .map(|ip| (ip, *port).into()),
+            let addresses = super::direct::real_addresses(
+                ips.into_iter().map(|ip| (ip, *port).into()),
+                Some(dns),
             );
             if !addresses.is_empty() {
                 return Ok(addresses);
@@ -189,7 +191,7 @@ pub(super) async fn resolve_with_dns(
         tokio::time::timeout(socket::CONNECT_TIMEOUT, lookup_host((host.as_str(), *port)))
             .await
             .map_err(std::io::Error::from)??;
-    Ok(super::direct::interleave(addresses))
+    Ok(super::direct::real_addresses(addresses, dns))
 }
 
 pub(super) fn bind_addr(ipv6: bool) -> SocketAddr {

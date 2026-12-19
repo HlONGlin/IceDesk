@@ -119,7 +119,14 @@ async fn udp_nat_preserves_source_and_routes_each_destination() {
                     routes_tx.send(meta.target.clone()).unwrap();
                     let decision = router.route(&meta);
                     Box::pin(async move {
-                        (meta, (decision, Some(Arc::new(EchoOutbound) as Arc<dyn Outbound>)))
+                        (
+                            meta,
+                            (
+                                decision,
+                                Some(Arc::new(EchoOutbound) as Arc<dyn Outbound>),
+                                Default::default(),
+                            ),
+                        )
                     })
                 }),
                 should_sniff: Arc::new(|_| false),
@@ -359,7 +366,7 @@ async fn stack_processes_dns_while_the_device_writer_is_blocked() {
         let resolver = Arc::new(
             DnsResolver::from_config(Some(&DnsConfig {
                 fake_ip: true,
-                fake_ip_cidr: Some("198.18.0.8/32".into()),
+                fake_ip_cidr: Some("198.18.0.8/31".into()),
                 ..DnsConfig::default()
             }))
             .unwrap(),
@@ -382,9 +389,8 @@ async fn stack_processes_dns_while_the_device_writer_is_blocked() {
         )
         .await
         .unwrap();
-        let ip = "198.18.0.8".parse().unwrap();
-        // The one-address pool lets this test observe DNS processing before the response can be sent.
-        for name in ["first.test", "second.test"] {
+        for (name, ip) in [("first.test", "198.18.0.8"), ("second.test", "198.18.0.9")] {
+            let ip = ip.parse().unwrap();
             let (source, target, query) = dns_query(name, 1);
             peer.send_packet(&udp::build_packet(source, target, &query, 1500).unwrap())
                 .await

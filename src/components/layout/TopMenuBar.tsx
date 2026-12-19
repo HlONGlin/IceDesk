@@ -1,5 +1,5 @@
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
-import { Bell, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Moon, Palette, Power, RefreshCcw, Rows2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
+import { Bell, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Lock, Moon, Palette, Power, RefreshCcw, Rows2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -40,8 +40,12 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
     { label: t('manageGroups'), run: open('groups') }, divider,
     ...(['updateAll', 'updateAllProxy', 'updateCurrent', 'updateCurrentProxy'] as const).map((label, index) => ({ label: t(label), disabled: index >= 2 && !data.store.subscriptions.some(sub => sub.id === group), run: () => { void changeStore(() => desktop.updateSubscriptions(index >= 2 ? group : 'all', index % 2 === 1)); } })),
   ];
+  const activeAppLockCount = (data.desktopSettings.appLocksEnabled ?? true)
+    ? (data.desktopSettings.appLocks ?? []).filter(rule => rule.enabled).length
+    : 0;
   const settings = (): MenuAction[] => [
     { label: t('options'), run: open('options'), shortcut: 'Ctrl+,' }, { label: t('routing'), run: open('routing') },
+    { label: t('appLockTitle'), run: open('appLock'), icon: <Lock size={14} /> },
     { label: t('dns'), run: open('dns') }, { label: t('template'), run: open('options', 'resources') }, { label: t('hotkeys'), run: open('hotkeys') }, divider,
     { label: t('restartAdmin'), disabled: data.platform !== 'windows' || data.isAdmin, run: run(() => desktop.restartElevated()) },
     { label: t('uwp'), disabled: data.platform !== 'windows', run: open('uwp') },
@@ -64,6 +68,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
         <Menu label={t('settings')} actions={settings} />
         <Menu label={t('help')} actions={help} />
         <span className="nav-rule" aria-hidden="true" />
+        <Button variant="ghost" className={'applock-nav-button' + (activeAppLockCount > 0 ? ' is-active' : '')} onClick={open('appLock')} title={t('appLockDesc')}><Lock size={14} />{t('appLockTitle')}{activeAppLockCount > 0 && <span className="nav-badge">{activeAppLockCount}</span>}</Button>
         <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || missingExternalCore} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>
       </nav>
       <div className="header-drag" data-tauri-drag-region />
@@ -95,6 +100,8 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   && prev.data.appSettings.nightMode === next.data.appSettings.nightMode
   && prev.data.desktopSettings.layoutMode === next.data.desktopSettings.layoutMode
   && prev.data.desktopSettings.coreEngineMode === next.data.desktopSettings.coreEngineMode
+  && prev.data.desktopSettings.appLocksEnabled === next.data.desktopSettings.appLocksEnabled
+  && prev.data.desktopSettings.appLocks === next.data.desktopSettings.appLocks
   && prev.data.store.selectedId === next.data.store.selectedId
   && prev.data.store.subscriptions === next.data.store.subscriptions
   && prev.data.runtimeStatus === next.data.runtimeStatus

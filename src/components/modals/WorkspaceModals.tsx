@@ -7,6 +7,7 @@ import { GroupPicker } from './GroupPicker';
 import { FormModal, TextArea } from './fields';
 
 const AboutUpdateModal = lazy(() => import('./AboutUpdateModal'));
+const AppLockModal = lazy(() => import('./AppLockModal'));
 const BackupRestoreModal = lazy(() => import('./BackupRestoreModal'));
 const DnsSettingsModal = lazy(() => import('./DnsSettingsModal'));
 const HotkeyModal = lazy(() => import('./HotkeyModal'));
@@ -39,6 +40,7 @@ export default function WorkspaceModals({ data }: { data: Bootstrap }) {
     switch (route?.name) {
       case 'options': return <OptionSettingsModal data={data} initialTab={route.tab} onClose={close} />;
       case 'routing': return <RoutingSettingsModal data={data} onClose={close} />;
+      case 'appLock': return <AppLockModal data={data} onClose={close} />;
       case 'dns': return <DnsSettingsModal data={data} onClose={close} />;
       case 'groups': return <SubscriptionSettingsModal data={data} id={route.id} onClose={close} />;
       case 'node': return <NodeEditorModal data={data} route={route} onClose={close} />;

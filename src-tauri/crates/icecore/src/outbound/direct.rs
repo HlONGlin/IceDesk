@@ -1,10 +1,5 @@
 use std::{
-    collections::HashSet,
-    future::Future,
-    io,
-    net::{IpAddr, SocketAddr},
-    num::NonZeroU32,
-    sync::Arc,
+    collections::HashSet, future::Future, io, net::SocketAddr, num::NonZeroU32, sync::Arc,
     time::Duration,
 };
 
@@ -41,6 +36,7 @@ pub(super) async fn tcp(
     dns: Option<&DnsResolver>,
 ) -> Result<TcpStream> {
     if let TargetAddr::Ip(address) = target {
+        check_literal(*address, dns)?;
         return Ok(socket::connect_tcp(*address, interface).await?);
     }
     let addresses = resolve_with_dns(target, dns).await?;
@@ -55,15 +51,33 @@ pub(super) async fn tcp(
     .map_err(io::Error::from)??)
 }
 
+pub(super) fn check_literal(addr: SocketAddr, dns: Option<&DnsResolver>) -> Result<()> {
+    if dns.map_or_else(
+        || DnsResolver::default_fake_ip(addr.ip()),
+        |dns| dns.is_fake_ip(addr.ip()),
+    ) {
+        return Err(CoreError::InvalidAddress(addr.to_string()));
+    }
+    Ok(())
+}
+
+pub(super) fn real_addresses(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    dns: Option<&DnsResolver>,
+) -> Vec<SocketAddr> {
+    interleave(
+        addresses
+            .into_iter()
+            .filter(|addr| !dns.is_some_and(|d| d.is_fake_ip(addr.ip()))),
+    )
+}
+
 pub(super) fn interleave(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut addresses = addresses
         .into_iter()
         .map(socket::canonical_addr)
-        .filter(|address| match address.ip() {
-            IpAddr::V4(ip) => !matches!(ip.octets(), [198, 18 | 19, ..]),
-            IpAddr::V6(_) => true,
-        })
+        .filter(|address| !DnsResolver::default_fake_ip(address.ip()))
         .filter(|address| seen.insert(*address));
     let Some(first) = addresses.next() else {
         return Vec::new();
@@ -146,6 +160,7 @@ impl UdpPacketSocket for DirectUdp {
             let mut last_error = None;
             let resolved;
             let addresses = if let TargetAddr::Ip(addr) = target {
+                check_literal(*addr, self.dns.as_deref())?;
                 std::slice::from_ref(addr)
             } else {
                 resolved = resolve_with_dns(target, self.dns.as_deref()).await?;
@@ -201,6 +216,28 @@ mod tests {
         net::{TcpListener, TcpSocket},
         time::Instant,
     };
+
+    #[test]
+    fn system_and_injected_results_exclude_custom_and_mapped_fake_ips() {
+        let resolver = DnsResolver::from_config(Some(&crate::config::DnsConfig {
+            fake_ip: true,
+            fake_ip_cidr: Some("192.0.2.7/32".into()),
+            fake_ip_v6_cidr: Some("fd12::7/128".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let fake = [
+            "192.0.2.7:53",
+            "[::ffff:192.0.2.7]:53",
+            "[fd12::7]:53",
+            "[fc00::1]:53",
+        ]
+        .map(|s| s.parse::<SocketAddr>().unwrap());
+        assert!(fake
+            .iter()
+            .all(|&addr| check_literal(addr, Some(&resolver)).is_err()));
+        assert!(real_addresses(fake, Some(&resolver)).is_empty());
+    }
 
     #[tokio::test]
     async fn tcp_prefers_injected_dns_and_falls_back_when_it_returns_fake_ip() {

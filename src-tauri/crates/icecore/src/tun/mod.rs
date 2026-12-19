@@ -168,7 +168,8 @@ impl InMemoryTunPeer {
 }
 
 #[cfg(feature = "tun")]
-pub(crate) type RouteHandler = Arc<dyn Fn(SessionMeta, Option<String>) -> RouteFuture + Send + Sync>;
+pub(crate) type RouteHandler =
+    Arc<dyn Fn(SessionMeta, Option<String>) -> RouteFuture + Send + Sync>;
 
 #[cfg(feature = "tun")]
 pub(crate) struct TunServices {
@@ -198,7 +199,7 @@ impl TunHandle {
         }
         #[cfg(windows)]
         {
-            let device = Box::new(wintun::WintunDevice::open(config).await?);
+            let device = Box::new(wintun::WintunDevice::open(config, &services.telemetry).await?);
             Self::start_with_device(config, device, parent_stop, services).await
         }
         #[cfg(not(windows))]
@@ -244,9 +245,13 @@ impl TunHandle {
             "info",
             format_args!("[TUN] started with MTU {mtu}, DNS interception: {dns_hijack}"),
         );
+        // Also signal termination on panic, abort or runtime teardown before first poll.
+        let guard = stop.clone().drop_guard();
         let task = tokio::spawn(async move {
+            use futures_util::FutureExt;
+            let _guard = guard;
             let telemetry = services.telemetry.clone();
-            let result = stack::run(
+            let result = std::panic::AssertUnwindSafe(stack::run(
                 device,
                 mtu,
                 address,
@@ -255,8 +260,10 @@ impl TunHandle {
                 dns_hijack,
                 task_stop,
                 services,
-            )
-            .await;
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(CoreError::Protocol("TUN packet pump panicked".into())));
             match &result {
                 Ok(()) => telemetry.log("info", format_args!("[TUN] stopped")),
                 Err(error) => telemetry.log(
@@ -275,6 +282,10 @@ impl TunHandle {
         })
     }
 
+    pub(crate) fn status_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     pub fn is_running(&self) -> bool {
         !self.stop.is_cancelled() && self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
@@ -282,7 +293,12 @@ impl TunHandle {
     pub async fn stop(&mut self) {
         self.stop.cancel();
         if let Some(task) = self.task.take() {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("[TUN] task join failed: {error}\n"),
+                );
+            }
         }
     }
 }

@@ -48,10 +48,13 @@ pub(super) async fn respond(resolver: &DnsResolver, query: &[u8]) -> Option<Vec<
             IpAddr::V6(ip) => append_answer(&mut reply, AAAA, 1, &ip.octets()),
         }
         answers = 1;
+    } else if matches!(kind, A | AAAA) && resolver.requires_fake_ip(&name, kind == AAAA) {
+        // Exhaustion must not silently switch to upstream DNS.
+        response_flags |= SERVER_FAILURE;
     } else if matches!(kind, A | AAAA) && !name.is_empty() {
         match resolver.resolve_for_tun(&name, kind == AAAA).await {
             Ok((addresses, ttl)) => {
-                for address in addresses {
+                for address in addresses.into_iter().filter(|ip| !resolver.is_fake_ip(*ip)) {
                     let mut bytes = [0; 16];
                     let data = match (kind, address) {
                         (A, IpAddr::V4(ip)) => {
@@ -134,4 +137,21 @@ fn decode_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
         }
         offset = next;
     }
+}
+
+#[tokio::test]
+async fn exhausted_pool_replies_servfail_without_reassigning() {
+    use crate::dns::wire::{encode_query, RecordType};
+    let resolver = DnsResolver::from_config(Some(&crate::config::DnsConfig {
+        fake_ip: true,
+        fake_ip_cidr: Some("198.18.0.8/32".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let ip = resolver.allocate_fake_ip("first.test").unwrap();
+    let query = encode_query(27, "second.test", RecordType::A);
+    let reply = respond(&resolver, &query).await.unwrap();
+    assert_eq!(read_u16(&reply, 2).unwrap() & 15, SERVER_FAILURE);
+    assert_eq!(read_u16(&reply, 6), Some(0));
+    assert_eq!(resolver.lookup_fake_ip(ip).as_deref(), Some("first.test"));
 }

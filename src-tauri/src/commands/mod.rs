@@ -1,3 +1,4 @@
+pub mod app_lock;
 pub mod core;
 pub mod import_export;
 pub mod monitor;

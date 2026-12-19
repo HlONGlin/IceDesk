@@ -137,6 +137,20 @@ export interface ServerStore {
 
 export type RouteAction = "PROXY" | "DIRECT" | "BLOCK";
 export type RoutingMode = "RULE" | "GLOBAL" | "DIRECT";
+export type AppLockAction = "PROXY" | "DIRECT";
+export type AppLockMatchKind = "PROCESS_PATH" | "PROCESS_DIR" | "PROCESS_NAME";
+
+export interface AppLockRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  matchKind: AppLockMatchKind;
+  target: string;
+  processName: string;
+  action: AppLockAction;
+  outboundTargetId?: string | null;
+  includeChildren: boolean;
+}
 
 export interface RoutingRule {
   id: string;
@@ -287,4 +301,8 @@ export interface DesktopSettings {
   defaultFingerprint: string;
   hysteriaDefaultUp: string;
   hysteriaDefaultDown: string;
+  appLocksEnabled?: boolean;
+  appLockCloseConnections?: boolean;
+  appLockStrictUnknown?: boolean;
+  appLocks?: AppLockRule[];
 }

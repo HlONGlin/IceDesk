@@ -153,6 +153,8 @@ struct Endpoints {
 struct Flow {
     upload: mpsc::Sender<Packet>,
     stop: CancellationToken,
+    registered: Arc<std::sync::OnceLock<CancellationToken>>,
+    generation: u64,
 }
 
 pub(super) struct UdpRelay {
@@ -214,7 +216,13 @@ impl UdpRelay {
         }
         while self.tasks.try_join_next().is_some() {}
         if let Some(flow) = self.flows.get(&endpoints) {
-            if !flow.stop.is_cancelled() && !flow.upload.is_closed() {
+            if !flow.stop.is_cancelled()
+                && !flow.upload.is_closed()
+                && flow.registered.get().map_or_else(
+                    || flow.generation == services.telemetry.policy_generation(),
+                    |c| !c.is_cancelled(),
+                )
+            {
                 match flow.upload.try_reserve() {
                     Ok(permit) => {
                         permit.send(Packet::copy_from(payload));
@@ -227,7 +235,9 @@ impl UdpRelay {
                 return;
             }
         }
-        self.flows.remove(&endpoints);
+        if let Some(stale) = self.flows.remove(&endpoints) {
+            stale.stop.cancel();
+        }
         self.reap();
         if self.tasks.len() >= MAX_FLOWS || self.flows.len() >= MAX_FLOWS {
             return;
@@ -243,13 +253,15 @@ impl UdpRelay {
         let route = services.route.clone();
         let stop = CancellationToken::new();
         let (upload, receive) = mpsc::channel(FLOW_QUEUE);
-        upload
-            .try_reserve()
-            .expect("new UDP queue is empty")
-            .send(Packet::copy_from(payload));
+        if upload.try_send(Packet::copy_from(payload)).is_err() {
+            return;
+        }
+        let generation = telemetry.policy_generation();
+        let registered = Arc::new(std::sync::OnceLock::new());
+        let token = registered.clone();
         let task_stop = stop.clone();
         self.tasks.spawn(async move {
-            let (meta, (decision, outbound)) = tokio::select! {
+            let (meta, (decision, outbound, context)) = tokio::select! {
                 biased;
                 _ = task_stop.cancelled() => return,
                 routed = (route)(meta, None) => routed,
@@ -266,8 +278,9 @@ impl UdpRelay {
                 task_stop.cancel();
                 return;
             };
-            let connection = telemetry.register(&meta, decision);
+            let connection = telemetry.register_routed(&meta, decision, context);
             let conn_stop = connection.cancellation().clone();
+            let _ = token.set(conn_stop.clone());
             tokio::select! {
                 biased;
                 _ = task_stop.cancelled() => {}
@@ -280,7 +293,15 @@ impl UdpRelay {
             }
             task_stop.cancel();
         });
-        self.flows.insert(endpoints, Flow { upload, stop });
+        self.flows.insert(
+            endpoints,
+            Flow {
+                upload,
+                stop,
+                registered,
+                generation,
+            },
+        );
     }
 
     pub fn reap(&mut self) {

@@ -1,7 +1,7 @@
 //! Asynchronous DNS resolver with a TTL cache and reversible FakeIP pools.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
@@ -43,6 +43,7 @@ const DEFAULT_NAMESERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 
 #[derive(Default)]
 struct Cache {
+    expiry: BTreeSet<(Instant, bool, String)>,
     a: HashMap<String, CacheEntry>,
     aaaa: HashMap<String, CacheEntry>,
 }
@@ -62,43 +63,26 @@ impl Cache {
     }
 
     fn remove(&mut self, domain: &str, kind: RecordType) {
-        match kind {
+        let removed = match kind {
             RecordType::A => self.a.remove(domain),
             RecordType::Aaaa => self.aaaa.remove(domain),
         };
+        if let Some(old) = removed {
+            self.expiry
+                .remove(&(old.expires, kind == RecordType::Aaaa, domain.to_owned()));
+        }
     }
 
-    fn insert(&mut self, domain: &str, kind: RecordType, entry: CacheEntry, now: Instant) {
-        if let Some(existing) = match kind {
-            RecordType::A => self.a.get_mut(domain),
-            RecordType::Aaaa => self.aaaa.get_mut(domain),
-        } {
-            *existing = entry;
-            return;
-        }
-        if self.a.len() + self.aaaa.len() >= MAX_CACHE_ENTRIES {
-            self.a.retain(|_, entry| entry.expires + STALE_GRACE >= now);
-            self.aaaa
-                .retain(|_, entry| entry.expires + STALE_GRACE >= now);
-            if self.a.len() + self.aaaa.len() >= MAX_CACHE_ENTRIES {
-                let (kind, domain) = self
-                    .a
-                    .iter()
-                    .map(|(key, entry)| (RecordType::A, key, entry))
-                    .chain(
-                        self.aaaa
-                            .iter()
-                            .map(|(key, entry)| (RecordType::Aaaa, key, entry)),
-                    )
-                    .min_by_key(|(_, _, entry)| entry.expires)
-                    .map(|(kind, key, _)| (kind, key.clone()))
-                    .expect("a full cache has entries");
-                match kind {
-                    RecordType::A => self.a.remove(&domain),
-                    RecordType::Aaaa => self.aaaa.remove(&domain),
-                };
+    fn insert(&mut self, domain: &str, kind: RecordType, entry: CacheEntry, _now: Instant) {
+        self.remove(domain, kind);
+        if self.expiry.len() >= MAX_CACHE_ENTRIES {
+            if let Some((_, v6, key)) = self.expiry.pop_first() {
+                let entries = if v6 { &mut self.aaaa } else { &mut self.a };
+                entries.remove(&key);
             }
         }
+        self.expiry
+            .insert((entry.expires, kind == RecordType::Aaaa, domain.to_owned()));
         match kind {
             RecordType::A => &mut self.a,
             RecordType::Aaaa => &mut self.aaaa,
@@ -404,19 +388,14 @@ impl DnsResolver {
         const ROUTING_DNS_TIMEOUT: Duration = Duration::from_millis(600);
         let lookup = async {
             if let Ok(ips) = self.resolve_type(&domain, RecordType::A).await {
-                let real: Vec<IpAddr> = ips
-                    .into_iter()
-                    .filter(|ip| !self.is_fake_ip(*ip))
-                    .collect();
+                let real: Vec<IpAddr> =
+                    ips.into_iter().filter(|ip| !self.is_fake_ip(*ip)).collect();
                 if !real.is_empty() {
                     return real;
                 }
             }
             if let Ok(ips) = self.resolve_type(&domain, RecordType::Aaaa).await {
-                return ips
-                    .into_iter()
-                    .filter(|ip| !self.is_fake_ip(*ip))
-                    .collect();
+                return ips.into_iter().filter(|ip| !self.is_fake_ip(*ip)).collect();
             }
             Vec::new()
         };
@@ -442,7 +421,7 @@ impl DnsResolver {
         };
         let addresses = self.resolve_type(&domain, kind).await?;
         let lookup = self.lookup.load();
-        let cache = lookup.cache.read().unwrap();
+        let cache = lookup.cache.read().unwrap_or_else(|e| e.into_inner());
         let ttl = cache.get(&domain, kind).map_or(1, |entry| {
             entry
                 .expires
@@ -453,35 +432,54 @@ impl DnsResolver {
         Ok((addresses, ttl))
     }
 
-    pub(crate) fn is_fake_ip(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(ip) => {
-                matches!(ip.octets(), [198, 18 | 19, ..])
-                    || self
-                        .fake_ip
-                        .as_ref()
-                        .is_some_and(|(range, _)| range.contains(ip))
-            }
-            IpAddr::V6(ip) => {
-                (ip.segments()[0] == 0xfc00 && (ip.segments()[1] & 0xc000) == 0)
-                    || self
-                        .fake_ipv6
-                        .as_ref()
-                        .is_some_and(|(range, _)| range.contains(ip))
-            }
+    pub(crate) fn default_fake_ip(ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+            IpAddr::V6(ip) => ip.segments()[0] == 0xfc00 && (ip.segments()[1] & 0xc000) == 0,
         }
+    }
+
+    pub(crate) fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        Self::default_fake_ip(ip)
+            || match ip.to_canonical() {
+                IpAddr::V4(ip) => self
+                    .fake_ip
+                    .as_ref()
+                    .is_some_and(|(range, _)| range.contains(ip)),
+                IpAddr::V6(ip) => self
+                    .fake_ipv6
+                    .as_ref()
+                    .is_some_and(|(range, _)| range.contains(ip)),
+            }
+    }
+
+    /// Atomically resolve and pin a mapping until the last guard clone drops.
+    pub fn lease_fake_ip(&self, ip: IpAddr) -> Option<(String, Arc<dyn Send + Sync>)> {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => FakeIpPool::lease(&self.fake_ip.as_ref()?.1, u32::from(ip).into()),
+            IpAddr::V6(ip) => FakeIpPool::lease(&self.fake_ipv6.as_ref()?.1, ip.into()),
+        }
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn requires_fake_ip(&self, domain: &str, ipv6: bool) -> bool {
+        (if ipv6 {
+            self.fake_ipv6.is_some()
+        } else {
+            self.fake_ip.is_some()
+        }) && self.fake_domain(domain).is_some()
     }
 
     pub fn allocate_fake_ip(&self, domain: &str) -> Option<Ipv4Addr> {
         let (_, pool) = self.fake_ip.as_ref()?;
         let domain = self.fake_domain(domain)?;
-        Some(Ipv4Addr::from(pool.lock().unwrap().allocate(domain) as u32))
+        Some(Ipv4Addr::from(pool.lock().ok()?.allocate(domain)? as u32))
     }
 
     pub fn allocate_fake_ipv6(&self, domain: &str) -> Option<Ipv6Addr> {
         let (_, pool) = self.fake_ipv6.as_ref()?;
         let domain = self.fake_domain(domain)?;
-        Some(Ipv6Addr::from(pool.lock().unwrap().allocate(domain)))
+        Some(Ipv6Addr::from(pool.lock().ok()?.allocate(domain)?))
     }
 
     fn fake_domain(&self, domain: &str) -> Option<String> {
@@ -497,15 +495,15 @@ impl DnsResolver {
 
     pub fn lookup_fake_ip(&self, ip: Ipv4Addr) -> Option<String> {
         let (_, pool) = self.fake_ip.as_ref()?;
-        pool.lock().unwrap().lookup(u32::from(ip).into())
+        pool.lock().ok()?.lookup(u32::from(ip).into())
     }
 
     pub fn lookup_fake_ip_addr(&self, ip: IpAddr) -> Option<String> {
-        match ip {
+        match ip.to_canonical() {
             IpAddr::V4(ip) => self.lookup_fake_ip(ip),
             IpAddr::V6(ip) => {
                 let (_, pool) = self.fake_ipv6.as_ref()?;
-                pool.lock().unwrap().lookup(ip.into())
+                pool.lock().ok()?.lookup(ip.into())
             }
         }
     }
@@ -569,14 +567,16 @@ impl DnsResolver {
     }
 
     pub fn active_flights(&self) -> usize {
-        self.lookup.load().flights.lock().unwrap().len()
+        self.lookup
+            .load()
+            .flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn flight_rejections(&self) -> u64 {
-        self.lookup
-            .load()
-            .flight_rejections
-            .load(Ordering::Relaxed)
+        self.lookup.load().flight_rejections.load(Ordering::Relaxed)
     }
 
     fn resolve_type<'a>(
@@ -588,7 +588,7 @@ impl DnsResolver {
             let mut flight = {
                 let lookup = self.lookup.load_full();
                 let read_cache = |allow_refresh: bool| {
-                    let cache = lookup.cache.read().unwrap();
+                    let cache = lookup.cache.read().unwrap_or_else(|e| e.into_inner());
                     let entry = cache.get(domain, kind)?;
                     let now = Instant::now();
                     let refresh_due = now >= entry.refresh_after;
@@ -599,7 +599,7 @@ impl DnsResolver {
                     return Ok(addresses);
                 }
                 // Recheck once serialized with completed queries and new flights.
-                let mut flights = lookup.flights.lock().unwrap();
+                let mut flights = lookup.flights.lock().unwrap_or_else(|e| e.into_inner());
                 let cached = read_cache(true);
                 if let Some((addresses, false)) = cached {
                     return Ok(addresses);
@@ -656,7 +656,7 @@ impl DnsResolver {
                 .map_err(|_| CoreError::Closed)?;
             result
                 .as_ref()
-                .unwrap()
+                .ok_or(CoreError::Closed)?
                 .as_ref()
                 .as_ref()
                 .cloned()
@@ -674,8 +674,8 @@ impl QueryContext {
     ) {
         let (domain, kind) = (&key.0, key.1);
         let answer = self.resolve_uncached(domain, kind, &lookup.geo).await;
-        let mut flights = lookup.flights.lock().unwrap();
-        let mut cache = lookup.cache.write().unwrap();
+        let mut flights = lookup.flights.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = lookup.cache.write().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let result = match answer {
             Ok(Some(Resolved { addresses, ttl })) if ttl != 0 => {

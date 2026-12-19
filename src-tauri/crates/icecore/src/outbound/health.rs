@@ -22,6 +22,8 @@ use crate::{
 
 use super::{tls::TlsClient, unbracket};
 
+const MAX_CONCURRENT_PROBES: usize = 16;
+
 pub(super) struct Health {
     shared: Arc<Shared>,
     started: Mutex<bool>,
@@ -82,7 +84,7 @@ impl Health {
 
     pub(super) fn start(&self) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let mut started = self.started.lock().unwrap();
+            let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
             if !*started {
                 runtime.spawn(self.shared.clone().run());
                 *started = true;
@@ -91,11 +93,15 @@ impl Health {
     }
 
     pub(super) fn active(&self) -> usize {
-        self.shared.state.lock().unwrap().active
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
     }
 
     pub(super) fn record(&self, index: usize, ok: bool) {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let member = &mut state.members[index];
         if ok {
             member.failures = 0;
@@ -167,8 +173,22 @@ impl Shared {
 
     async fn probe_members(self: &Arc<Self>) {
         let mut pending = JoinSet::new();
-        for (index, member) in self.state.lock().unwrap().members.iter().enumerate() {
-            let generation = member.generation;
+        // Capture the whole batch before awaiting, without holding the state lock.
+        let generations: Vec<_> = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .members
+            .iter()
+            .map(|member| member.generation)
+            .collect();
+        let mut samples = Vec::with_capacity(generations.len());
+        for (index, generation) in generations.into_iter().enumerate() {
+            if pending.len() >= MAX_CONCURRENT_PROBES {
+                if let Some(Ok(sample)) = pending.join_next().await {
+                    samples.push(sample);
+                }
+            }
             let shared = self.clone();
             pending.spawn(async move {
                 let start = Instant::now();
@@ -186,13 +206,12 @@ impl Shared {
         }
         // Apply one complete sample batch so a fast response cannot displace an
         // incumbent whose response is still in flight within the tolerance.
-        let mut samples = Vec::with_capacity(self.members.len());
         while let Some(result) = pending.join_next().await {
             if let Ok(sample) = result {
                 samples.push(sample);
             }
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (index, generation, latency) in samples {
             let member = &mut state.members[index];
             if member.generation == generation {

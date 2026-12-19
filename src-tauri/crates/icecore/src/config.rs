@@ -664,6 +664,7 @@ pub enum RuleKind {
     GeoIp,
     ProcessName,
     ProcessPath,
+    ProcessDir,
     Network,
     RuleSet,
     And,
@@ -742,6 +743,10 @@ impl Default for TunConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoreConfig {
+    #[serde(default)]
+    pub app_lock: Option<AppLockConfig>,
+    #[serde(default)]
+    pub find_process: bool,
     pub mode: RoutingMode,
     pub inbound: InboundConfig,
     pub default_proxy: String,
@@ -755,4 +760,41 @@ pub struct CoreConfig {
     pub tun: Option<TunConfig>,
     #[serde(default)]
     pub outbound_interface_index: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<AppLockRule>,
+    #[serde(default = "default_true")]
+    pub close_connections: bool,
+    #[serde(default)]
+    pub strict_unknown_process: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLockRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub matcher: AppMatcher,
+    pub action: AppLockAction,
+    #[serde(default)]
+    pub include_children: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum AppMatcher {
+    ProcessPath(String),
+    ProcessDir(String),
+    ProcessName(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppLockAction {
+    ProxyOnly { outbound: String },
+    DirectOnly,
 }

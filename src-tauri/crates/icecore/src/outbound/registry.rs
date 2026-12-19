@@ -83,11 +83,17 @@ pub struct GroupState {
 /// Registry of compiled outbounds supporting named lookup and `dialer-proxy` chains.
 #[derive(Default)]
 pub struct OutboundRegistry {
+    // Only compiled proxy leaves and groups whose entire selection graph is proxy-only.
+    proxy_only: HashSet<String>,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
     groups: HashMap<String, Arc<group::Group>>,
 }
 
 impl OutboundRegistry {
+    pub(crate) fn proxy_only(&self, name: &str) -> bool {
+        self.proxy_only.contains(name)
+    }
+
     pub fn from_configs(configs: &[OutboundConfig]) -> Result<Arc<Self>> {
         Self::from_configs_with_context(configs, None, None)
     }
@@ -129,6 +135,8 @@ impl OutboundRegistry {
                     visiting.remove(name);
                     ancestors.pop();
                     if let Some(members) = group::members(current) {
+                        let safe =
+                            !members.is_empty() && members.iter().all(|m| registry.proxy_only(m));
                         let members = members
                             .iter()
                             .map(|member| registry.lookup(member))
@@ -136,6 +144,9 @@ impl OutboundRegistry {
                         let group = Arc::new(group::Group::new(current, members)?);
                         registry.insert(group.clone());
                         registry.groups.insert(name.to_owned(), group);
+                        if safe {
+                            registry.proxy_only.insert(name.to_owned());
+                        }
                     } else {
                         let dialer = dialer_name(current)
                             .map(|name| registry.lookup(name))
@@ -147,6 +158,12 @@ impl OutboundRegistry {
                             dns.as_ref(),
                         )?);
                         registry.insert(multiplex(current, outbound)?);
+                        if !matches!(
+                            current,
+                            OutboundConfig::Direct { .. } | OutboundConfig::Reject { .. }
+                        ) {
+                            registry.proxy_only.insert(name.to_owned());
+                        }
                     }
                     continue;
                 }
@@ -182,6 +199,7 @@ impl OutboundRegistry {
     }
 
     pub fn insert(&mut self, outbound: Arc<dyn Outbound>) {
+        self.proxy_only.remove(outbound.name());
         self.groups.remove(outbound.name());
         self.outbounds.insert(outbound.name().to_owned(), outbound);
     }

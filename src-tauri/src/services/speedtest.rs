@@ -687,6 +687,8 @@ impl NativeProbe {
                 dns: None,
                 tun: None,
                 outbound_interface_index: None,
+                app_lock: None,
+                find_process: false,
             },
             Arc::new(ProbeResolver(outbound)),
         )

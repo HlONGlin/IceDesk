@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { AppSettings, DesktopSettings, LocalGroup, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule, ServerProfile, ServerStore, Subscription, SystemProxyMode } from '../types/models';
-import type { Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, NodeTraffic, RuntimeStatus, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
+import type { AppLockRule, AppSettings, DesktopSettings, LocalGroup, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule, ServerProfile, ServerStore, Subscription, SystemProxyMode } from '../types/models';
+import type { AppLockStatus, Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, LocalApp, NodeTraffic, RuntimeStatus, SaveAppLocksResult, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
 import { ipcMerger } from './ipcMerger';
 
 export { isTauri };
@@ -56,6 +56,12 @@ export const desktop = {
   saveRemoteRules: (rules: RemoteRoutingRuleSet[]) => invoke<Snapshot>('save_remote_rule_sets', { rules }),
   parseRules: (text: string) => invoke<RoutingRule[]>('parse_routing_rules', { text }),
   exportRules: (rules: RoutingRule[]) => invoke<string>('export_routing_rules', { rules }),
+  listLocalApps: () => invoke<LocalApp[]>('list_local_apps'),
+  inspectLocalApp: (path: string) => invoke<LocalApp>('inspect_local_app', { path }),
+  getAppIcons: (paths: string[]) => invoke<Record<string, string>>('get_app_icons', { paths }),
+  saveAppLocks: (enabled: boolean, closeConnections: boolean, strictUnknown: boolean, rules: AppLockRule[]) =>
+    invoke<SaveAppLocksResult>('save_app_locks', { enabled, closeConnections, strictUnknown, rules }),
+  getAppLockStatus: () => invoke<AppLockStatus>('get_app_lock_status'),
   saveDns: (settings: AppSettings, desktop: DesktopSettings) => invoke<Snapshot>('save_dns_settings', { settings, desktop }),
   tcping: (serverIds: string[]) => invoke<ServerStore>('run_tcping', { serverIds }),
   delay: (serverIds: string[]) => invoke<ServerStore>('run_real_delay_test', { serverIds }),

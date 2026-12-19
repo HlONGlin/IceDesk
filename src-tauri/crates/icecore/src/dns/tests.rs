@@ -13,8 +13,9 @@ fn cache_bounds_both_record_types_and_evicts_by_expiration() {
         refresh_after: now + Duration::from_secs(seconds),
     };
     let mut cache = Cache::default();
-    cache.insert("expired", RecordType::A, answer(0), now);
-    cache.a.get_mut("expired").unwrap().expires -= STALE_GRACE + Duration::from_secs(1);
+    let mut expired = answer(0);
+    expired.expires -= STALE_GRACE + Duration::from_secs(1);
+    cache.insert("expired", RecordType::A, expired, now);
     cache.insert("earliest", RecordType::Aaaa, answer(5), now);
     for index in 2..MAX_CACHE_ENTRIES {
         let kind = if index % 2 == 0 {
@@ -40,6 +41,9 @@ fn cache_bounds_both_record_types_and_evicts_by_expiration() {
         now + Duration::from_secs(30)
     );
     assert_eq!(cache.a.len() + cache.aaaa.len(), MAX_CACHE_ENTRIES);
+    assert_eq!(cache.expiry.len(), MAX_CACHE_ENTRIES);
+    cache.remove("second", RecordType::Aaaa);
+    assert_eq!(cache.expiry.len(), MAX_CACHE_ENTRIES - 1);
 }
 
 fn with_servers(nameservers: Vec<String>) -> DnsResolver {
@@ -256,7 +260,7 @@ async fn races_upstreams_and_follows_an_alias_in_a_second_query() {
 }
 
 #[test]
-fn fake_ip_wraps_without_leaving_stale_reverse_mappings() {
+fn fake_ip_exhaustion_preserves_recent_reverse_mappings() {
     let resolver = fake_pool(Some("198.18.0.2/30"));
     let a = resolver.allocate_fake_ip("A.example.").unwrap();
     let b = resolver.allocate_fake_ip("b.example").unwrap();
@@ -265,10 +269,9 @@ fn fake_ip_wraps_without_leaving_stale_reverse_mappings() {
     assert_eq!(resolver.allocate_fake_ip("a.example"), Some(a));
     assert_eq!(resolver.lookup_fake_ip(a).as_deref(), Some("a.example"));
     assert_eq!(resolver.lookup_fake_ip(Ipv4Addr::new(198, 18, 0, 3)), None);
-    assert_eq!(resolver.allocate_fake_ip("c.example"), Some(a));
-    assert_eq!(resolver.lookup_fake_ip(a).as_deref(), Some("c.example"));
-    assert_eq!(resolver.allocate_fake_ip("a.example"), Some(b));
-    assert_eq!(resolver.lookup_fake_ip(b).as_deref(), Some("a.example"));
+    assert_eq!(resolver.allocate_fake_ip("c.example"), None);
+    assert_eq!(resolver.lookup_fake_ip(a).as_deref(), Some("a.example"));
+    assert_eq!(resolver.lookup_fake_ip(b).as_deref(), Some("b.example"));
     assert_eq!(resolver.allocate_fake_ip("127.0.0.1"), None);
     assert_eq!(resolver.allocate_fake_ip("bad..example"), None);
 }
@@ -289,8 +292,8 @@ fn validates_nameservers_and_ranges_and_supports_single_address_pools() {
     );
     let singleton = fake_pool(Some("198.18.0.10/32"));
     let first = singleton.allocate_fake_ip("a.test").unwrap();
-    assert_eq!(singleton.allocate_fake_ip("b.test"), Some(first));
-    assert_eq!(singleton.lookup_fake_ip(first).as_deref(), Some("b.test"));
+    assert_eq!(singleton.allocate_fake_ip("b.test"), None);
+    assert_eq!(singleton.lookup_fake_ip(first).as_deref(), Some("a.test"));
     assert_eq!(
         with_servers(vec![
             "127.0.0.1".into(),
@@ -750,4 +753,29 @@ async fn dns_caps_concurrent_unique_domain_flights_and_serves_stale_under_satura
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn fake_ip_leases_survive_resolver_updates_for_both_families() {
+    let config = DnsConfig {
+        fake_ip: true,
+        fake_ip_cidr: Some("192.0.2.7/32".into()),
+        fake_ip_v6_cidr: Some("fd10::7/128".into()),
+        ..Default::default()
+    };
+    let original = DnsResolver::from_config(Some(&config)).unwrap();
+    let v4 = original.allocate_fake_ip("sample.test").unwrap();
+    let v6 = original.allocate_fake_ipv6("sample.test").unwrap();
+    let mut next = DnsResolver::from_config(Some(&config)).unwrap();
+    next.preserve_fake_ips(&original);
+    for ip in [IpAddr::V6(v4.to_ipv6_mapped()), IpAddr::V6(v6)] {
+        assert!(next.is_fake_ip(ip));
+        let (name, _guard) = next.lease_fake_ip(ip).unwrap();
+        assert_eq!(name, "sample.test");
+        assert_eq!(
+            original.lookup_fake_ip_addr(ip).as_deref(),
+            Some("sample.test")
+        );
+    }
+    assert!(next.lease_fake_ip(Ipv4Addr::LOCALHOST.into()).is_none());
 }

@@ -111,7 +111,8 @@ EXE、MSI 安装包和 ZIP 便携版已内置 **IceCore** 核心，并附带 Geo
 
 | 功能 | 可完成的操作 |
 | --- | --- |
-| 多内核与全协议支持 | 默认内置纯 Rust **IceCore**（支持 VLESS + REALITY/Vision/XHTTP、VMess、Trojan、Shadowsocks/SS2022、Hysteria v1/v2、TUIC v4/v5、WireGuard/AmneziaWG、AnyTLS、Mieru v3、Sudoku、ShadowTLS v3、Snell v4/v5、SSH、MASQUE、SSR、SOCKS4/5、HTTP/HTTPS 等 20+ 协议，内置 Chrome/Firefox/Safari 真实 uTLS 指纹与原生 Wintun 双栈 TUN），并可随时切换至 Mihomo。 |
+| 多内核与全协议支持 | 默认内置纯 Rust **IceCore**（支持 VLESS + REALITY/Vision/XHTTP、VMess、Trojan、Shadowsocks/SS2022、Hysteria v1/v2、TUIC v4/v5、WireGuard/AmneziaWG、AnyTLS、Mieru v3、Sudoku、ShadowTLS v3、Snell v4/v5、SSH、MASQUE、SSR、SOCKS4/5、HTTP/HTTPS 等 20+ 协议，内置 Chrome/Firefox/Safari 真实 uTLS 指纹、原生 Wintun 双栈 TUN、20 秒全链路拨号预算、FakeIP 活跃租约保护与断网自愈路由清理），并可随时切换至 Mihomo。 |
+| 软件锁定（App Lock） | 自动发现本机运行中进程与已安装应用（原生图标提取），支持手动选 `.exe`、锁定整个目录或输入进程名；强制指定软件**仅走代理（节点失效严格 Fail-Closed 阻断，绝不回退直连）**或**仅直连**，优先级高于规则/全局/直连路由模式；IceCore 下支持子进程链继承、热切换定向踢断受影响的旧连接（不重启 TUN）及实时诊断统计，实时连接右键即可一键锁定。 |
 | 节点与测速 | 可视化编辑节点参数，支持并发 TCPing、真连接延迟、UDP 连通性、下载速度与出口 IP 测试；支持自由排队与随时追加测速任务。 |
 | 订阅与分组 | 定时刷新订阅，按规则筛选节点，配置自定义请求头；支持分组拖拽排序、滚轮横向滚动与右键快捷移动，并可在订阅与本地分组间无损转换。 |
 | 路由与 DNS 分流 | 支持代理链、URLTest/Fallback/负载均衡策略组、DoT/DoH/DoQ 分流 DNS、IPv4/IPv6 FakeIP、按需 GeoIP/IP-CIDR 解析、AND/OR/NOT 组合规则及 Mihomo YAML 覆写。 |

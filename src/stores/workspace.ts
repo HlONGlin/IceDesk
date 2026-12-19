@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import type { Bootstrap, Connections, ImportPreview, LogEntry, NodeTraffic, Release, RuntimeStatus, Snapshot, SubscriptionProgress, TestKind, TestProgress, Toast, Traffic, UpdateProgress } from '../types/ipc';
 import type { DesktopSettings, GroupSort, Protocol, ServerProfile, ServerStore } from '../types/models';
 
-export type ModalName = 'options' | 'routing' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
+export type ModalName = 'options' | 'routing' | 'appLock' | 'dns' | 'groups' | 'node' | 'import' | 'share' | 'backup' | 'hotkeys' | 'uwp' | 'about' | 'paste' | 'move' | 'confirm';
 export interface Modal { name: ModalName; id?: string; ids?: string[]; protocol?: Protocol; mode?: 'chain' | 'balance' | 'custom'; tab?: string; text?: string; confirm?: () => Promise<unknown>; focusConfirm?: boolean }
 export type PendingImport = ImportPreview & { defaultTargetGroupId?: string };
 export type InspectorTab = 'logs' | 'proxies' | 'connections';

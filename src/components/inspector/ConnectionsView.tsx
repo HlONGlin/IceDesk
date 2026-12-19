@@ -7,7 +7,7 @@ import { desktop } from '../../lib/tauri';
 import { copy } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
 import type { Bootstrap, ClashConnection } from '../../types/ipc';
-import type { RouteAction, RoutingRule } from '../../types/models';
+import type { AppLockAction, AppLockRule, RouteAction, RoutingRule } from '../../types/models';
 import { Button, ContextMenu, Empty, IceSwitch, IconButton } from '../ui';
 
 const columns = ['host', 'chain', 'rule', 'network', 'inbound', 'process', 'bytes', 'duration'];
@@ -93,6 +93,51 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
     state.setSnapshot(await desktop.saveRouting(settings.routingProfiles.map(profile => profile.id === settings.activeRoutingProfileId ? { ...profile, rules: [rule, ...profile.rules] } : profile)));
     state.toast({ level: 'success', title: 'saved' });
   };
+  const lockAppFromConnection = async (row: ClashConnection, action: AppLockAction) => {
+    const processPath = row.metadata.processPath?.trim();
+    const processName = row.metadata.process?.trim();
+    if (!processPath && !processName) return;
+    const state = useWorkspace.getState();
+    const settings = state.data?.desktopSettings ?? data.desktopSettings;
+    const matchKind = processPath ? 'PROCESS_PATH' as const : 'PROCESS_NAME' as const;
+    const target = (processPath || processName)!;
+    const key = matchKind + ':' + target.replace(/\//g, '\\').toLowerCase();
+    const existing = settings.appLocks ?? [];
+    const baseName = processName || target.split(/[\\/]/).pop() || target;
+    const friendly = baseName.replace(/\.exe$/i, '');
+    const matched = existing.find(item => (item.matchKind + ':' + item.target.replace(/\//g, '\\').toLowerCase()) === key);
+    const nextRules: AppLockRule[] = matched
+      ? existing.map(item => item.id === matched.id ? { ...item, enabled: true, action, outboundTargetId: action === 'DIRECT' ? null : item.outboundTargetId } : item)
+      : [{
+          id: crypto.randomUUID(),
+          name: friendly,
+          enabled: true,
+          matchKind,
+          target,
+          processName: baseName,
+          action,
+          outboundTargetId: null,
+          includeChildren: false,
+        }, ...existing];
+    const wasDisabled = settings.appLocksEnabled === false;
+    const result = await desktop.saveAppLocks(
+      true,
+      settings.appLockCloseConnections ?? true,
+      settings.appLockStrictUnknown ?? false,
+      nextRules,
+    );
+    state.setSnapshot(result.snapshot);
+    const detailParts = [
+      wasDisabled ? t('appLockMasterAutoEnabled') : '',
+      result.closedConnections > 0 ? t('appLockClosedConns', { count: result.closedConnections }) : '',
+      (result.remainingConnections ?? 0) > 0 ? t('appLockRemainingConns', { count: result.remainingConnections }) : '',
+    ].filter(Boolean);
+    state.toast({
+      level: (result.remainingConnections ?? 0) > 0 ? 'warning' : 'success',
+      title: action === 'PROXY' ? t('appLockLockedProxyToast', { name: friendly }) : t('appLockLockedDirectToast', { name: friendly }),
+      detail: detailParts.length ? detailParts.join(' · ') : undefined,
+    });
+  };
   return <div className="inspector-body">
     <div className="inspector-toolbar">
       <label className="searchbox"><Search size={14} /><input type="search" aria-label={t('searchConnections')} placeholder={t('searchConnections')} value={term} onChange={event => setTerm(event.target.value)} /></label>
@@ -108,10 +153,12 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
       const row = contextRowRef.current;
       if (!row) return [];
       const host = row.metadata.host || row.metadata.destinationIP || '';
+      const hasProcess = Boolean(row.metadata.processPath?.trim() || row.metadata.process?.trim());
       return [
         { label: t('disconnect'), run: () => void attempt(() => desktop.disconnect(row.id)) },
         { label: t('copyHost'), disabled: !host, run: () => void attempt(() => copy(host)) },
         { label: t('addRule'), disabled: !host, children: ([['DIRECT', 'direct'], ['PROXY', 'proxy'], ['BLOCK', 'block']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => addRule(row, action)) })) },
+        { label: t('appLockThisApp'), disabled: !hasProcess, children: ([['PROXY', 'appLockProxyOnly'], ['DIRECT', 'appLockDirectOnly']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => lockAppFromConnection(row, action)) })) },
       ];
     }}><div ref={scroll} className="inspector-scroll" onContextMenuCapture={event => {
       const row = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-conn-id]');

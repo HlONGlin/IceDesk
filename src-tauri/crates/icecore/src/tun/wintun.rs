@@ -71,20 +71,24 @@ struct WintunSession {
 }
 
 impl WintunDevice {
-    pub(super) async fn open(config: &TunConfig) -> Result<Self> {
+    pub(super) async fn open(config: &TunConfig, telemetry: &crate::Telemetry) -> Result<Self> {
         let path = config
             .wintun_path
             .as_deref()
             .filter(|path| !path.is_empty())
             .unwrap_or("wintun.dll");
-        WintunSession::open_library(Path::new(path), config)
+        WintunSession::open_library(Path::new(path), config, telemetry)
             .await
             .map(|session| Self(Arc::new(session)))
     }
 }
 
 impl WintunSession {
-    async fn open_library(path: &Path, config: &TunConfig) -> Result<Self> {
+    async fn open_library(
+        path: &Path,
+        config: &TunConfig,
+        telemetry: &crate::Telemetry,
+    ) -> Result<Self> {
         let address = stack::parse_ipv4_config(config.ipv4.as_deref())?;
         let ipv6 = config
             .ipv6_enabled
@@ -97,7 +101,8 @@ impl WintunSession {
         }
         let (mut device, luid) = Self::create(path, config)?;
         if let Some(luid) = luid {
-            device.routes = Some(AutoRoutes::install(luid, address, ipv6).await?);
+            device.routes =
+                Some(AutoRoutes::install(luid, address, ipv6, telemetry.logs.clone()).await?);
         }
         Ok(device)
     }
@@ -148,12 +153,12 @@ impl WintunSession {
         });
         let tunnel_type = wide_string("IceDesk");
         let uuid = uuid::Uuid::new_v4();
-        let bytes = uuid.as_bytes();
+        let (data1, data2, data3, data4) = uuid.as_fields();
         let guid = Guid {
-            data1: u32::from_be_bytes(bytes[0..4].try_into().expect("UUID field length")),
-            data2: u16::from_be_bytes(bytes[4..6].try_into().expect("UUID field length")),
-            data3: u16::from_be_bytes(bytes[6..8].try_into().expect("UUID field length")),
-            data4: bytes[8..16].try_into().expect("UUID field length"),
+            data1,
+            data2,
+            data3,
+            data4: *data4,
         };
         let adapter = unsafe { create_adapter(adapter_name.as_ptr(), tunnel_type.as_ptr(), &guid) };
         if adapter.is_null() {
@@ -298,7 +303,10 @@ impl Drop for WintunSession {
     fn drop(&mut self) {
         // The worker borrows the read event, which WintunEndSession closes.
         drop(self.read_wait.take());
-        drop(self.routes.take());
+        if let Some(mut routes) = self.routes.take() {
+            // Drop retries only failed entries, before the adapter handle is closed.
+            let _ = routes.cleanup();
+        }
         unsafe {
             (self.end_session)(self.session as SessionHandle);
             (self.close_adapter)(self.adapter as AdapterHandle);
@@ -365,7 +373,7 @@ impl ReadWait {
         let (reply, arrived) = oneshot::channel();
         self.requests
             .as_ref()
-            .expect("Wintun wait worker is owned by the session")
+            .ok_or(io::ErrorKind::BrokenPipe)?
             .send(reply)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         let mut guard = CancelReadWait(Some(&self.cancel));

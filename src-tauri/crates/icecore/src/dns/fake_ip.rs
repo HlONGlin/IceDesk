@@ -1,10 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crate::error::{CoreError, Result};
+use tokio::time::Instant;
 
 const DEFAULT_FILTER: &[&str] = &[
     "localhost",
@@ -170,44 +172,142 @@ impl Ipv6Range {
     }
 }
 
+// Keep a mapping well beyond the one-second wire TTL. Only idle addresses
+// participate in recycling, so exhaustion never scans the entire pool.
+const RESERVATION: Duration = Duration::from_secs(60);
+const COOLDOWN: Duration = Duration::from_secs(30);
+
+struct Mapping {
+    domain: Arc<str>,
+    reusable: Instant,
+    active: usize,
+}
+
 pub(super) struct FakeIpPool {
-    first: u128,
+    next: Option<u128>,
     last: u128,
-    next: u128,
     by_domain: HashMap<Arc<str>, u128>,
-    by_ip: HashMap<u128, Arc<str>>,
+    by_ip: HashMap<u128, Mapping>,
+    idle: BTreeSet<(Instant, u128)>,
+}
+
+struct Lease {
+    pool: Arc<Mutex<FakeIpPool>>,
+    ip: u128,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = pool.by_ip.get_mut(&self.ip) {
+            entry.active -= 1;
+            if entry.active == 0 {
+                entry.reusable = entry.reusable.max(Instant::now() + COOLDOWN);
+                let deadline = entry.reusable;
+                pool.idle.insert((deadline, self.ip));
+            }
+        }
+    }
 }
 
 impl FakeIpPool {
     fn new(first: u128, last: u128) -> Self {
         Self {
-            first,
-            last,
-            next: first,
+            next: Some(first),
+            last: last.min(first.saturating_add(131_071)),
             by_domain: HashMap::new(),
             by_ip: HashMap::new(),
+            idle: BTreeSet::new(),
         }
     }
 
-    pub(super) fn allocate(&mut self, domain: String) -> u128 {
+    pub(super) fn allocate(&mut self, domain: String) -> Option<u128> {
+        self.allocate_at(domain, Instant::now())
+    }
+
+    fn allocate_at(&mut self, domain: String, now: Instant) -> Option<u128> {
+        let reusable = now + RESERVATION + COOLDOWN;
         if let Some(&ip) = self.by_domain.get(domain.as_str()) {
-            return ip;
+            let entry = self.by_ip.get_mut(&ip)?;
+            if entry.active == 0 {
+                self.idle.remove(&(entry.reusable, ip));
+                self.idle.insert((reusable, ip));
+            }
+            entry.reusable = reusable;
+            return Some(ip);
         }
-        let ip = self.next;
-        self.next = if self.next == self.last {
-            self.first
+        let ip = if let Some(ip) = self.next {
+            self.next = (ip < self.last).then(|| ip + 1);
+            ip
         } else {
-            self.next + 1
+            let &(deadline, ip) = self.idle.first()?;
+            if now < deadline {
+                return None;
+            }
+            self.idle.pop_first();
+            let old = self.by_ip.remove(&ip)?;
+            self.by_domain.remove(&old.domain);
+            ip
         };
         let domain: Arc<str> = domain.into();
-        if let Some(evicted) = self.by_ip.insert(ip, domain.clone()) {
-            self.by_domain.remove(&evicted);
-        }
+        self.by_ip.insert(
+            ip,
+            Mapping {
+                domain: domain.clone(),
+                reusable,
+                active: 0,
+            },
+        );
+        self.idle.insert((reusable, ip));
         self.by_domain.insert(domain, ip);
-        ip
+        Some(ip)
     }
 
     pub(super) fn lookup(&self, ip: u128) -> Option<String> {
-        self.by_ip.get(&ip).map(|domain| domain.to_string())
+        self.by_ip.get(&ip).map(|entry| entry.domain.to_string())
+    }
+
+    pub(super) fn lease(
+        pool: &Arc<Mutex<Self>>,
+        ip: u128,
+    ) -> Option<(String, Arc<dyn Send + Sync>)> {
+        let mut state = pool.lock().ok()?;
+        let entry = state.by_ip.get_mut(&ip)?;
+        let domain = entry.domain.to_string();
+        let deadline = entry.reusable;
+        entry.active += 1;
+        state.idle.remove(&(deadline, ip));
+        Some((
+            domain,
+            Arc::new(Lease {
+                pool: pool.clone(),
+                ip,
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leased_address_survives_wrap_and_cools_after_last_release() {
+        let pool = Arc::new(Mutex::new(FakeIpPool::new(1, 2)));
+        let past = Instant::now() - Duration::from_secs(300);
+        let alloc = |name: &str, now| pool.lock().unwrap().allocate_at(name.into(), now);
+        assert_eq!(alloc("one", past), Some(1));
+        assert_eq!(alloc("two", past), Some(2));
+        let (_, a) = FakeIpPool::lease(&pool, 1).unwrap();
+        let (_, b) = FakeIpPool::lease(&pool, 1).unwrap();
+        drop(a);
+        assert_eq!(alloc("three", Instant::now()), Some(2));
+        assert_eq!(alloc("four", Instant::now()), None);
+        drop(b);
+        assert_eq!(alloc("four", Instant::now()), None);
+        assert_eq!(alloc("four", Instant::now() + COOLDOWN), Some(1));
+        let state = pool.lock().unwrap();
+        assert!(!state.by_domain.contains_key("one"));
+        assert_eq!(state.lookup(1).as_deref(), Some("four"));
     }
 }

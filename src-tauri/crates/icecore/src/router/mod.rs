@@ -56,6 +56,7 @@ enum Predicate {
     GeoIp(String),
     ProcessName(String),
     ProcessPath(String),
+    ProcessDir(String),
     Network(Network),
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
@@ -185,6 +186,9 @@ impl Predicate {
             ProcessName if !value.is_empty() => {
                 ("PROCESS-NAME", Self::ProcessName(value.to_lowercase()))
             }
+            ProcessDir if !value.is_empty() => {
+                ("PROCESS-DIR", Self::ProcessDir(normalize_path(value)))
+            }
             ProcessPath if !value.is_empty() => {
                 ("PROCESS-PATH", Self::ProcessPath(normalize_path(value)))
             }
@@ -249,7 +253,7 @@ impl Predicate {
 
     fn uses_process(&self) -> bool {
         match self {
-            Self::ProcessName(_) | Self::ProcessPath(_) => true,
+            Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessDir(_) => true,
             Self::And(predicates) | Self::Or(predicates) => {
                 predicates.iter().any(Self::uses_process)
             }
@@ -296,22 +300,12 @@ impl Predicate {
                 process.eq_ignore_ascii_case(name)
                     || (!process.is_ascii() && process.to_lowercase() == *name)
             }),
-            Self::ProcessPath(path) => ctx.process_path.is_some_and(|process| {
-                if process.is_ascii() {
-                    process
-                        .bytes()
-                        .map(|b| {
-                            if b == b'/' {
-                                b'\\'
-                            } else {
-                                b.to_ascii_lowercase()
-                            }
-                        })
-                        .eq(path.bytes())
-                } else {
-                    normalize_path(process) == *path
-                }
-            }),
+            Self::ProcessDir(dir) => ctx
+                .process_path
+                .is_some_and(|path| crate::process::in_dir(path, dir)),
+            Self::ProcessPath(path) => ctx
+                .process_path
+                .is_some_and(|process| normalize_path(process) == *path),
             Self::Match => true,
             Self::Network(network) => ctx.meta.network == *network,
             Self::And(predicates) => predicates.iter().all(|predicate| predicate.matches(ctx)),
@@ -335,9 +329,7 @@ impl Predicate {
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    path.replace('/', "\\").to_lowercase()
-}
+use crate::process::normalize_path;
 
 struct CompiledRuleSet {
     id: usize,

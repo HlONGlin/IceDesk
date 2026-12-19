@@ -118,11 +118,28 @@ pub fn check_settings(app: &AppSettings, desktop: &DesktopSettings) -> Result<()
     Ok(())
 }
 
+pub fn has_active_app_locks(desktop: &DesktopSettings) -> bool {
+    desktop.app_locks_enabled
+        && desktop
+            .app_locks
+            .iter()
+            .any(|rule| rule.enabled && !rule.target.trim().is_empty())
+}
+
 pub fn build(snapshot: &Snapshot, port: u16, secret: &str) -> Result<Value> {
     compile(snapshot, port, secret).map(|runtime| runtime.config)
 }
 
 pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeConfig> {
+    compile_with_mode(snapshot, port, secret, None)
+}
+
+pub fn compile_with_mode(
+    snapshot: &Snapshot,
+    port: u16,
+    secret: &str,
+    mode_override: Option<RoutingMode>,
+) -> Result<RuntimeConfig> {
     let active = snapshot
         .store
         .selected_id
@@ -140,7 +157,7 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
         .routing_profiles
         .iter()
         .find(|route| route.id == desktop.active_routing_profile_id);
-    let mode = route.map_or(app.routing_mode, |route| route.mode);
+    let mode = mode_override.unwrap_or_else(|| route.map_or(app.routing_mode, |route| route.mode));
     let mut runtime = runtime_settings(app, desktop, port, secret)?;
     if let Some(raw) = active.custom_raw_yaml.as_deref() {
         let mut raw = yaml_object(raw)?;
@@ -156,6 +173,25 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
                 normalize_proxy(proxy.as_object_mut().ok_or(Error::InvalidYaml)?)?;
             }
             check_dialers(proxies)?;
+        }
+        if has_active_app_locks(desktop) {
+            if desktop.app_locks.iter().any(|r| {
+                r.enabled && r.action == AppLockAction::Proxy && r.outbound_target_id.is_some()
+            }) {
+                return Err(Error::Mapping(
+                    "App Lock custom node targets are not supported with raw Clash YAML profiles",
+                ));
+            }
+            let mut dummy_compiler = Compiler::new(&snapshot.store);
+            let app_lock_rules = compile_app_locks(&desktop.app_locks, &mut dummy_compiler)?;
+            if desktop.app_locks.iter().any(|r| r.enabled && r.action == AppLockAction::Proxy)
+                && !object_defines_outbound(&raw, "PROXY")
+            {
+                return Err(Error::Mapping(
+                    "App Lock Proxy-Only requires a PROXY group or proxy in custom Clash YAML",
+                ));
+            }
+            enforce_app_lock_on_object(&mut raw, &app_lock_rules, mode_override);
         }
         return Ok(RuntimeConfig {
             config: Value::Object(raw),
@@ -228,32 +264,43 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
             compiler.rollback(checkpoint);
         }
     }
-    let mut rules = Vec::new();
+    let app_lock_rules = if desktop.app_locks_enabled {
+        compile_app_locks(&desktop.app_locks, &mut compiler)?
+    } else {
+        Vec::new()
+    };
+    let has_app_locks = !app_lock_rules.is_empty();
+    let mut rules = app_lock_rules.clone();
+
     let mut dns_policy = Object::new();
     let domestic = dns_address(&app.domestic_dns, Some("DIRECT"));
-    for rule in route
-        .map_or(&app.routing_rules, |profile| &profile.rules)
-        .iter()
-        .filter(|rule| rule.enabled)
-    {
-        if let Some(compiled) = compile_rule(rule, &mut compiler)? {
-            rules.push(compiled);
-        }
-        if rule.action == RouteAction::Direct && rule.outbound_target_id.is_none() {
-            for domain in &rule.domains {
-                let (kind, domain) = domain_parts(domain);
-                let key = match kind {
-                    "DOMAIN" => domain.to_owned(),
-                    "DOMAIN-SUFFIX" => format!("+.{domain}"),
-                    "GEOSITE" => format!("geosite:{domain}"),
-                    _ => continue,
-                };
-                dns_policy.insert(key, json!([domestic]));
+    let mut providers = Object::new();
+    if mode == RoutingMode::Rule {
+        for rule in route
+            .map_or(&app.routing_rules, |profile| &profile.rules)
+            .iter()
+            .filter(|rule| rule.enabled)
+        {
+            if let Some(compiled) = compile_rule(rule, &mut compiler)? {
+                rules.push(compiled);
+            }
+            if rule.action == RouteAction::Direct && rule.outbound_target_id.is_none() {
+                for domain in &rule.domains {
+                    let (kind, domain) = domain_parts(domain);
+                    let key = match kind {
+                        "DOMAIN" => domain.to_owned(),
+                        "DOMAIN-SUFFIX" => format!("+.{domain}"),
+                        "GEOSITE" => format!("geosite:{domain}"),
+                        _ => continue,
+                    };
+                    dns_policy.insert(key, json!([domestic]));
+                }
             }
         }
+        let (remote_prov, provider_rules) = remote_providers(&app.remote_rule_sets)?;
+        providers = remote_prov;
+        rules.extend(provider_rules);
     }
-    let (providers, provider_rules) = remote_providers(&app.remote_rule_sets)?;
-    rules.extend(provider_rules);
     rules.push(format!(
         "MATCH,{}",
         if mode == RoutingMode::Direct || route.is_some_and(|profile| profile.id == "blocklist") {
@@ -262,7 +309,15 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
             "PROXY"
         }
     ));
-    runtime.insert("mode".into(), json!(mode_text(mode)));
+    let effective_mode = if has_app_locks && mode != RoutingMode::Rule {
+        RoutingMode::Rule
+    } else {
+        mode
+    };
+    runtime.insert("mode".into(), json!(mode_text(effective_mode)));
+    if has_app_locks {
+        runtime.insert("find-process-mode".into(), json!("always"));
+    }
     runtime.insert("geox-url".into(), geo_urls(&desktop.geo_source_mirror));
     runtime.insert("proxies".into(), json!(compiler.proxies));
     let mut groups = vec![json!({"name":"PROXY", "type":"select", "proxies":candidates})];
@@ -291,6 +346,9 @@ pub fn compile(snapshot: &Snapshot, port: u16, secret: &str) -> Result<RuntimeCo
                 normalize_proxy(proxy.as_object_mut().ok_or(Error::InvalidYaml)?)?;
             }
             check_dialers(proxies)?;
+        }
+        if has_app_locks {
+            enforce_app_lock_on_object(&mut runtime, &app_lock_rules, Some(mode));
         }
     }
     let owners = compiler
@@ -1220,6 +1278,130 @@ pub fn export_rules(store: &ServerStore, rules: &[RoutingRule]) -> Result<String
         document["x-icedesk-outbounds"] = Value::Object(targets);
     }
     serde_yaml_ng::to_string(&document).map_err(|_| Error::InvalidYaml)
+}
+
+fn object_defines_outbound(object: &Object, name: &str) -> bool {
+    let has_named = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("name").and_then(Value::as_str) == Some(name))
+            })
+    };
+    has_named("proxy-groups") || has_named("proxies")
+}
+
+/// Ensures App Lock rules always sit at the top of `rules`, `find-process-mode` stays `always`,
+/// and `mode` stays `rule` even after raw YAML or override YAML merging.
+fn enforce_app_lock_on_object(
+    object: &mut Object,
+    app_lock_rules: &[String],
+    forced_logical_mode: Option<RoutingMode>,
+) {
+    if app_lock_rules.is_empty() {
+        return;
+    }
+    let existing_mode = object
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let logical = forced_logical_mode.unwrap_or_else(|| match existing_mode.as_deref() {
+        Some("global") => RoutingMode::Global,
+        Some("direct") => RoutingMode::Direct,
+        _ => RoutingMode::Rule,
+    });
+    object.insert("mode".into(), json!("rule"));
+    object.insert("find-process-mode".into(), json!("always"));
+
+    let mut merged_rules: Vec<Value> = app_lock_rules.iter().map(|r| json!(r)).collect();
+    if logical == RoutingMode::Rule {
+        let lock_set: HashSet<&str> = app_lock_rules.iter().map(String::as_str).collect();
+        if let Some(existing) = object.get("rules").and_then(Value::as_array) {
+            for item in existing {
+                if item
+                    .as_str()
+                    .is_some_and(|rule| lock_set.contains(rule))
+                {
+                    continue;
+                }
+                merged_rules.push(item.clone());
+            }
+        }
+    } else {
+        merged_rules.push(json!(if logical == RoutingMode::Direct {
+            "MATCH,DIRECT"
+        } else {
+            "MATCH,PROXY"
+        }));
+    }
+    object.insert("rules".into(), Value::Array(merged_rules));
+}
+
+fn compile_app_locks(
+    locks: &[AppLockRule],
+    compiler: &mut Compiler<'_>,
+) -> Result<Vec<String>> {
+    let mut active: Vec<(usize, &AppLockRule)> = locks
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.enabled && !rule.target.trim().is_empty())
+        .collect();
+    // Match IceCore priority: exact path -> longest directory -> process name -> user order.
+    active.sort_by(|(idx_a, a), (idx_b, b)| {
+        let rank = |kind: AppLockMatchKind| match kind {
+            AppLockMatchKind::ProcessPath => 0u8,
+            AppLockMatchKind::ProcessDir => 1u8,
+            AppLockMatchKind::ProcessName => 2u8,
+        };
+        rank(a.match_kind)
+            .cmp(&rank(b.match_kind))
+            .then_with(|| {
+                if a.match_kind == AppLockMatchKind::ProcessDir {
+                    b.target.trim().len().cmp(&a.target.trim().len())
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    let mut rules = Vec::with_capacity(active.len());
+    for (_, lock) in active {
+        let raw_target = lock.target.trim();
+        let matcher = match lock.match_kind {
+            AppLockMatchKind::ProcessPath => criterion("PROCESS-PATH", raw_target)?,
+            AppLockMatchKind::ProcessName => criterion("PROCESS-NAME", raw_target)?,
+            AppLockMatchKind::ProcessDir => {
+                let normalized = raw_target
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_owned();
+                if normalized.is_empty() {
+                    continue;
+                }
+                let escaped = regex::escape(&normalized);
+                // Enforce component boundary so C:\Apps\Foo never matches C:\Apps\Foo2.
+                let pattern = format!(r"(?i)^{escaped}\\");
+                criterion("PROCESS-PATH-REGEX", &pattern)?
+            }
+        };
+        let outbound = match lock.action {
+            AppLockAction::Direct => "DIRECT".to_owned(),
+            AppLockAction::Proxy => match lock
+                .outbound_target_id
+                .as_deref()
+                .and_then(|target| target.split_once(':'))
+            {
+                Some(("node", id)) => compiler.node_with_hops(id)?,
+                Some(("group", id)) => compiler.group(id)?,
+                _ => "PROXY".to_owned(),
+            },
+        };
+        rules.push(format!("{matcher},{outbound}"));
+    }
+    Ok(rules)
 }
 
 fn compile_rule(rule: &RoutingRule, compiler: &mut Compiler<'_>) -> Result<Option<String>> {

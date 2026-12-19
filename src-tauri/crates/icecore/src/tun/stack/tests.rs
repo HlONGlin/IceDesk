@@ -101,7 +101,7 @@ async fn smoltcp_client_tcp_session_is_transparently_proxied() {
             Box::pin(async move {
                 let decision = router.route(&meta);
                 let outbound = resolver.resolve(&decision.target);
-                (meta, (decision, outbound))
+                (meta, (decision, outbound, Default::default()))
             })
         });
         let stop = CancellationToken::new();
@@ -319,7 +319,7 @@ async fn full_upload_queue_leaves_tcp_open_and_delivers_all_bytes_after_recovery
                 route: Arc::new(move |meta, _| {
                     let decision = router.route(&meta);
                     let outbound = outbound.clone();
-                    Box::pin(async move { (meta, (decision, Some(outbound))) })
+                    Box::pin(async move { (meta, (decision, Some(outbound), Default::default())) })
                 }),
                 should_sniff: Arc::new(|_| false),
                 dns: Arc::new(|| Arc::new(crate::dns::DnsResolver::default())),

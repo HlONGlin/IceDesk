@@ -381,3 +381,130 @@ fn fast_selector_covers_cross_group_front_hop_and_chain_nodes() {
         assert!(proxy_group.iter().any(|entry| entry == target));
     }
 }
+
+#[test]
+fn app_locks_prepend_rules_enforce_priority_and_override_global_and_direct_modes() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.find_process_mode = FindProcessMode::Off;
+    snapshot.desktop_settings.app_locks_enabled = true;
+    snapshot.desktop_settings.app_locks = vec![
+        AppLockRule {
+            id: "by-name".into(),
+            name: "Chrome".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessName,
+            target: "chrome.exe".into(),
+            process_name: "chrome.exe".into(),
+            action: AppLockAction::Proxy,
+            outbound_target_id: None,
+            include_children: false,
+        },
+        AppLockRule {
+            id: "by-dir".into(),
+            name: "Games".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessDir,
+            target: r"D:\Games\Example".into(),
+            process_name: String::new(),
+            action: AppLockAction::Direct,
+            outbound_target_id: None,
+            include_children: false,
+        },
+        AppLockRule {
+            id: "by-path".into(),
+            name: "Launcher".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessPath,
+            target: r"D:\Games\Example\launcher.exe".into(),
+            process_name: "launcher.exe".into(),
+            action: AppLockAction::Proxy,
+            outbound_target_id: None,
+            include_children: true,
+        },
+    ];
+
+    // Direct mode still evaluates App Lock rules at top, falling back to MATCH,DIRECT.
+    snapshot.desktop_settings.active_routing_profile_id = "direct".into();
+    let direct_cfg = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(direct_cfg["mode"], "rule");
+    assert_eq!(direct_cfg["find-process-mode"], "always");
+    let rules: Vec<&str> = direct_cfg["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rules[0],
+        r"PROCESS-PATH,D:\Games\Example\launcher.exe,PROXY"
+    );
+    assert_eq!(
+        rules[1],
+        r"PROCESS-PATH-REGEX,(?i)^D:\\Games\\Example\\,DIRECT"
+    );
+    assert_eq!(rules[2], "PROCESS-NAME,chrome.exe,PROXY");
+    assert_eq!(rules[3], "MATCH,DIRECT");
+
+    // Global mode falls back to MATCH,PROXY without executing Rule-mode rules.
+    snapshot.desktop_settings.active_routing_profile_id = "global".into();
+    let global_cfg = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(global_cfg["mode"], "rule");
+    let global_rules: Vec<&str> = global_cfg["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(global_rules.last().copied(), Some("MATCH,PROXY"));
+    assert_eq!(global_rules.len(), 4);
+}
+
+#[test]
+fn app_locks_survive_override_yaml_custom_yaml_and_runtime_mode_override() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.app_locks_enabled = true;
+    snapshot.desktop_settings.app_locks = vec![AppLockRule {
+        id: "lock-chrome".into(),
+        name: "Chrome".into(),
+        enabled: true,
+        match_kind: AppLockMatchKind::ProcessName,
+        target: "chrome.exe".into(),
+        process_name: "chrome.exe".into(),
+        action: AppLockAction::Proxy,
+        outbound_target_id: None,
+        include_children: false,
+    }];
+    // Override YAML tries to force direct mode, disable find-process-mode, and replace rules.
+    snapshot.desktop_settings.config_override_yaml_enabled = true;
+    snapshot.desktop_settings.config_override_yaml =
+        "mode: direct\nfind-process-mode: \"off\"\nrules:\n  - DOMAIN,example.com,DIRECT\n  - MATCH,DIRECT\n".into();
+
+    let cfg = compile_with_mode(&snapshot, 22022, "secret", Some(RoutingMode::Direct))
+        .unwrap()
+        .config;
+    assert_eq!(cfg["mode"], "rule");
+    assert_eq!(cfg["find-process-mode"], "always");
+    let rules: Vec<&str> = cfg["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(rules, vec!["PROCESS-NAME,chrome.exe,PROXY", "MATCH,DIRECT"]);
+
+    // Custom raw YAML defining a PROXY group receives prepended App Lock rules and forced rule/process mode.
+    snapshot.desktop_settings.config_override_yaml_enabled = false;
+    snapshot.store.servers[0].custom_raw_yaml = Some(
+        "mode: global\nfind-process-mode: \"off\"\nproxies:\n  - name: NodeA\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [NodeA]\nrules:\n  - MATCH,PROXY\n".into(),
+    );
+    let raw_cfg = build(&snapshot, 22022, "secret").unwrap();
+    assert_eq!(raw_cfg["mode"], "rule");
+    assert_eq!(raw_cfg["find-process-mode"], "always");
+    assert_eq!(raw_cfg["rules"][0], "PROCESS-NAME,chrome.exe,PROXY");
+
+    // Custom raw YAML without PROXY group explicitly errors instead of silently dropping Proxy-Only App Lock.
+    snapshot.store.servers[0].custom_raw_yaml = Some(
+        "proxies:\n  - name: NodeA\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nrules:\n  - MATCH,DIRECT\n".into(),
+    );
+    assert!(build(&snapshot, 22022, "secret").is_err());
+}

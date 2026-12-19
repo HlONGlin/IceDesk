@@ -21,7 +21,7 @@ export interface LogEntry { timestamp: string; level: string; source: 'app' | 'm
 export interface Traffic { proxyUp: number; proxyDown: number; directUp: number; directDown: number; sessionUp: number; sessionDown: number }
 export type NodeTraffic = Record<string, { uploadBytes: number; downloadBytes: number; todayUploadBytes: number; todayDownloadBytes: number }>;
 export interface ClashProxy { name: string; type: string; now?: string; all?: string[]; alive: boolean; history: { time: string; delay: number }[] }
-export interface ClashConnection { id: string; metadata: { host?: string; destinationIP?: string; destinationPort?: string; network: string; type: string; process?: string; processPath?: string; sourceIP?: string }; upload: number; download: number; start: string; chains: string[]; rule: string; rulePayload: string }
+export interface ClashConnection { id: string; metadata: { host?: string; destinationIP?: string; destinationPort?: string; network: string; type: string; process?: string; processPath?: string; appLockId?: string; sourceIP?: string }; upload: number; download: number; start: string; chains: string[]; rule: string; rulePayload: string }
 export interface Connections { uploadTotal: number; downloadTotal: number; connections: ClashConnection[] | null }
 export type TestKind = 'tcp' | 'delay' | 'udp' | 'download' | 'combined' | 'exitIp';
 export type GroupConversion = { kind: 'local'; group: LocalGroup } | { kind: 'subscription'; group: Subscription };
@@ -56,6 +56,49 @@ export interface UpdateProgress {
   done: boolean;
 }
 export interface UwpApp { sid: string; name: string; packageFamily: string; exempt: boolean }
+export interface LocalApp {
+  name: string;
+  processName: string;
+  path: string;
+  dir: string;
+  source: 'running' | 'installed' | 'manual' | string;
+  running: boolean;
+  pid: number | null;
+  iconDataUrl: string | null;
+}
+export interface AppLockDiagnostics {
+  policyGeneration: number;
+  enabled: boolean;
+  activeRuleCount: number;
+  tunRunning: boolean;
+  lookupFound: number;
+  lookupNotFound: number;
+  lookupAccessDenied: number;
+  lookupAmbiguous: number;
+  cacheHits: number;
+  cacheMisses: number;
+  lockedProxyHits: number;
+  lockedDirectHits: number;
+  lockedProxyBlocked: number;
+}
+export interface AppLockStatus {
+  running: boolean;
+  engine: string;
+  tunEnabled: boolean;
+  systemProxyMode: SystemProxyMode;
+  coverage: 'full_tun' | 'system_proxy_only' | 'manual_proxy_only' | 'stopped' | string;
+  supportsStrictUnknown?: boolean;
+  supportsChildProcess?: boolean;
+  supportsTargetedClose?: boolean;
+  diagnostics: AppLockDiagnostics | null;
+}
+export interface SaveAppLocksResult {
+  snapshot: Snapshot;
+  hotUpdated: boolean;
+  policyGeneration: number | null;
+  closedConnections: number;
+  remainingConnections?: number;
+}
 export interface Release { version: string; releasePage: string; notes: string }
 export interface GeoVersion { name: string; bytes: number; modifiedAt: number | null }
 export interface UpdateInfo { app: Release | null; mihomo: Release; geoVersions: GeoVersion[] }

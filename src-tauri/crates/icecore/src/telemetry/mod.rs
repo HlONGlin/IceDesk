@@ -94,6 +94,16 @@ pub struct TrafficSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_lock_id: Option<String>,
+    #[serde(default)]
+    pub policy_generation: u64,
     pub id: String,
     pub network: String,
     pub inbound: String,
@@ -116,6 +126,8 @@ struct Traffic {
 }
 
 struct ActiveConn {
+    identity: Option<crate::process::Identity>,
+    _lease: Option<Arc<dyn Send + Sync>>,
     snapshot: ConnectionSnapshot,
     traffic: Traffic,
     outbound_traffic: Arc<Traffic>,
@@ -142,6 +154,8 @@ struct QueueDrops {
 }
 
 pub struct Telemetry {
+    pub(crate) generation: Arc<AtomicU64>,
+    pub(crate) stats: Arc<crate::app_lock::Stats>,
     total: Traffic,
     rate: Traffic,
     active: RwLock<HashMap<String, Arc<ActiveConn>>>,
@@ -161,6 +175,8 @@ impl Default for Telemetry {
     fn default() -> Self {
         let (logs, startup_logs) = broadcast::channel(512);
         Self {
+            generation: Default::default(),
+            stats: Default::default(),
             total: Traffic::default(),
             rate: Traffic::default(),
             active: RwLock::default(),
@@ -186,7 +202,7 @@ impl Telemetry {
     pub(crate) fn subscribe_logs(&self) -> broadcast::Receiver<CoreLog> {
         self.startup_logs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| self.logs.subscribe())
     }
@@ -312,7 +328,7 @@ impl Telemetry {
     pub fn outbound_traffic_snapshot(&self) -> HashMap<String, (u64, u64)> {
         self.outbounds
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(tag, traffic)| {
                 (
@@ -333,7 +349,7 @@ impl Telemetry {
     }
 
     pub fn active_connection_count(&self) -> usize {
-        self.active.read().unwrap().len()
+        self.active.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub async fn wait_for_activity(&self) {
@@ -341,7 +357,7 @@ impl Telemetry {
     }
 
     pub fn connections_snapshot(&self) -> Vec<ConnectionSnapshot> {
-        let active = self.active.read().unwrap();
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         active
             .values()
             .map(|conn| {
@@ -353,8 +369,59 @@ impl Telemetry {
             .collect()
     }
 
+    // Publish the generation and select old flows under the same lock used
+    // for registration. Late arrivals from a previous snapshot self-cancel.
+    pub(crate) fn invalidate(
+        &self,
+        generation: Option<u64>,
+        mut matches: impl FnMut(&ConnectionSnapshot, Option<&crate::process::Identity>) -> bool,
+    ) -> (usize, Vec<String>) {
+        let active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = generation {
+            self.generation
+                .store(n, std::sync::atomic::Ordering::Release);
+        }
+        let mut ids = Vec::new();
+        let mut cancelled = 0;
+        for (id, c) in active.iter() {
+            if matches(&c.snapshot, c.identity.as_ref()) {
+                ids.push(id.clone());
+                if !c.cancellation.is_cancelled() {
+                    c.cancellation.cancel();
+                    cancelled += 1;
+                }
+            }
+        }
+        (cancelled, ids)
+    }
+
+    pub(crate) async fn wait_closed(
+        &self,
+        (cancelled, ids): (usize, Vec<String>),
+    ) -> crate::CloseConnectionsResult {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = {
+                let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+                ids.iter().filter(|id| active.contains_key(*id)).count()
+            };
+            if remaining == 0 || Instant::now() >= until {
+                return crate::CloseConnectionsResult {
+                    matched: ids.len(),
+                    cancelled,
+                    remaining,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     pub fn close_connection(&self, id: &str) -> bool {
-        if let Some(conn) = self.active.write().unwrap().remove(id) {
+        if let Some(conn) = self
+            .active
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
             conn.cancellation.cancel();
             true
         } else {
@@ -363,7 +430,7 @@ impl Telemetry {
     }
 
     pub fn close_all(&self) -> usize {
-        let mut active = self.active.write().unwrap();
+        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let count = active.len();
         for (_, conn) in active.drain() {
             conn.cancellation.cancel();
@@ -372,12 +439,32 @@ impl Telemetry {
     }
 
     pub fn register(self: &Arc<Self>, meta: &SessionMeta, route: RouteDecision) -> Connection {
+        self.register_routed(
+            meta,
+            route,
+            crate::app_lock::Context {
+                generation: self.policy_generation(),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn policy_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn register_routed(
+        self: &Arc<Self>,
+        meta: &SessionMeta,
+        route: RouteDecision,
+        context: crate::app_lock::Context,
+    ) -> Connection {
         let inbound = match meta.inbound {
             InboundKind::Socks5 => "SOCKS5",
             InboundKind::Http => "HTTP",
             InboundKind::Mixed => "MIXED",
         };
-        self.register_inbound(meta, route, inbound)
+        self.register_inbound(meta, route, inbound, context)
     }
 
     pub(crate) fn register_inbound(
@@ -385,18 +472,31 @@ impl Telemetry {
         meta: &SessionMeta,
         route: RouteDecision,
         inbound: &str,
+        context: crate::app_lock::Context,
     ) -> Connection {
-        let outbound_traffic = self.outbounds.read().unwrap().get(&route.target).cloned();
+        let outbound_traffic = self
+            .outbounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&route.target)
+            .cloned();
         let outbound_traffic = outbound_traffic.unwrap_or_else(|| {
             self.outbounds
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .entry(route.target.clone())
                 .or_default()
                 .clone()
         });
+        let process = context.identity.as_ref().filter(|_| context.visible);
         let conn = Arc::new(ActiveConn {
             snapshot: ConnectionSnapshot {
+                process_id: process.map(|i| i.pid),
+                process_path: process.map(|i| i.path.clone()),
+                process_name: process
+                    .and_then(|i| i.path.rsplit(['\\', '/']).next().map(str::to_owned)),
+                policy_generation: context.generation,
+                app_lock_id: context.lock_id,
                 id: meta.id.clone(),
                 network: match meta.network {
                     Network::Tcp => "tcp",
@@ -416,16 +516,18 @@ impl Telemetry {
             },
             traffic: Traffic::default(),
             outbound_traffic,
-            cancellation: CancellationToken::new(),
+            identity: context.identity,
+            _lease: context._lease,
+            cancellation: context.cancellation,
         });
-        if let Some(previous) = self
-            .active
-            .write()
-            .unwrap()
-            .insert(meta.id.clone(), conn.clone())
-        {
+        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        if context.generation != self.policy_generation() {
+            conn.cancellation.cancel();
+        }
+        if let Some(previous) = active.insert(meta.id.clone(), conn.clone()) {
             previous.cancellation.cancel();
         }
+        drop(active);
         self.activity.notify_one();
         self.external_activity.notify_one();
         Connection {
@@ -442,7 +544,11 @@ impl Telemetry {
         loop {
             if self.rate.upload.load(Relaxed) == 0
                 && self.rate.download.load(Relaxed) == 0
-                && self.active.read().unwrap().is_empty()
+                && self
+                    .active
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
                 && self.total.upload.load(Relaxed) == upload
                 && self.total.download.load(Relaxed) == download
             {
@@ -514,7 +620,11 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.conn.cancellation.cancel();
         let id = &self.conn.snapshot.id;
-        let mut active = self.telemetry.active.write().unwrap();
+        let mut active = self
+            .telemetry
+            .active
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if active
             .get(id)
             .is_some_and(|conn| Arc::ptr_eq(conn, &self.conn))

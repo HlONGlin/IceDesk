@@ -60,6 +60,10 @@ pub async fn save_desktop_settings(
             settings
                 .active_routing_profile_id
                 .clone_from(&current.active_routing_profile_id);
+            settings.app_locks_enabled = current.app_locks_enabled;
+            settings.app_lock_close_connections = current.app_lock_close_connections;
+            settings.app_lock_strict_unknown = current.app_lock_strict_unknown;
+            settings.app_locks.clone_from(&current.app_locks);
             snapshot.desktop_settings = settings;
             Ok(())
         })

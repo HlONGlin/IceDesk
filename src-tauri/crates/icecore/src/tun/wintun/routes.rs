@@ -76,6 +76,7 @@ extern "system" {
 
 #[derive(Default)]
 pub(super) struct AutoRoutes {
+    logs: Option<tokio::sync::broadcast::Sender<crate::CoreLog>>,
     addresses: Vec<UnicastRow>,
     routes: Vec<RouteRow>,
 }
@@ -85,8 +86,13 @@ impl AutoRoutes {
         luid: u64,
         ipv4: (Ipv4Addr, u8),
         ipv6: Option<(Ipv6Addr, u8)>,
+        logs: tokio::sync::broadcast::Sender<crate::CoreLog>,
     ) -> Result<Self> {
-        let mut guard = Self::default();
+        let mut guard = Self {
+            logs: Some(logs),
+            routes: vec![],
+            addresses: vec![],
+        };
         guard.add_address(luid, ipv4.0.into(), ipv4.1)?;
         if let Some((ip, prefix)) = ipv6 {
             guard.add_address(luid, ip.into(), prefix)?;
@@ -172,14 +178,57 @@ fn split_route(luid: u64, destination: IpAddr, prefix: u8) -> RouteRow {
     route
 }
 
+fn remove_owned<T>(rows: &mut Vec<T>, mut delete: impl FnMut(&T) -> u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    let mut failure = None;
+    for index in (0..rows.len()).rev() {
+        let status = delete(&rows[index]);
+        if status == 0 || status == ERROR_NOT_FOUND {
+            rows.remove(index);
+        } else {
+            failure = Some(status);
+        }
+    }
+    failure
+}
+
+impl AutoRoutes {
+    pub(super) fn cleanup(&mut self) -> io::Result<()> {
+        let route = remove_owned(&mut self.routes, |row| unsafe {
+            DeleteIpForwardEntry2(row)
+        });
+        let address = remove_owned(&mut self.addresses, |row| unsafe {
+            DeleteUnicastIpAddressEntry(row)
+        });
+        check(route.or(address).unwrap_or_default())
+    }
+}
+
 impl Drop for AutoRoutes {
     fn drop(&mut self) {
-        for route in self.routes.iter().rev() {
-            unsafe { DeleteIpForwardEntry2(route) };
+        // Also covers partially completed installs, including cancellation during DAD.
+        let Err(error) = self.cleanup().or_else(|_| self.cleanup()) else {
+            return;
+        };
+        if let Some(logs) = &self.logs {
+            crate::telemetry::emit_log(
+                logs,
+                "error",
+                format_args!(
+                    "[TUN] failed to remove {} routes and {} addresses after retries: {error}",
+                    self.routes.len(),
+                    self.addresses.len()
+                ),
+            );
         }
-        for address in self.addresses.iter().rev() {
-            unsafe { DeleteUnicastIpAddressEntry(address) };
-        }
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "[TUN] failed to remove {} routes and {} addresses: {error}\n",
+                self.routes.len(),
+                self.addresses.len()
+            ),
+        );
     }
 }
 
@@ -221,6 +270,25 @@ fn check(status: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_retries_only_failed_entries_in_reverse_order() {
+        let mut rows = vec![1, 2, 3];
+        let mut seen = Vec::new();
+        let failure = remove_owned(&mut rows, |row| {
+            seen.push(*row);
+            match row {
+                1 => windows_sys::Win32::Foundation::ERROR_NOT_FOUND,
+                2 => 5,
+                _ => 0,
+            }
+        });
+        assert_eq!(failure, Some(5));
+        assert_eq!(seen, [3, 2, 1]);
+        assert_eq!(rows, [2]);
+        assert_eq!(remove_owned(&mut rows, |_| 0), None);
+        assert!(rows.is_empty());
+    }
 
     #[test]
     fn split_routes_cover_both_families_and_use_on_link_next_hops() {

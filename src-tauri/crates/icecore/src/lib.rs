@@ -1,3 +1,8 @@
+mod app_lock;
+pub use config::{AppLockAction, AppLockConfig, AppLockRule, AppMatcher};
+pub use engine::{
+    AppLockDiagnostics, AppLockUpdateResult, CloseConnectionsResult, ConnectionFilter,
+};
 pub mod config;
 pub mod dns;
 pub mod engine;

@@ -68,7 +68,11 @@ use crate::{
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const APP_CONTAINER: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
 
+mod apps;
 mod autostart;
+pub use apps::{
+    extract_icon_data_url as app_icon_data_url, inspect_local_app, list_local_apps,
+};
 pub use autostart::handle_autostart_command;
 
 pub struct Windows {

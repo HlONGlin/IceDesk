@@ -1,5 +1,6 @@
 use super::{
-    builtin_profiles, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule, TEST_URL,
+    builtin_profiles, AppLockRule, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule,
+    TEST_URL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -292,6 +293,10 @@ pub struct DesktopSettings {
     pub default_fingerprint: String,
     pub hysteria_default_up: String,
     pub hysteria_default_down: String,
+    pub app_locks_enabled: bool,
+    pub app_lock_close_connections: bool,
+    pub app_lock_strict_unknown: bool,
+    pub app_locks: Vec<AppLockRule>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -380,6 +385,10 @@ impl Default for DesktopSettings {
             default_fingerprint: Default::default(),
             hysteria_default_up: Default::default(),
             hysteria_default_down: Default::default(),
+            app_locks_enabled: true,
+            app_lock_close_connections: true,
+            app_lock_strict_unknown: false,
+            app_locks: Vec::new(),
         }
     }
 }

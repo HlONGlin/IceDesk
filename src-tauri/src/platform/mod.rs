@@ -27,6 +27,19 @@ pub struct UwpApp {
     pub exempt: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalApp {
+    pub name: String,
+    pub process_name: String,
+    pub path: String,
+    pub dir: String,
+    pub source: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub icon_data_url: Option<String>,
+}
+
 pub trait PlatformService: Send + Sync {
     fn recover_proxy(&self) -> Result<bool>;
     fn set_system_proxy(&self, config: &ProxyApply) -> Result<()>;
@@ -158,6 +171,41 @@ pub fn watch_network_changes(
     #[cfg(not(windows))]
     {
         let _ = notify;
+        None
+    }
+}
+
+pub fn list_local_apps() -> Result<Vec<LocalApp>> {
+    #[cfg(windows)]
+    {
+        windows::list_local_apps()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+pub fn inspect_local_app(path: &Path) -> Result<LocalApp> {
+    #[cfg(windows)]
+    {
+        windows::inspect_local_app(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(crate::error::Error::Unsupported)
+    }
+}
+
+pub fn app_icon_data_url(path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::app_icon_data_url(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
         None
     }
 }

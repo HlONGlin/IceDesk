@@ -53,6 +53,8 @@ async fn e2e_mixed_inbound_routes_direct_proxy_and_reject_with_telemetry() {
             dns: None,
             tun: None,
             outbound_interface_index: None,
+            app_lock: None,
+            find_process: false,
         })
         .await
         .unwrap();
@@ -106,6 +108,8 @@ async fn e2e_mixed_inbound_routes_direct_proxy_and_reject_with_telemetry() {
             dns: None,
             tun: None,
             outbound_interface_index: None,
+            app_lock: None,
+            find_process: false,
         })
         .await
         .unwrap();
@@ -115,8 +119,9 @@ async fn e2e_mixed_inbound_routes_direct_proxy_and_reject_with_telemetry() {
         let mut http_client = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port))
             .await
             .unwrap();
-        let connect_req =
-            format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n");
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+        );
         http_client.write_all(connect_req.as_bytes()).await.unwrap();
         let mut resp = [0u8; 64];
         let n = http_client.read(&mut resp).await.unwrap();
@@ -205,6 +210,8 @@ async fn e2e_fakeip_restores_domain_for_native_geosite_routing() {
             }),
             tun: None,
             outbound_interface_index: None,
+            app_lock: None,
+            find_process: false,
         })
         .await
         .unwrap();
@@ -239,7 +246,10 @@ async fn e2e_fakeip_restores_domain_for_native_geosite_routing() {
         let mut reply = [0u8; 4];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[0], 0x05);
-        assert_ne!(reply[1], 0x00, "FakeIP mapped to GeoSite ads must be rejected");
+        assert_ne!(
+            reply[1], 0x00,
+            "FakeIP mapped to GeoSite ads must be rejected"
+        );
 
         engine.stop().await;
     })

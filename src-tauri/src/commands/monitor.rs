@@ -13,6 +13,9 @@ use crate::{
 
 #[tauri::command]
 pub async fn get_clash_mode(state: State<'_, AppState>) -> Result<RoutingMode> {
+    if let Some(mode) = state.core.mihomo_logical_mode().await {
+        return Ok(mode);
+    }
     let controller = match state.core.controller().await {
         Ok(controller) => controller,
         Err(Error::CoreUnavailable) => {

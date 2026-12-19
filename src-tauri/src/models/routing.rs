@@ -142,6 +142,57 @@ impl Default for RemoteRoutingRuleSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum AppLockAction {
+    #[serde(rename = "PROXY")]
+    #[default]
+    Proxy,
+    #[serde(rename = "DIRECT")]
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum AppLockMatchKind {
+    #[serde(rename = "PROCESS_PATH")]
+    #[default]
+    ProcessPath,
+    #[serde(rename = "PROCESS_DIR")]
+    ProcessDir,
+    #[serde(rename = "PROCESS_NAME")]
+    ProcessName,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppLockRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_kind: AppLockMatchKind,
+    pub target: String,
+    pub process_name: String,
+    pub action: AppLockAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_target_id: Option<String>,
+    pub include_children: bool,
+}
+
+impl Default for AppLockRule {
+    fn default() -> Self {
+        Self {
+            id: new_id(),
+            name: Default::default(),
+            enabled: true,
+            match_kind: Default::default(),
+            target: Default::default(),
+            process_name: Default::default(),
+            action: Default::default(),
+            outbound_target_id: None,
+            include_children: false,
+        }
+    }
+}
+
 pub fn builtin_profiles() -> Vec<RoutingProfile> {
     let skip_lan = RoutingRule {
         id: "lan".into(),

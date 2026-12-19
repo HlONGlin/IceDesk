@@ -282,16 +282,20 @@ pub(super) async fn run(
     let now = Instant::from_millis(0);
     let mut interface = Interface::new(interface_config, &mut stack_device, now);
     interface.set_any_ip(true);
+    let mut address_error = false;
     interface.update_ip_addrs(|addresses| {
-        addresses
+        address_error |= addresses
             .push(IpCidr::new(address.0.into(), address.1))
-            .expect("one IPv4 address fits in the interface address list");
+            .is_err();
         if let Some((address, prefix)) = ipv6 {
-            addresses
-                .push(IpCidr::new(address.into(), prefix))
-                .expect("one IPv6 address fits in the interface address list");
+            address_error |= addresses.push(IpCidr::new(address.into(), prefix)).is_err();
         }
     });
+    if address_error {
+        return Err(CoreError::InvalidConfig(
+            "TUN address capacity exceeded".into(),
+        ));
+    }
     interface
         .routes_mut()
         .add_default_ipv4_route(address.0)
@@ -569,10 +573,10 @@ fn accept_listeners(
         .collect::<Vec<_>>();
 
     for (handle, endpoints) in accepted {
-        let buffers = pending
-            .remove(&handle)
-            .expect("listener is pending")
-            .buffers;
+        let Some(listener) = pending.remove(&handle) else {
+            continue;
+        };
+        let buffers = listener.buffers;
         let Some((source, target, domain)) = endpoints else {
             sockets.remove(handle);
             continue;
@@ -602,14 +606,14 @@ fn accept_listeners(
         let events = events.clone();
         let wake = wake.clone();
         let task = tokio::spawn(async move {
-            let (meta, (decision, outbound)) = tokio::select! {
+            let (meta, (decision, outbound, context)) = tokio::select! {
                 biased;
                 _ = task_stop.cancelled() => return,
                 routed = (route)(meta, domain.clone()) => routed,
             };
             telemetry.log_route(&meta, &decision, domain.as_deref());
             let outbound_name = decision.target.clone();
-            let connection = telemetry.register(&meta, decision);
+            let connection = telemetry.register_routed(&meta, decision, context);
             let cancellation = connection.cancellation().clone();
             let result = dial_outbound(outbound, &meta.target, &cancellation, &task_stop).await;
             let stream = match result {
@@ -844,7 +848,9 @@ fn drive_flows(
                 if !socket.can_send() {
                     break;
                 }
-                let (bytes, offset) = flow.pending_download.as_mut().expect("download is queued");
+                let Some((bytes, offset)) = flow.pending_download.as_mut() else {
+                    break;
+                };
                 match socket.send_slice(&bytes[*offset..]) {
                     Ok(written) => {
                         *offset += written;

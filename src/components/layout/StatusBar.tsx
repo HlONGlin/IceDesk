@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Cable, ChevronDown, Cpu, Globe, LoaderCircle, Route, ShieldCheck } from 'lucide-react';
+import { ArrowDown, ArrowUp, Cable, ChevronDown, Cpu, Globe, LoaderCircle, Lock, Route, ShieldCheck } from 'lucide-react';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { errorMessage, routeName } from '../../i18n';
@@ -32,6 +32,9 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   const tunSwitchDisabled = Boolean(coreOperation) || (!tunEnabled && (!runtime.coreReady || !data.store.selectedId));
   const applyingTun = coreOperation === 'tun';
   const savedTunInactive = desktopSettings.tunEnabled && !tunEnabled;
+  const activeAppLocks = (desktopSettings.appLocksEnabled ?? true)
+    ? (desktopSettings.appLocks ?? []).filter(rule => rule.enabled).length
+    : 0;
   const nativeCore = runtime.coreVersion?.startsWith('IceCore');
   const engine = nativeCore ? 'IceCore' : 'Mihomo';
   const hasPort = settings.socksEnabled || settings.httpEnabled;
@@ -94,6 +97,13 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
         }
       });
     }}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
+    {activeAppLocks > 0 && <button
+      type="button"
+      className="status-chip status-applock is-on"
+      title={t('appLockStatusHint', { count: activeAppLocks })}
+      aria-label={t('appLockTitle')}
+      onClick={() => useWorkspace.getState().open({ name: 'appLock' })}
+    ><Lock size={13} aria-hidden="true" />{t('appLockShort', { count: activeAppLocks })}</button>}
     <div className={'status-active' + (runtime.running ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : activeName ?? t('noActive')}><i className={'status-dot pulse' + (runtime.running ? ' active' : '')} /><span>{activeName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className="exit-ip" type="button" onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
     {runtime.running && <button
       type="button"
@@ -110,6 +120,8 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   && prev.data.desktopSettings.tunEnabled === next.data.desktopSettings.tunEnabled
   && prev.data.desktopSettings.activeRoutingProfileId === next.data.desktopSettings.activeRoutingProfileId
   && prev.data.desktopSettings.routingProfiles === next.data.desktopSettings.routingProfiles
+  && prev.data.desktopSettings.appLocksEnabled === next.data.desktopSettings.appLocksEnabled
+  && prev.data.desktopSettings.appLocks === next.data.desktopSettings.appLocks
   && prev.data.store.selectedId === next.data.store.selectedId
   && prev.data.store.servers === next.data.store.servers
   && prev.data.runtimeStatus === next.data.runtimeStatus

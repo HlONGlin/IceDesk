@@ -5,15 +5,16 @@ use std::{
 };
 
 use icecore::{
-    AmneziaWgConfig, BalanceStrategy, CoreConfig, DnsConfig, InboundAuth, InboundConfig,
-    OutboundConfig, RealityConfig, RoutingMode as CoreMode, RuleConfig, RuleKind, SmuxConfig,
-    TlsConfig, TlsFragmentConfig, TransportConfig, TunConfig,
+    AmneziaWgConfig, AppLockAction as CoreAppLockAction, AppLockConfig as CoreAppLockConfig,
+    AppLockRule as CoreAppLockRule, AppMatcher as CoreAppMatcher, BalanceStrategy, CoreConfig,
+    DnsConfig, InboundAuth, InboundConfig, OutboundConfig, RealityConfig, RoutingMode as CoreMode,
+    RuleConfig, RuleKind, SmuxConfig, TlsConfig, TlsFragmentConfig, TransportConfig, TunConfig,
 };
 
 use crate::{
     models::{
-        LoadBalanceStrategy, Protocol, ProxyCompositionKind, RouteAction, RouteNetwork,
-        RoutingMode, ServerProfile, ServerStore,
+        AppLockAction, AppLockMatchKind, FindProcessMode, LoadBalanceStrategy, Protocol,
+        ProxyCompositionKind, RouteAction, RouteNetwork, RoutingMode, ServerProfile, ServerStore,
     },
     storage::db::Snapshot,
 };
@@ -2187,6 +2188,12 @@ pub fn compile_native_config_for_server(
         hosts,
         fake_ip_filter: merged_fake_ip_filter(&desktop.fake_ip_filter),
     };
+    let app_lock = compile_native_app_lock(snapshot, &mut compiler)?;
+    let has_active_app_lock = app_lock
+        .as_ref()
+        .is_some_and(|cfg| cfg.enabled && cfg.rules.iter().any(|r| r.enabled));
+    let find_process = desktop.find_process_mode != FindProcessMode::Off || has_active_app_lock;
+
     icecore::DnsResolver::from_config(Some(&dns)).ok()?;
     icecore::Router::new(mode, "PROXY".into(), &rules).ok()?;
 
@@ -2211,7 +2218,115 @@ pub fn compile_native_config_for_server(
         dns: Some(dns),
         tun: None,
         outbound_interface_index: None,
+        app_lock,
+        find_process,
     })
+}
+
+fn compile_native_app_lock(
+    snapshot: &Snapshot,
+    compiler: &mut OutboundCompiler<'_>,
+) -> Option<Option<CoreAppLockConfig>> {
+    let desktop = &snapshot.desktop_settings;
+    if desktop.app_locks.is_empty() && !desktop.app_lock_strict_unknown {
+        return Some(None);
+    }
+    let mut rules = Vec::with_capacity(desktop.app_locks.len());
+    for lock in &desktop.app_locks {
+        let target = lock.target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let matcher = match lock.match_kind {
+            AppLockMatchKind::ProcessPath => CoreAppMatcher::ProcessPath(target.to_owned()),
+            AppLockMatchKind::ProcessDir => CoreAppMatcher::ProcessDir(target.to_owned()),
+            AppLockMatchKind::ProcessName => CoreAppMatcher::ProcessName(target.to_owned()),
+        };
+        let action = match lock.action {
+            AppLockAction::Direct => CoreAppLockAction::DirectOnly,
+            AppLockAction::Proxy => {
+                let outbound = match lock
+                    .outbound_target_id
+                    .as_deref()
+                    .and_then(|t| t.split_once(':'))
+                {
+                    Some((kind @ ("node" | "group"), id)) => {
+                        if lock.enabled && desktop.app_locks_enabled {
+                            compiler.rule_target(kind, id)?
+                        } else {
+                            "PROXY".to_owned()
+                        }
+                    }
+                    _ => "PROXY".to_owned(),
+                };
+                CoreAppLockAction::ProxyOnly { outbound }
+            }
+        };
+        rules.push(CoreAppLockRule {
+            id: lock.id.clone(),
+            enabled: lock.enabled,
+            matcher,
+            action,
+            include_children: lock.include_children,
+        });
+    }
+    Some(Some(CoreAppLockConfig {
+        enabled: desktop.app_locks_enabled,
+        rules,
+        close_connections: desktop.app_lock_close_connections,
+        strict_unknown_process: desktop.app_lock_strict_unknown,
+    }))
+}
+
+/// Compile an `AppLockConfig` suitable for lock-free hot update (`IceCoreEngine::update_app_locks`)
+/// without rebuilding outbounds or restarting Wintun. Returns `None` if any active rule binds a
+/// custom node/group outbound that requires a full config reload.
+pub fn compile_hot_native_app_lock(snapshot: &Snapshot) -> Option<Option<CoreAppLockConfig>> {
+    let desktop = &snapshot.desktop_settings;
+    if desktop.app_locks_enabled
+        && desktop.app_locks.iter().any(|lock| {
+            lock.enabled
+                && lock.action == AppLockAction::Proxy
+                && lock.outbound_target_id.is_some()
+        })
+    {
+        return None;
+    }
+    if desktop.app_locks.is_empty() && !desktop.app_lock_strict_unknown {
+        return Some(None);
+    }
+    let rules = desktop
+        .app_locks
+        .iter()
+        .filter(|lock| !lock.target.trim().is_empty())
+        .map(|lock| {
+            let target = lock.target.trim().to_owned();
+            let matcher = match lock.match_kind {
+                AppLockMatchKind::ProcessPath => CoreAppMatcher::ProcessPath(target),
+                AppLockMatchKind::ProcessDir => CoreAppMatcher::ProcessDir(target),
+                AppLockMatchKind::ProcessName => CoreAppMatcher::ProcessName(target),
+            };
+            let action = match lock.action {
+                AppLockAction::Direct => CoreAppLockAction::DirectOnly,
+                AppLockAction::Proxy => CoreAppLockAction::ProxyOnly {
+                    outbound: "PROXY".to_owned(),
+                },
+            };
+            CoreAppLockRule {
+                id: lock.id.clone(),
+                enabled: lock.enabled,
+                matcher,
+                action,
+                include_children: lock.include_children,
+            }
+        })
+        .collect();
+    Some(Some(CoreAppLockConfig {
+        enabled: desktop.app_locks_enabled,
+        rules,
+        close_connections: desktop.app_lock_close_connections,
+        strict_unknown_process: desktop.app_lock_strict_unknown,
+    }))
 }
 
 fn rule_kind_name(kind: RuleKind) -> &'static str {
@@ -2228,6 +2343,7 @@ fn rule_kind_name(kind: RuleKind) -> &'static str {
         RuleKind::GeoIp => "GEOIP",
         RuleKind::ProcessName => "PROCESS-NAME",
         RuleKind::ProcessPath => "PROCESS-PATH",
+        RuleKind::ProcessDir => "PROCESS-DIR",
         RuleKind::Network => "NETWORK",
         RuleKind::RuleSet => "RULE-SET",
         RuleKind::And => "AND",

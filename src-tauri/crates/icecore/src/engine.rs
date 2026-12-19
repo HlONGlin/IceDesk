@@ -4,6 +4,12 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+#[cfg(test)]
+#[path = "app_lock_tests.rs"]
+mod app_lock_tests;
+#[path = "policy_api.rs"]
+mod policy_api;
+pub use policy_api::*;
 use tokio::{
     net::TcpListener,
     sync::{broadcast, watch, Mutex, OwnedSemaphorePermit, Semaphore},
@@ -42,6 +48,10 @@ struct Binding {
 
 #[derive(Clone)]
 struct Routing {
+    policy: Arc<crate::app_lock::AppLockPolicy>,
+    generation: u64,
+    find_process: bool,
+    network_interface: Option<u32>,
     router: Arc<Router>,
     mode: RoutingMode,
     resolver: Arc<dyn OutboundResolver>,
@@ -58,6 +68,10 @@ struct Routing {
 }
 
 struct Runtime {
+    network_generation: std::sync::atomic::AtomicU64,
+    tun_status: arc_swap::ArcSwapOption<CancellationToken>,
+    #[cfg(windows)]
+    injected_device: std::sync::atomic::AtomicBool,
     routing: ArcSwap<Routing>,
     routing_update: SyncMutex<()>,
     admission: Arc<Semaphore>,
@@ -72,7 +86,10 @@ impl Runtime {
     fn admit(&self) -> Option<OwnedSemaphorePermit> {
         // Resize the shared semaphore without retiring permits held by sessions
         // from earlier configurations. A reduced limit takes effect at once.
-        let mut capacity = self.admission_capacity.lock().unwrap();
+        let mut capacity = self
+            .admission_capacity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let limit = self.routing.load().max_connections;
         if limit > *capacity {
             self.admission.add_permits(limit - *capacity);
@@ -107,64 +124,48 @@ impl Runtime {
         })
     }
 
-    #[cfg(test)]
-    fn route(&self, meta: &mut SessionMeta, domain: Option<&str>, tun: bool) -> inbound::Route {
-        let routing = self.routing.load();
-        let mut domain = domain;
-        let mut destination_override = None;
-        if let Some(ip) = meta.target.ip() {
-            if let Some(fake_domain) = routing.dns.lookup_fake_ip_addr(ip) {
-                meta.target = TargetAddr::Domain(fake_domain, meta.target.port());
-                domain = None;
-            } else if routing.dns.is_fake_ip(ip) {
-                if let Some(sniffed) = domain {
-                    meta.target = TargetAddr::Domain(sniffed.to_owned(), meta.target.port());
-                    domain = None;
-                }
-            } else if Self::overrides_destination(&routing, tun) {
-                destination_override = domain;
-            }
-        }
-        let process_path = (routing.router.has_process_rules()
-            && routing.mode == RoutingMode::Rule)
-            .then(|| crate::process::lookup_process_path(meta.network, meta.source))
-            .flatten();
-        let process_name = process_path
-            .as_deref()
-            .and_then(|path| path.rsplit(['\\', '/']).next());
-        let cached_ips = if routing.mode == RoutingMode::Rule {
-            meta.target
-                .domain()
-                .map_or_else(Vec::new, |domain| routing.dns.cached_ips(domain))
-        } else {
-            Vec::new()
-        };
-        let decision = routing.router.route_with_context(
-            routing.mode,
-            meta,
-            (process_name, process_path.as_deref()),
-            Some(&routing.geo),
-            domain,
-            &cached_ips,
-        );
-        if let Some(host) = destination_override {
-            meta.target = TargetAddr::Domain(host.to_owned(), meta.target.port());
-        }
-        let outbound = routing.resolver.resolve(&decision.target);
-        (decision, outbound)
+    #[cfg(any(feature = "tun", test))]
+    async fn route_async(
+        &self,
+        meta: SessionMeta,
+        domain: Option<String>,
+        tun: bool,
+    ) -> (SessionMeta, inbound::Route) {
+        self.route_flow(meta, domain, tun, None).await
     }
 
-    async fn route_async(
+    async fn route_flow(
         &self,
         mut meta: SessionMeta,
         domain: Option<String>,
         tun: bool,
+        listener: Option<SocketAddr>,
     ) -> (SessionMeta, inbound::Route) {
-        let routing = self.routing.load();
+        use crate::{
+            app_lock::{self, Context},
+            process::Lookup,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        let deadline = tokio::time::Instant::now() + app_lock::BUDGET;
+        let routing = self.routing.load_full();
+        let remote = if tun {
+            match &meta.target {
+                TargetAddr::Ip(addr) => Some(*addr),
+                _ => None,
+            }
+        } else {
+            listener
+        };
+        let mut context = Context {
+            generation: routing.generation,
+            ..Default::default()
+        };
+        let mut unmapped = false;
         let mut sniffed = domain.as_deref();
         let mut destination_override = None;
         if let Some(ip) = meta.target.ip() {
-            if let Some(fake_domain) = routing.dns.lookup_fake_ip_addr(ip) {
+            if let Some((fake_domain, lease)) = routing.dns.lease_fake_ip(ip) {
+                context._lease = Some(lease);
                 meta.target = TargetAddr::Domain(fake_domain, meta.target.port());
                 sniffed = None;
             } else if routing.dns.is_fake_ip(ip) {
@@ -174,59 +175,138 @@ impl Runtime {
                 if let Some(host) = sniffed {
                     meta.target = TargetAddr::Domain(host.to_owned(), meta.target.port());
                     sniffed = None;
+                } else {
+                    unmapped = true;
                 }
             } else if Self::overrides_destination(&routing, tun) {
                 destination_override = sniffed;
             }
         }
-        let process_path = (routing.router.has_process_rules()
-            && routing.mode == RoutingMode::Rule)
-            .then(|| crate::process::lookup_process_path(meta.network, meta.source))
-            .flatten();
-        let process_name = process_path
-            .as_deref()
-            .and_then(|path| path.rsplit(['\\', '/']).next());
-        let mut cached_ips = if routing.mode == RoutingMode::Rule {
-            meta.target
-                .domain()
-                .map_or_else(Vec::new, |host| routing.dns.cached_ips(host))
-        } else {
-            Vec::new()
-        };
-        let decision = match routing.router.route_or_need_ip(
-            routing.mode,
-            &meta,
-            (process_name, process_path.as_deref()),
-            Some(&routing.geo),
-            sniffed,
-            &cached_ips,
-        ) {
-            RouteLookup::Matched(decision) => decision,
-            RouteLookup::NeedIp => {
-                if routing.dns_config.is_some() {
-                    if let Some(host) = meta.target.domain().or(sniffed) {
-                        cached_ips = routing.dns.resolve_for_routing(host).await;
-                    }
+        let stats = &self.telemetry.stats;
+        context.visible = routing.find_process
+            || routing.policy.config.enabled
+            || routing.router.has_process_rules();
+        // Keep private attribution for selective closure when the first lock is added.
+        // A remote explicit-proxy client has no local owner.
+        let local = tun
+            || meta.source.ip().to_canonical().is_loopback()
+            || listener.is_some_and(|a| a.ip().to_canonical() == meta.source.ip().to_canonical());
+        if local {
+            let (lookup, hit) = tokio::time::timeout_at(
+                deadline,
+                crate::process::identify(
+                    meta.network,
+                    meta.source,
+                    remote,
+                    routing.policy.needs_ancestors,
+                ),
+            )
+            .await
+            .unwrap_or((Lookup::NotFound, false));
+            if hit { &stats.hits } else { &stats.misses }.fetch_add(1, Relaxed);
+            let counter = match lookup {
+                Lookup::Found(i) => {
+                    context.identity = Some(i);
+                    &stats.found
                 }
-                routing.router.route_with_context(
-                    routing.mode,
-                    &meta,
-                    (process_name, process_path.as_deref()),
-                    Some(&routing.geo),
-                    sniffed,
-                    &cached_ips,
-                )
+                Lookup::AccessDenied => &stats.denied,
+                Lookup::NotFound => &stats.missing,
+                Lookup::Ambiguous => &stats.ambiguous,
+            };
+            counter.fetch_add(1, Relaxed);
+        }
+        let identity = context.identity.as_ref();
+        let matched = local.then(|| routing.policy.select(identity)).flatten();
+        context.lock_id = matched.map(|r| r.id.clone());
+        let proxy =
+            matched.is_some_and(|r| matches!(r.action, crate::AppLockAction::ProxyOnly { .. }));
+        let forced = local
+            .then(|| routing.policy.decide(identity.is_none(), matched, stats))
+            .flatten();
+        let process_path = identity.map(|i| i.path.as_str());
+        let process_name = process_path.and_then(|path| path.rsplit(['\\', '/']).next());
+        let mut decision = if unmapped {
+            app_lock::reject("UNMAPPED-FAKE-IP")
+        } else if let Some(lock) = forced {
+            lock
+        } else {
+            let mut cached_ips = if routing.mode == RoutingMode::Rule {
+                meta.target
+                    .domain()
+                    .map_or_else(Vec::new, |host| routing.dns.cached_ips(host))
+            } else {
+                Vec::new()
+            };
+            match routing.router.route_or_need_ip(
+                routing.mode,
+                &meta,
+                (process_name, process_path),
+                Some(&routing.geo),
+                sniffed,
+                &cached_ips,
+            ) {
+                RouteLookup::Matched(decision) => decision,
+                RouteLookup::NeedIp => {
+                    if routing.dns_config.is_some() {
+                        if let Some(host) = meta.target.domain().or(sniffed) {
+                            cached_ips = tokio::time::timeout_at(
+                                deadline,
+                                routing.dns.resolve_for_routing(host),
+                            )
+                            .await
+                            .unwrap_or_default();
+                        }
+                    }
+                    routing.router.route_with_context(
+                        routing.mode,
+                        &meta,
+                        (process_name, process_path),
+                        Some(&routing.geo),
+                        sniffed,
+                        &cached_ips,
+                    )
+                }
             }
         };
         if let Some(host) = destination_override {
             meta.target = TargetAddr::Domain(host.to_owned(), meta.target.port());
         }
-        let outbound = routing.resolver.resolve(&decision.target);
-        (meta, (decision, outbound))
+        let mut outbound = routing.resolver.resolve(&decision.target);
+        if decision.rule == "APP-LOCK-BLOCKED"
+            || (matched.is_some()
+                && (if proxy {
+                    !routing
+                        .registry
+                        .as_ref()
+                        .is_some_and(|registry| registry.proxy_only(&decision.target))
+                } else {
+                    !outbound.as_ref().is_some_and(|o| o.kind() == "DIRECT")
+                }))
+        {
+            if decision.rule == "APP-LOCK" {
+                decision = app_lock::reject("INVALID-LOCK-OUTBOUND");
+            }
+            outbound = None;
+        }
+        if outbound.is_none() && matched.is_none() && decision.rule != "APP-LOCK-BLOCKED" {
+            return (meta, (decision, None, context));
+        }
+        let dial = app_lock::Dial {
+            outbound,
+            deadline,
+            token: context.cancellation.clone(),
+            generation: routing.generation,
+            current: self.telemetry.generation.clone(),
+            locked_proxy: proxy.then(|| stats.clone()),
+        };
+        (meta, (decision, Some(Arc::new(dial)), context))
     }
 
     fn update_routing(&self, update: impl FnOnce(&mut Routing)) {
-        let _writer = self.routing_update.lock().unwrap();
+        let _writer = self
+            .routing_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut routing = (**self.routing.load()).clone();
         update(&mut routing);
         self.routing.store(Arc::new(routing));
@@ -290,6 +370,7 @@ impl Listener {
                     };
                     (binding.kind, routing.auth.clone(), permit)
                 };
+                let listener_addr = stream.local_addr().ok();
                 let session = runtime.clone();
                 let session_guard = runtime.sessions.subscribe();
                 tokio::spawn(async move {
@@ -305,9 +386,9 @@ impl Listener {
                         (
                             |meta, domain| {
                                 let runtime = session.clone();
-                                Box::pin(
-                                    async move { runtime.route_async(meta, domain, false).await },
-                                )
+                                Box::pin(async move {
+                                    runtime.route_flow(meta, domain, false, listener_addr).await
+                                })
                             },
                             |target| session.should_sniff(target, false),
                         ),
@@ -358,6 +439,8 @@ impl IceCoreEngine {
 
     /// Checks the compiled configuration without binding sockets or starting tasks.
     pub fn validate_config(config: &CoreConfig) -> Result<()> {
+        #[cfg(all(windows, feature = "tun"))]
+        validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
         endpoints(&config.inbound)?;
         compile(config, None, None, &Telemetry::new().logs)?;
         Ok(())
@@ -391,6 +474,9 @@ impl IceCoreEngine {
             routing.geo = geo;
         }
         let external_tun = !cfg!(windows) || tun_device.is_some();
+        if !external_tun {
+            validate_auto_routes(routing.tun.as_ref(), routing.network_interface)?;
+        }
         let tun_config = routing.tun.clone();
         #[cfg(not(feature = "tun"))]
         let tun = {
@@ -410,6 +496,10 @@ impl IceCoreEngine {
 
         let max_connections = routing.max_connections;
         let runtime = Arc::new(Runtime {
+            network_generation: Default::default(),
+            tun_status: arc_swap::ArcSwapOption::empty(),
+            #[cfg(windows)]
+            injected_device: std::sync::atomic::AtomicBool::new(external_tun),
             routing: ArcSwap::from_pointee(routing),
             routing_update: SyncMutex::new(()),
             admission: Arc::new(Semaphore::new(max_connections)),
@@ -435,6 +525,7 @@ impl IceCoreEngine {
             }
             None => None,
         };
+        runtime.publish_tun(tun.as_ref());
         let sampler = {
             let runtime = runtime.clone();
             tokio::spawn(async move { runtime.telemetry.sample_rates(&runtime.stop).await })
@@ -478,6 +569,9 @@ impl IceCoreEngine {
                     "a TUN device is already attached".into(),
                 ));
             }
+            if let Some(mut stale) = lifecycle.tun.take() {
+                stale.stop().await;
+            }
             let tun = TunHandle::start_with_device(
                 &config,
                 device,
@@ -485,8 +579,13 @@ impl IceCoreEngine {
                 self.runtime.tun_services(),
             )
             .await?;
+            #[cfg(windows)]
+            self.runtime
+                .injected_device
+                .store(true, std::sync::atomic::Ordering::Release);
             self.runtime
                 .update_routing(|routing| routing.tun = Some(config.clone()));
+            self.runtime.publish_tun(Some(&tun));
             lifecycle.tun_config = Some(config);
             lifecycle.external_tun = true;
             lifecycle.tun = Some(tun);
@@ -497,22 +596,29 @@ impl IceCoreEngine {
     pub async fn detach_tun(&self) {
         let runtime = self.runtime.clone();
         let lifecycle = self.lifecycle.clone();
-        tokio::spawn(async move {
+        if let Err(error) = tokio::spawn(async move {
             let mut lifecycle = lifecycle.lock().await;
             if let Some(mut tun) = lifecycle.tun.take() {
                 tun.stop().await;
             }
+            runtime.publish_tun(None);
             lifecycle.tun_config = None;
             runtime.update_routing(|routing| routing.tun = None);
         })
         .await
-        .expect("TUN detach task panicked");
+        {
+            self.runtime
+                .telemetry
+                .log("error", format_args!("[TUN] detach failed: {error}"));
+        }
     }
 
     pub fn is_tun_running(&self) -> bool {
-        self.lifecycle
-            .try_lock()
-            .is_ok_and(|lifecycle| lifecycle.tun.as_ref().is_some_and(TunHandle::is_running))
+        self.runtime
+            .tun_status
+            .load()
+            .as_ref()
+            .is_some_and(|token| !token.is_cancelled())
     }
 
     pub fn telemetry(&self) -> &Arc<Telemetry> {
@@ -537,7 +643,11 @@ impl IceCoreEngine {
     }
 
     pub fn select_proxy(&self, group: &str, target: &str) -> Result<()> {
-        let _writer = self.runtime.routing_update.lock().unwrap();
+        let _writer = self
+            .runtime
+            .routing_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.runtime.stop.is_cancelled() {
             return Err(CoreError::Closed);
         }
@@ -562,33 +672,28 @@ impl IceCoreEngine {
     }
 
     pub fn on_network_change(&self, outbound_interface_index: Option<u32>) -> Result<()> {
-        let _writer = self.runtime.routing_update.lock().unwrap();
+        let _writer = self
+            .runtime
+            .routing_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.runtime.stop.is_cancelled() {
             return Err(CoreError::Closed);
         }
         let mut routing = (**self.runtime.routing.load()).clone();
-        let mut dns = DnsResolver::from_config_with_interface(
-            routing.dns_config.as_ref(),
-            outbound_interface_index,
-        )?;
-        dns.preserve_fake_ips(&routing.dns);
-        dns.set_geo(routing.geo.clone());
-        dns.set_logs(&self.runtime.telemetry.logs);
-        let dns = Arc::new(dns);
-        if let Some(old_registry) = &routing.registry {
-            let new_registry = registry(&routing.outbounds, outbound_interface_index, dns.clone())?;
-            for group in old_registry.group_states() {
-                if group.kind == "Selector" {
-                    if let Some(target) = group.now {
-                        new_registry.select(&group.name, &target)?;
-                    }
-                }
-            }
-            routing.resolver = new_registry.clone();
-            routing.registry = Some(new_registry);
+        #[cfg(windows)]
+        if !self
+            .runtime
+            .injected_device
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            validate_auto_routes(routing.tun.as_ref(), outbound_interface_index)?;
         }
-        routing.dns = dns;
+        rebind_network(&self.runtime, &mut routing, outbound_interface_index)?;
         self.runtime.routing.store(Arc::new(routing));
+        self.runtime
+            .network_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.runtime.telemetry.log("info", format_args!(
             "[Core] network changed; refreshed DNS and outbound interface {outbound_interface_index:?}",
         ));
@@ -652,6 +757,11 @@ impl IceCoreEngine {
         config: CoreConfig,
         resolver: Option<Arc<dyn OutboundResolver>>,
     ) -> Result<()> {
+        // Include time queued behind an earlier lifecycle operation.
+        let network_generation = self
+            .runtime
+            .network_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let endpoints = endpoints(&config.inbound)?;
         let runtime = self.runtime.clone();
         let lifecycle = self.lifecycle.clone();
@@ -687,22 +797,23 @@ impl IceCoreEngine {
                 *external_tun,
                 routing,
                 endpoints,
+                network_generation,
             )
             .await
         })
         .await
-        .expect("reload task panicked")
+        .map_err(std::io::Error::other)?
     }
 
     pub async fn stop(&self) {
         self.runtime.stop.cancel();
         let runtime = self.runtime.clone();
         let lifecycle = self.lifecycle.clone();
-        tokio::spawn(async move {
+        if let Err(error) = tokio::spawn(async move {
             let mut lifecycle = lifecycle.lock().await;
             runtime.update_routing(|routing| routing.bindings.clear());
             for listener in lifecycle.listeners.drain(..) {
-                let _ = listener.task.await;
+                join_worker(&runtime, "listener", listener.task).await;
             }
             if let Some(mut tun) = lifecycle.tun.take() {
                 tun.stop().await;
@@ -710,11 +821,15 @@ impl IceCoreEngine {
             runtime.telemetry.close_all();
             runtime.sessions.closed().await;
             if let Some(sampler) = lifecycle.sampler.take() {
-                let _ = sampler.await;
+                join_worker(&runtime, "sampler", sampler).await;
             }
         })
         .await
-        .expect("shutdown task panicked");
+        {
+            self.runtime
+                .telemetry
+                .log("error", format_args!("[Core] shutdown failed: {error}"));
+        }
     }
 }
 
@@ -729,6 +844,14 @@ pub(crate) fn registry(
     interface: Option<u32>,
     dns: Arc<DnsResolver>,
 ) -> Result<Arc<OutboundRegistry>> {
+    if configs
+        .iter()
+        .any(|config| config.name() == "DIRECT" && !matches!(config, OutboundConfig::Direct { .. }))
+    {
+        return Err(CoreError::InvalidConfig(
+            "DIRECT is reserved for a direct outbound".into(),
+        ));
+    }
     if configs.iter().any(|config| config.name() == "DIRECT") {
         return OutboundRegistry::from_configs_with_context(configs, interface, Some(dns));
     }
@@ -781,6 +904,12 @@ fn compile(
         }
     };
     Ok(Routing {
+        policy: Arc::new(crate::app_lock::AppLockPolicy::compile(
+            config.app_lock.clone(),
+        )?),
+        generation: 0,
+        find_process: config.find_process,
+        network_interface: config.outbound_interface_index,
         router: Arc::new(Router::with_rule_sets(
             config.mode,
             config.default_proxy.clone(),
@@ -824,6 +953,53 @@ fn endpoints(config: &InboundConfig) -> Result<Vec<(SocketAddr, InboundKind)>> {
     Ok(endpoints)
 }
 
+impl Runtime {
+    fn publish_tun(&self, tun: Option<&TunHandle>) {
+        self.tun_status
+            .store(tun.map(|handle| Arc::new(handle.status_token())));
+    }
+}
+
+async fn join_worker(runtime: &Runtime, name: &str, task: JoinHandle<()>) {
+    if let Err(error) = task.await {
+        runtime
+            .telemetry
+            .log("error", format_args!("[Core] {name} task failed: {error}"));
+    }
+}
+
+fn validate_auto_routes(tun: Option<&TunConfig>, interface: Option<u32>) -> Result<()> {
+    if tun.is_some_and(|t| t.enabled && t.auto_route) && interface.unwrap_or_default() == 0 {
+        return Err(CoreError::InvalidConfig(
+            "Wintun auto_route requires a nonzero physical outbound_interface_index".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn rebind_network(runtime: &Runtime, routing: &mut Routing, interface: Option<u32>) -> Result<()> {
+    let mut dns = DnsResolver::from_config_with_interface(routing.dns_config.as_ref(), interface)?;
+    dns.preserve_fake_ips(&routing.dns);
+    dns.set_geo(routing.geo.clone());
+    dns.set_logs(&runtime.telemetry.logs);
+    let dns = Arc::new(dns);
+    if let Some(old_registry) = &routing.registry {
+        let new_registry = registry(&routing.outbounds, interface, dns.clone())?;
+        for group in old_registry.group_states() {
+            if group.kind == "Selector" {
+                if let Some(target) = group.now {
+                    new_registry.select(&group.name, &target)?;
+                }
+            }
+        }
+        routing.resolver = new_registry.clone();
+        routing.registry = Some(new_registry);
+    }
+    routing.dns = dns;
+    routing.network_interface = interface;
+    Ok(())
+}
+
 async fn apply_reload(
     runtime: &Arc<Runtime>,
     listeners: &mut Vec<Listener>,
@@ -832,7 +1008,11 @@ async fn apply_reload(
     external_tun: bool,
     mut routing: Routing,
     endpoints: Vec<(SocketAddr, InboundKind)>,
+    network_generation: u64,
 ) -> Result<()> {
+    if !external_tun {
+        validate_auto_routes(routing.tun.as_ref(), routing.network_interface)?;
+    }
     let mut reused = Vec::new();
     let mut prepared = Vec::new();
     let mut overlapping = Vec::new();
@@ -874,7 +1054,7 @@ async fn apply_reload(
         {
             let listener = listeners.swap_remove(index);
             listener.stop.cancel();
-            let _ = listener.task.await;
+            join_worker(runtime, "released listener", listener.task).await;
             released.push(listener.binding);
         } else {
             index += 1;
@@ -904,7 +1084,9 @@ async fn apply_reload(
     }
 
     #[cfg(not(feature = "tun"))]
-    let _ = (tun, tun_config, external_tun);
+    let _ = (tun, tun_config);
+    #[cfg(feature = "tun")]
+    let previous_tun = tun_config.clone();
     #[cfg(feature = "tun")]
     if let Err(error) =
         apply_tun_reload(runtime, tun, tun_config, routing.tun.as_ref(), external_tun).await
@@ -923,16 +1105,68 @@ async fn apply_reload(
         return Err(error);
     }
 
-    routing.bindings.extend(reused.iter().copied());
-    routing
-        .bindings
-        .extend(prepared.iter().map(|&(binding, _)| binding));
-    {
-        let _writer = runtime.routing_update.lock().unwrap();
+    // Keep network changes serialized through publication, never across an await.
+    let mut closing = policy_api::PolicyClosures::default();
+    let commit = (|| -> Result<()> {
+        let _writer = runtime
+            .routing_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let current = runtime.routing.load();
+        if runtime
+            .network_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != network_generation
+        {
+            let interface = current.network_interface;
+            if !external_tun {
+                validate_auto_routes(routing.tun.as_ref(), interface)?;
+            }
+            rebind_network(runtime, &mut routing, interface)?;
+        }
+        routing.bindings.extend(reused.iter().copied());
+        routing
+            .bindings
+            .extend(prepared.iter().map(|&(binding, _)| binding));
         routing.geo = current.geo.clone();
         routing.dns.set_geo(routing.geo.clone());
+        closing = runtime.publish_policy(&current, &mut routing, false);
         runtime.routing.store(Arc::new(routing));
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        drop(prepared);
+        for binding in released {
+            match TcpListener::bind(binding.actual).await {
+                Ok(socket) => listeners.push(Listener::spawn(runtime.clone(), binding, socket)),
+                Err(_) => runtime.update_routing(|routing| {
+                    routing
+                        .bindings
+                        .retain(|entry| entry.actual != binding.actual);
+                }),
+            }
+        }
+        #[cfg(feature = "tun")]
+        if !external_tun && !same_tun_config(tun_config.as_ref(), previous_tun.as_ref()) {
+            // Never restart the rejected configuration if restoring the previous one fails.
+            if let Some(mut rejected) = tun.take() {
+                rejected.stop().await;
+            }
+            runtime.publish_tun(None);
+            *tun_config = previous_tun;
+            if let Some(previous) = tun_config.as_ref().filter(|config| config.enabled) {
+                let restored = TunHandle::start(previous, &runtime.stop, runtime.tun_services())
+                    .await
+                    .map_err(|rollback| {
+                        CoreError::Protocol(format!(
+                            "network rebind failed: {error}; TUN rollback failed: {rollback}"
+                        ))
+                    })?;
+                *tun = Some(restored);
+                runtime.publish_tun(tun.as_ref());
+            }
+        }
+        return Err(error);
     }
     let mut retired = Vec::new();
     for mut listener in std::mem::take(listeners) {
@@ -950,8 +1184,9 @@ async fn apply_reload(
     for (binding, socket) in prepared {
         listeners.push(Listener::spawn(runtime.clone(), binding, socket));
     }
+    closing.finish(&runtime.telemetry).await;
     for task in retired {
-        let _ = task.await;
+        join_worker(runtime, "retired listener", task).await;
     }
     Ok(())
 }
@@ -968,7 +1203,13 @@ async fn apply_tun_reload(
         return Ok(());
     }
     let enabled = next_config.is_some_and(|config| config.enabled);
-    if same_tun_config(current_config.as_ref(), next_config) && tun.is_some() == enabled {
+    if same_tun_config(current_config.as_ref(), next_config)
+        && if enabled {
+            tun.as_ref().is_some_and(TunHandle::is_running)
+        } else {
+            tun.is_none()
+        }
+    {
         return Ok(());
     }
 
@@ -976,6 +1217,7 @@ async fn apply_tun_reload(
     if let Some(mut active_tun) = tun.take() {
         active_tun.stop().await;
     }
+    runtime.publish_tun(None);
     *current_config = next_config.cloned();
 
     if let Some(config) = next_config.filter(|config| config.enabled) {
@@ -984,16 +1226,26 @@ async fn apply_tun_reload(
             Err(error) => {
                 *current_config = previous_config.clone();
                 if let Some(previous) = previous_config.as_ref().filter(|config| config.enabled) {
-                    if let Ok(restored_tun) =
-                        TunHandle::start(previous, &runtime.stop, runtime.tun_services()).await
-                    {
-                        *tun = Some(restored_tun);
+                    match TunHandle::start(previous, &runtime.stop, runtime.tun_services()).await {
+                        Ok(restored) => {
+                            *tun = Some(restored);
+                            runtime.publish_tun(tun.as_ref());
+                        }
+                        Err(rollback) => {
+                            let message =
+                                format!("TUN start failed: {error}; rollback failed: {rollback}");
+                            runtime
+                                .telemetry
+                                .log("error", format_args!("[TUN] {message}"));
+                            return Err(CoreError::Protocol(message));
+                        }
                     }
                 }
                 return Err(error);
             }
         }
     }
+    runtime.publish_tun(tun.as_ref());
     Ok(())
 }
 
@@ -1014,6 +1266,131 @@ fn same_tun_config(left: Option<&TunConfig>, right: Option<&TunConfig>) -> bool 
                 && left.dns_hijack == right.dns_hijack
         }
         _ => false,
+    }
+}
+
+#[cfg(all(test, feature = "tun"))]
+mod tun_lifecycle_tests {
+    use super::*;
+    use crate::inbound::tests::{config, MockResolver};
+    use crate::tun::InMemoryTunDevice;
+
+    #[test]
+    fn native_split_routes_require_an_interface() {
+        let mut tun = TunConfig {
+            enabled: true,
+            auto_route: true,
+            ..Default::default()
+        };
+        assert!(validate_auto_routes(Some(&tun), None).is_err());
+        assert!(validate_auto_routes(Some(&tun), Some(0)).is_err());
+        assert!(validate_auto_routes(Some(&tun), Some(7)).is_ok());
+        tun.enabled = false;
+        assert!(validate_auto_routes(Some(&tun), None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn status_survives_lock_contention_and_tracks_device_exit_and_reattach() {
+        let (device, peer) = InMemoryTunDevice::pair(1500);
+        let mut cfg = config();
+        let tun = TunConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.tun = Some(tun.clone());
+        let engine = IceCoreEngine::start_with_resolver_and_tun_device(
+            cfg,
+            Arc::new(MockResolver),
+            Some(Box::new(device)),
+        )
+        .await
+        .unwrap();
+        let lifecycle = engine.lifecycle.lock().await;
+        assert!(engine.is_tun_running());
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.is_tun_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(lifecycle);
+        let (replacement, _peer) = InMemoryTunDevice::pair(1500);
+        engine
+            .attach_tun_device(tun, Box::new(replacement))
+            .await
+            .unwrap();
+        assert!(engine.is_tun_running());
+        engine.detach_tun().await;
+        assert!(!engine.is_tun_running());
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stale_reload_uses_the_new_network_interface() {
+        let cfg = config();
+        let engine = IceCoreEngine::start_with_resolver(cfg.clone(), Arc::new(MockResolver))
+            .await
+            .unwrap();
+        let runtime = &engine.runtime;
+        let prepared = compile(
+            &cfg,
+            Some(Arc::new(MockResolver)),
+            None,
+            &runtime.telemetry.logs,
+        )
+        .unwrap();
+        engine.on_network_change(Some(17)).unwrap();
+        {
+            let mut lifecycle = engine.lifecycle.lock().await;
+            let Lifecycle {
+                listeners,
+                tun,
+                tun_config,
+                ..
+            } = &mut *lifecycle;
+            apply_reload(
+                runtime,
+                listeners,
+                tun,
+                tun_config,
+                true,
+                prepared,
+                endpoints(&cfg.inbound).unwrap(),
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(runtime.routing.load().network_interface, Some(17));
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_reports_both_failures_without_opening_a_device() {
+        let engine = IceCoreEngine::start_with_resolver(config(), Arc::new(MockResolver))
+            .await
+            .unwrap();
+        let invalid = TunConfig {
+            enabled: true,
+            ipv4: Some("invalid".into()),
+            ..Default::default()
+        };
+        let mut previous = Some(invalid.clone());
+        let mut missing = None;
+        let error = apply_tun_reload(
+            &engine.runtime,
+            &mut missing,
+            &mut previous,
+            Some(&invalid),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("rollback failed"));
+        assert!(!engine.is_tun_running());
+        engine.stop().await;
     }
 }
 
@@ -1089,19 +1466,22 @@ mod tests {
         let engine = IceCoreEngine::start_with_geo(config, Some(Arc::new(geo)))
             .await
             .unwrap();
-        let mut meta = SessionMeta {
+        let meta = SessionMeta {
             id: "routing-test".into(),
             network: crate::Network::Tcp,
             inbound: InboundKind::Mixed,
             source: "127.0.0.1:1234".parse().unwrap(),
             target: TargetAddr::Ip("192.0.2.3:443".parse().unwrap()),
         };
-        let (decision, _) = engine.runtime.route(&mut meta, Some("cached.test"), false);
+        let (mut meta, (decision, _, _)) = engine
+            .runtime
+            .route_async(meta, Some("cached.test".into()), false)
+            .await;
         assert_eq!(decision.target, "ORIGINAL");
         assert_eq!(meta.target.domain(), Some("cached.test"));
 
         meta.target = TargetAddr::Domain("cached.test".into(), 443);
-        let (decision, _) = engine.runtime.route(&mut meta, None, false);
+        let (meta, (decision, _, _)) = engine.runtime.route_async(meta, None, false).await;
         assert_eq!(decision.target, "CACHED");
         assert_eq!(meta.target.domain(), Some("cached.test"));
         engine.stop().await;
@@ -1514,16 +1894,17 @@ mod tests {
                 engine.runtime.should_sniff(&addr, true),
                 "stale FakeIP {addr} must trigger sniffing"
             );
-            let mut meta = SessionMeta {
+            let meta = SessionMeta {
                 id: "stale-fake-ip".into(),
                 network: crate::types::Network::Tcp,
                 inbound: InboundKind::Mixed,
                 source: "10.255.255.1:12345".parse().unwrap(),
                 target: addr,
             };
-            let (decision, _) = engine
+            let (meta, (decision, _, _)) = engine
                 .runtime
-                .route(&mut meta, Some("recovered.example.test"), true);
+                .route_async(meta, Some("recovered.example.test".into()), true)
+                .await;
             assert_eq!(decision.target, "PROXY");
             assert_eq!(
                 meta.target,
@@ -1640,7 +2021,7 @@ mod tests {
         };
 
         // 1. Rule before GEOIP/IP-CIDR matches with ZERO DNS queries.
-        let (_, (decision, _)) = engine
+        let (_, (decision, _, _)) = engine
             .runtime
             .route_async(make_meta("early.test"), None, false)
             .await;
@@ -1648,7 +2029,7 @@ mod tests {
         assert_eq!(query_count.load(Ordering::SeqCst), 0);
 
         // 2. Uncached CN domain resolves on demand and matches GEOIP -> DIRECT.
-        let (_, (decision, _)) = engine
+        let (_, (decision, _, _)) = engine
             .runtime
             .route_async(make_meta("cn-site.test"), None, false)
             .await;
@@ -1657,7 +2038,7 @@ mod tests {
         assert_eq!(query_count.load(Ordering::SeqCst), 1);
 
         // 3. Repeated request hits DNS cache without another upstream query.
-        let (_, (decision, _)) = engine
+        let (_, (decision, _, _)) = engine
             .runtime
             .route_async(make_meta("cn-site.test"), None, false)
             .await;
@@ -1665,7 +2046,7 @@ mod tests {
         assert_eq!(query_count.load(Ordering::SeqCst), 1);
 
         // 4. Uncached CIDR domain resolves on demand and matches IP-CIDR -> CIDR-DIRECT.
-        let (_, (decision, _)) = engine
+        let (_, (decision, _, _)) = engine
             .runtime
             .route_async(make_meta("cidr-site.test"), None, false)
             .await;
@@ -1673,7 +2054,7 @@ mod tests {
         assert_eq!(decision.rule, "IP-CIDR");
 
         // 5. Foreign domain resolves to non-CN IP and falls through to MATCH -> PROXY.
-        let (_, (decision, _)) = engine
+        let (_, (decision, _, _)) = engine
             .runtime
             .route_async(make_meta("foreign.test"), None, false)
             .await;

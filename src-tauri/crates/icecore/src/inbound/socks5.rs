@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -182,6 +182,36 @@ const MAX_UDP_FLOWS: usize = 64;
 const UDP_QUEUE_CAPACITY: usize = 256;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+// The association pins one peer. Key by the original SOCKS destination, even
+// when routing rewrites it. Pending lookups share the same FIFO as live flows.
+struct UdpFlow {
+    generation: u64,
+    queue: mpsc::Sender<Vec<u8>>,
+    stop: CancellationToken,
+    registered: Arc<OnceLock<CancellationToken>>,
+}
+
+impl UdpFlow {
+    fn reusable(&self, generation: u64) -> bool {
+        (self.generation == generation || self.registered.get().is_some())
+            && !self.queue.is_closed()
+            && !self.stop.is_cancelled()
+            && !self
+                .registered
+                .get()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    fn enqueue(&self, payload: &[u8], telemetry: &Telemetry) {
+        match self.queue.try_reserve() {
+            Ok(permit) => {
+                permit.send(payload.to_vec());
+            }
+            Err(_) => telemetry.record_udp_drop(UdpQueue::SocksUpload),
+        }
+    }
+}
+
 pub(super) async fn relay_udp(
     client: &mut Client,
     source: SocketAddr,
@@ -202,13 +232,14 @@ pub(super) async fn relay_udp(
     };
     let mut response = [0; 22];
     response[0] = 5;
-    let length = encode_address(&TargetAddr::Ip(socket.local_addr()?), &mut response[3..]).unwrap();
+    let length = encode_address(&TargetAddr::Ip(socket.local_addr()?), &mut response[3..])
+        .ok_or_else(|| CoreError::Protocol("invalid UDP bind address".into()))?;
     client.write_all(&response[..3 + length]).await?;
 
     let mut control = [0; 64];
     let mut buffer = vec![0; MAX_UDP_PACKET];
     let mut peer = None;
-    let mut flows: HashMap<_, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut flows: HashMap<TargetAddr, UdpFlow> = HashMap::new();
     let mut relays = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -218,8 +249,11 @@ pub(super) async fn relay_udp(
                     return Ok(());
                 }
             }
-            Some(key) = relays.next() => {
-                flows.remove(&key);
+            Some((key, registered)) = relays.next() => {
+                // An old relay can finish after a replacement was installed.
+                if flows.get(&key).is_some_and(|flow| Arc::ptr_eq(&flow.registered, &registered)) {
+                    flows.remove(&key);
+                }
             }
             packet = socket.recv_from(&mut buffer) => {
                 let (n, sender) = packet?;
@@ -233,49 +267,62 @@ pub(super) async fn relay_udp(
                     continue;
                 };
                 peer = Some(sender);
+                let generation = telemetry.policy_generation();
+                if let Some(flow) = flows.get(&target) {
+                    if flow.reusable(generation) {
+                        flow.enqueue(payload, telemetry);
+                        continue;
+                    }
+                    flow.stop.cancel();
+                    flows.remove(&target);
+                }
+                if flows.len() >= MAX_UDP_FLOWS || relays.len() >= MAX_UDP_FLOWS * 2 {
+                    telemetry.record_udp_drop(UdpQueue::SocksUpload);
+                    continue;
+                }
                 let meta = SessionMeta {
-                    id: String::new(),
+                    id: uuid::Uuid::new_v4().to_string(),
                     network: Network::Udp,
                     inbound: InboundKind::Socks5,
                     source: sender,
                     target: target.clone(),
                 };
-                let (mut meta, (decision, outbound)) = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return Ok(()),
-                    routed = route(meta) => routed,
-                };
-                let key = (target, meta.target.clone(), decision.target.clone());
-                if let Some(queue) = flows.get(&key) {
-                    match queue.try_reserve() {
-                        Ok(permit) => { permit.send(payload.to_vec()); }
-                        Err(mpsc::error::TrySendError::Full(())) => telemetry.record_udp_drop(UdpQueue::SocksUpload),
-                        Err(mpsc::error::TrySendError::Closed(())) => {}
-                    }
-                    continue;
-                }
-                if flows.len() >= MAX_UDP_FLOWS {
-                    continue;
-                }
-                telemetry.log_route(&meta, &decision, None);
-                let Some(outbound) = outbound else {
-                    telemetry.log_dial(Network::Udp, &decision.target, &meta.target,
-                        &CoreError::OutboundNotFound(decision.target.clone()));
-                    continue;
-                };
-                meta.id = uuid::Uuid::new_v4().to_string();
-                let outbound_name = decision.target.clone();
-                let connection = telemetry.register(&meta, decision);
                 let (queue, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
-                queue.try_reserve().expect("new UDP queue is empty").send(payload.to_vec());
-                flows.insert(key.clone(), queue);
+                let stop_flow = CancellationToken::new();
+                let registered = Arc::new(OnceLock::new());
+                let flow = UdpFlow {
+                    generation, queue, stop: stop_flow.clone(), registered: registered.clone(),
+                };
+                flow.enqueue(payload, telemetry);
+                flows.insert(target.clone(), flow);
+                let routing = route(meta);
                 let socket = &socket;
                 relays.push(async move {
-                    let reply_as = (key.0 != key.1).then_some(&key.0);
-                    if let Err(error) = forward_udp(socket, sender, outbound, &key.1, reply_as, connection, packets).await {
-                        telemetry.log_dial(Network::Udp, &outbound_name, &key.1, &error);
+                    let run = async {
+                        let (meta, (decision, outbound, context)) = routing.await;
+                        let Some(outbound) = outbound else {
+                            telemetry.log_route(&meta, &decision, None);
+                            telemetry.log_dial(Network::Udp, &decision.target, &meta.target,
+                                &CoreError::OutboundNotFound(decision.target.clone()));
+                            return;
+                        };
+                        let connection = telemetry.register_routed(&meta, decision.clone(), context);
+                        let _ = registered.set(connection.cancellation().clone());
+                        if generation != telemetry.policy_generation() {
+                            return;
+                        }
+                        telemetry.log_route(&meta, &decision, None);
+                        let reply_as = (target != meta.target).then_some(&target);
+                        if let Err(error) = forward_udp(socket, sender, outbound, &meta.target, reply_as, connection, packets).await {
+                            telemetry.log_dial(Network::Udp, &decision.target, &meta.target, &error);
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = stop_flow.cancelled() => {}
+                        _ = run => {}
                     }
-                    key
+                    (target, registered)
                 });
             }
         }
@@ -398,6 +445,93 @@ pub(super) fn failure_code(error: &CoreError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_cache_requires_live_flow_and_current_generation() {
+        let (queue, mut packets) = mpsc::channel(2);
+        let flow = UdpFlow {
+            generation: 4,
+            queue,
+            stop: CancellationToken::new(),
+            registered: Arc::default(),
+        };
+        let telemetry = Telemetry::new();
+        assert!(flow.reusable(4));
+        assert!(!flow.reusable(5));
+        flow.enqueue(&[1], &telemetry);
+        let cancel = CancellationToken::new();
+        flow.registered.set(cancel.clone()).unwrap();
+        assert!(flow.reusable(4));
+        flow.enqueue(&[2], &telemetry);
+        assert_eq!(packets.try_recv().unwrap(), vec![1]);
+        assert_eq!(packets.try_recv().unwrap(), vec![2]);
+        cancel.cancel();
+        assert!(!flow.reusable(4));
+    }
+
+    #[tokio::test]
+    async fn pending_route_coalesces_packets_without_blocking_other_destinations() {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut control = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, source) = listener.accept().await.unwrap();
+        let (read, write) = server.into_split();
+        let mut client = tokio::io::join(super::super::Buffered::new(read), write);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let telemetry = Arc::new(Telemetry::new());
+        let stop = CancellationToken::new();
+        let (events, mut calls) = mpsc::unbounded_channel();
+        let relay = relay_udp(
+            &mut client,
+            source,
+            TargetAddr::Ip(udp.local_addr().unwrap()),
+            &telemetry,
+            &stop,
+            |meta| {
+                assert!(!meta.id.is_empty());
+                events.send(meta.target.port()).unwrap();
+                Box::pin(async move {
+                    if meta.target.port() == 80 {
+                        std::future::pending::<()>().await;
+                    }
+                    (
+                        meta,
+                        (
+                            crate::router::RouteDecision {
+                                target: "missing".into(),
+                                rule: String::new(),
+                                payload: String::new(),
+                            },
+                            None,
+                            Default::default(),
+                        ),
+                    )
+                })
+            },
+        );
+        let exercise = async {
+            let mut response = [0; 10];
+            control.read_exact(&mut response).await.unwrap();
+            let relay_addr =
+                SocketAddr::new(source.ip(), u16::from_be_bytes([response[8], response[9]]));
+            for port in [80, 80, 81] {
+                udp.send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, port, 1], relay_addr)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(calls.recv().await, Some(80));
+            assert_eq!(calls.recv().await, Some(81));
+            stop.cancel();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(relay, exercise);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn udp_addresses_round_trip_and_invalid_headers_are_dropped() {

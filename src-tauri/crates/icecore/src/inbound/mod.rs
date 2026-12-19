@@ -37,7 +37,11 @@ mod socks5;
 use pool::Buffered;
 
 type Client = io::Join<Buffered<OwnedReadHalf>, OwnedWriteHalf>;
-pub(crate) type Route = (RouteDecision, Option<Arc<dyn Outbound>>);
+pub(crate) type Route = (
+    RouteDecision,
+    Option<Arc<dyn Outbound>>,
+    crate::app_lock::Context,
+);
 pub(crate) type RouteFuture = Pin<Box<dyn Future<Output = (SessionMeta, Route)> + Send>>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,7 +162,7 @@ pub(crate) async fn serve(
             }
             _ => None,
         };
-        let (meta, (decision, outbound)) = tokio::select! {
+        let (meta, (decision, outbound, context)) = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             routed = route(meta, domain.clone()) => routed,
@@ -166,9 +170,9 @@ pub(crate) async fn serve(
         telemetry.log_route(&meta, &decision, domain.as_deref());
         let outbound_name = decision.target.clone();
         let connection = if socks4 {
-            telemetry.register_inbound(&meta, decision, "SOCKS4")
+            telemetry.register_inbound(&meta, decision, "SOCKS4", context)
         } else {
-            telemetry.register(&meta, decision)
+            telemetry.register_routed(&meta, decision, context)
         };
         let next = tokio::select! {
             biased;
