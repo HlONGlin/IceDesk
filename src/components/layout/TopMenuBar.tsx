@@ -45,7 +45,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
     : 0;
   const settings = (): MenuAction[] => [
     { label: t('options'), run: open('options'), shortcut: 'Ctrl+,' }, { label: t('routing'), run: open('routing') },
-    { label: t('appLockTitle'), run: open('appLock'), icon: <Lock size={14} /> },
+    { label: t('appLockTitle'), run: open('appLock') },
     { label: t('dns'), run: open('dns') }, { label: t('template'), run: open('options', 'resources') }, { label: t('hotkeys'), run: open('hotkeys') }, divider,
     { label: t('restartAdmin'), disabled: data.platform !== 'windows' || data.isAdmin, run: run(() => desktop.restartElevated()) },
     { label: t('uwp'), disabled: data.platform !== 'windows', run: open('uwp') },

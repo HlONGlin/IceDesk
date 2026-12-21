@@ -198,15 +198,7 @@ fn normalize_app_lock_rule(mut rule: AppLockRule) -> Result<AppLockRule> {
     Ok(rule)
 }
 
-#[tauri::command]
-pub async fn save_app_locks(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    enabled: bool,
-    close_connections: bool,
-    strict_unknown: bool,
-    rules: Vec<AppLockRule>,
-) -> Result<SaveAppLocksResult> {
+pub(crate) fn validate_and_normalize_app_locks(rules: Vec<AppLockRule>) -> Result<Vec<AppLockRule>> {
     if rules.len() > 500 {
         return Err(Error::TooLarge);
     }
@@ -238,6 +230,45 @@ pub async fn save_app_locks(
         }
         normalized.push(rule);
     }
+    Ok(normalized)
+}
+
+/// Clears dangling `node:<id>` / `group:<id>` custom outbound references on App Lock rules so
+/// deleting a server, deleting a group/subscription, refreshing a subscription, or importing a
+/// backup never breaks core compilation — Proxy-Only rules safely fall back to the active `PROXY`.
+pub(crate) fn sanitize_app_lock_outbound_targets(snapshot: &mut Snapshot) {
+    for rule in &mut snapshot.desktop_settings.app_locks {
+        if rule.action == AppLockAction::Direct {
+            rule.outbound_target_id = None;
+            continue;
+        }
+        let Some(target) = rule.outbound_target_id.as_deref() else {
+            continue;
+        };
+        let valid = match target.split_once(':') {
+            Some(("node", id)) => snapshot.store.servers.iter().any(|node| node.id == id),
+            Some(("group", id)) => {
+                snapshot.store.local_groups.iter().any(|g| g.id == id)
+                    || snapshot.store.subscriptions.iter().any(|s| s.id == id)
+            }
+            _ => false,
+        };
+        if !valid {
+            rule.outbound_target_id = None;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_app_locks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    close_connections: bool,
+    strict_unknown: bool,
+    rules: Vec<AppLockRule>,
+) -> Result<SaveAppLocksResult> {
+    let normalized = validate_and_normalize_app_locks(rules)?;
 
     let _guard = state.changes.lock().await;
     let before = state.database.base_snapshot()?;

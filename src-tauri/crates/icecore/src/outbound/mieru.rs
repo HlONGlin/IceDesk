@@ -193,6 +193,7 @@ fn copy_dial_error(error: &CoreError) -> CoreError {
         CoreError::Unsupported(message) => CoreError::Unsupported(message.clone()),
         CoreError::Protocol(message) => CoreError::Protocol(message.clone()),
         CoreError::Tls(message) => CoreError::Tls(message.clone()),
+        CoreError::Tun(message) => CoreError::Tun(message.clone()),
         CoreError::OutboundNotFound(name) => CoreError::OutboundNotFound(name.clone()),
         CoreError::AuthFailed => CoreError::AuthFailed,
         CoreError::Rejected => CoreError::Rejected,

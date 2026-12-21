@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::InboundAuth,
+    config::InboundConfig,
     error::{CoreError, Result},
     router::RouteDecision,
     telemetry::{error_kind, CountingStream, Telemetry},
@@ -60,7 +60,7 @@ pub(crate) async fn serve(
     stream: TcpStream,
     source: SocketAddr,
     listener_kind: InboundKind,
-    auth: Option<&InboundAuth>,
+    config: &InboundConfig,
     telemetry: &Arc<Telemetry>,
     stop: &CancellationToken,
     routing: (
@@ -68,6 +68,7 @@ pub(crate) async fn serve(
         impl Fn(&TargetAddr) -> bool,
     ),
 ) -> Result<()> {
+    let auth = config.auth.as_ref();
     let (route, should_sniff) = routing;
     stream.set_nodelay(true)?;
     let socket = SockRef::from(&stream);
@@ -102,7 +103,7 @@ pub(crate) async fn serve(
                 }
             }
             match kind {
-                InboundKind::Socks5 => socks5::handshake(&mut client, auth).await,
+                InboundKind::Socks5 => socks5::handshake(&mut client, auth, config.socks_udp).await,
                 InboundKind::Http => http::handshake(&mut client, auth).await,
                 InboundKind::Mixed => unreachable!(),
             }

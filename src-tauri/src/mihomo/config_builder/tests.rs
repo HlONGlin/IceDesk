@@ -507,4 +507,44 @@ fn app_locks_survive_override_yaml_custom_yaml_and_runtime_mode_override() {
         "proxies:\n  - name: NodeA\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nrules:\n  - MATCH,DIRECT\n".into(),
     );
     assert!(build(&snapshot, 22022, "secret").is_err());
+
+    // Custom raw YAML whose PROXY group transitively includes DIRECT or REJECT must fail closed.
+    snapshot.store.servers[0].custom_raw_yaml = Some(
+        "proxies:\n  - name: NodeA\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nproxy-groups:\n  - name: SUB\n    type: select\n    proxies: [NodeA, DIRECT]\n  - name: PROXY\n    type: select\n    proxies: [SUB]\nrules:\n  - MATCH,PROXY\n".into(),
+    );
+    assert!(build(&snapshot, 22022, "secret").is_err());
+
+    // Override YAML attempting to inject DIRECT into PROXY must also fail closed under App Lock.
+    snapshot.store.servers[0].custom_raw_yaml = None;
+    snapshot.desktop_settings.config_override_yaml_enabled = true;
+    snapshot.desktop_settings.config_override_yaml =
+        "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\n".into();
+    assert!(build(&snapshot, 22022, "secret").is_err());
+}
+
+#[test]
+fn blocklist_profile_under_global_mode_override_routes_to_proxy() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.active_routing_profile_id = "blocklist".into();
+    snapshot.desktop_settings.app_locks_enabled = true;
+    snapshot.desktop_settings.app_locks = vec![AppLockRule {
+        id: "lock-direct".into(),
+        name: "LocalApp".into(),
+        enabled: true,
+        match_kind: AppLockMatchKind::ProcessName,
+        target: "localapp.exe".into(),
+        process_name: "localapp.exe".into(),
+        action: AppLockAction::Direct,
+        outbound_target_id: None,
+        include_children: false,
+    }];
+    let compiled = compile_with_mode(&snapshot, 22022, "secret", Some(RoutingMode::Global)).unwrap();
+    assert_eq!(compiled.logical_mode, RoutingMode::Global);
+    let rules: Vec<&str> = compiled.config["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(rules, vec!["PROCESS-NAME,localapp.exe,DIRECT", "MATCH,PROXY"]);
 }

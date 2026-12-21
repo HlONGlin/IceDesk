@@ -20,6 +20,7 @@ pub struct RuntimeConfig {
     pub config: Value,
     pub owners: ProxyOwners,
     pub selector_targets: HashMap<String, String>,
+    pub logical_mode: RoutingMode,
 }
 
 pub fn test_config(
@@ -174,6 +175,7 @@ pub fn compile_with_mode(
             }
             check_dialers(proxies)?;
         }
+        let mut raw_logical_mode = mode;
         if has_active_app_locks(desktop) {
             if desktop.app_locks.iter().any(|r| {
                 r.enabled && r.action == AppLockAction::Proxy && r.outbound_target_id.is_some()
@@ -191,12 +193,14 @@ pub fn compile_with_mode(
                     "App Lock Proxy-Only requires a PROXY group or proxy in custom Clash YAML",
                 ));
             }
-            enforce_app_lock_on_object(&mut raw, &app_lock_rules, mode_override);
+            raw_logical_mode = enforce_app_lock_on_object(&mut raw, &app_lock_rules, mode_override);
+            validate_proxy_only_outbounds(&raw, &app_lock_rules)?;
         }
         return Ok(RuntimeConfig {
             config: Value::Object(raw),
             owners: ProxyOwners::new(),
             selector_targets: HashMap::new(),
+            logical_mode: raw_logical_mode,
         });
     }
     const MAX_FAST_SELECTORS: usize = 256;
@@ -303,7 +307,9 @@ pub fn compile_with_mode(
     }
     rules.push(format!(
         "MATCH,{}",
-        if mode == RoutingMode::Direct || route.is_some_and(|profile| profile.id == "blocklist") {
+        if mode == RoutingMode::Direct
+            || (mode == RoutingMode::Rule && route.is_some_and(|profile| profile.id == "blocklist"))
+        {
             "DIRECT"
         } else {
             "PROXY"
@@ -349,6 +355,7 @@ pub fn compile_with_mode(
         }
         if has_app_locks {
             enforce_app_lock_on_object(&mut runtime, &app_lock_rules, Some(mode));
+            validate_proxy_only_outbounds(&runtime, &app_lock_rules)?;
         }
     }
     let owners = compiler
@@ -360,6 +367,7 @@ pub fn compile_with_mode(
         config: Value::Object(runtime),
         owners,
         selector_targets,
+        logical_mode: mode,
     })
 }
 
@@ -1294,25 +1302,156 @@ fn object_defines_outbound(object: &Object, name: &str) -> bool {
     has_named("proxy-groups") || has_named("proxies")
 }
 
+fn is_builtin_non_proxy(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+fn validate_proxy_only_graph(
+    name: &str,
+    proxies: &HashMap<&str, &Object>,
+    groups: &HashMap<&str, &Object>,
+    visiting: &mut HashSet<String>,
+    verified: &mut HashSet<String>,
+) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || is_builtin_non_proxy(trimmed) {
+        return Err(Error::Mapping(
+            "App Lock Proxy-Only target cannot resolve to DIRECT or REJECT",
+        ));
+    }
+    if verified.contains(trimmed) {
+        return Ok(());
+    }
+    if !visiting.insert(trimmed.to_owned()) {
+        return Err(Error::Mapping(
+            "App Lock Proxy-Only outbound graph contains a cycle",
+        ));
+    }
+    if let Some(proxy) = proxies.get(trimmed) {
+        let kind = proxy
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if matches!(kind.as_str(), "direct" | "reject" | "pass") {
+            return Err(Error::Mapping(
+                "App Lock Proxy-Only target cannot use a direct or reject proxy",
+            ));
+        }
+        if let Some(dialer) = proxy
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            validate_proxy_only_graph(dialer, proxies, groups, visiting, verified)?;
+        }
+    } else if let Some(group) = groups.get(trimmed) {
+        let members = group
+            .get("proxies")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let has_providers = group
+            .get("use")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        let includes_all = group
+            .get("include-all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || group
+                .get("include-all-proxies")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || group
+                .get("include-all-providers")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if members.is_empty() && !has_providers && !includes_all {
+            return Err(Error::Mapping(
+                "App Lock Proxy-Only proxy group has no proxy members",
+            ));
+        }
+        for member in members {
+            validate_proxy_only_graph(member, proxies, groups, visiting, verified)?;
+        }
+    } else {
+        return Err(Error::Mapping(
+            "App Lock Proxy-Only target outbound does not exist in final configuration",
+        ));
+    }
+    visiting.remove(trimmed);
+    verified.insert(trimmed.to_owned());
+    Ok(())
+}
+
+/// Recursively verifies that every Proxy-Only App Lock rule target in the final Mihomo
+/// configuration resolves exclusively to proxy outbounds (never `DIRECT` or `REJECT`).
+fn validate_proxy_only_outbounds(object: &Object, app_lock_rules: &[String]) -> Result<()> {
+    let mut proxies: HashMap<&str, &Object> = HashMap::new();
+    if let Some(items) = object.get("proxies").and_then(Value::as_array) {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                    proxies.insert(name, obj);
+                }
+            }
+        }
+    }
+    let mut groups: HashMap<&str, &Object> = HashMap::new();
+    if let Some(items) = object.get("proxy-groups").and_then(Value::as_array) {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                    groups.insert(name, obj);
+                }
+            }
+        }
+    }
+    let mut visiting = HashSet::new();
+    let mut verified = HashSet::new();
+    for rule in app_lock_rules {
+        let Some(target) = rule.rsplit(',').next().map(str::trim) else {
+            continue;
+        };
+        if target.eq_ignore_ascii_case("DIRECT") {
+            continue;
+        }
+        validate_proxy_only_graph(target, &proxies, &groups, &mut visiting, &mut verified)?;
+    }
+    Ok(())
+}
+
 /// Ensures App Lock rules always sit at the top of `rules`, `find-process-mode` stays `always`,
 /// and `mode` stays `rule` even after raw YAML or override YAML merging.
 fn enforce_app_lock_on_object(
     object: &mut Object,
     app_lock_rules: &[String],
     forced_logical_mode: Option<RoutingMode>,
-) {
-    if app_lock_rules.is_empty() {
-        return;
-    }
+) -> RoutingMode {
     let existing_mode = object
         .get("mode")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
-    let logical = forced_logical_mode.unwrap_or_else(|| match existing_mode.as_deref() {
+    let logical = forced_logical_mode.unwrap_or(match existing_mode.as_deref() {
         Some("global") => RoutingMode::Global,
         Some("direct") => RoutingMode::Direct,
         _ => RoutingMode::Rule,
     });
+    if app_lock_rules.is_empty() {
+        return logical;
+    }
     object.insert("mode".into(), json!("rule"));
     object.insert("find-process-mode".into(), json!("always"));
 
@@ -1338,6 +1477,7 @@ fn enforce_app_lock_on_object(
         }));
     }
     object.insert("rules".into(), Value::Array(merged_rules));
+    logical
 }
 
 fn compile_app_locks(

@@ -373,9 +373,7 @@ async fn idle_stack_waits_for_a_device_event_or_stop() {
     let stop = CancellationToken::new();
     let stack = super::run(
         Box::new(device),
-        1500,
-        (Ipv4Addr::new(10, 255, 255, 1), 30),
-        None,
+        super::prepare(1500, (Ipv4Addr::new(10, 255, 255, 1), 30), None).unwrap(),
         512 * 1024,
         false,
         stop.clone(),

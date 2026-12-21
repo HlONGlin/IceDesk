@@ -1764,11 +1764,20 @@ fn parse_mbps(value: &str) -> Option<u32> {
 /// Compile an IceDesk `Snapshot` into a native `icecore::CoreConfig` when the active node,
 /// inbound settings, and routing rules are covered by `icecore`.
 pub fn compile_native_config(snapshot: &Snapshot) -> Option<CoreConfig> {
+    compile_native_runtime(snapshot).map(|(config, _)| config)
+}
+
+/// Compile an IceDesk `Snapshot` into a native `icecore::CoreConfig` plus an outbound-name ->
+/// server-id ownership map for accurate per-node traffic attribution.
+pub fn compile_native_runtime(
+    snapshot: &Snapshot,
+) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
     use crate::models::CoreEngineMode;
     if snapshot.desktop_settings.core_engine_mode == CoreEngineMode::Mihomo {
         return None;
     }
-    let mut config = compile_native_config_without_tun(snapshot)?;
+    let (mut config, owners) = compile_native_runtime_without_tun(snapshot)?;
+    let app = &snapshot.app_settings;
     let enabled = snapshot.desktop_settings.tun_enabled;
     if enabled {
         config.outbound_interface_index = crate::platform::direct_outbound_interface_index();
@@ -1776,15 +1785,16 @@ pub fn compile_native_config(snapshot: &Snapshot) -> Option<CoreConfig> {
     config.tun = Some(TunConfig {
         enabled,
         name: "IceDesk".into(),
-        mtu: Some(1500),
+        mtu: Some(app.tun_mtu.clamp(1280, 9000)),
         ipv4: Some("10.255.255.1/30".into()),
+        ipv6_enabled: app.ipv6_enabled,
         wintun_path: wintun_override_path().map(|path| path.to_string_lossy().into_owned()),
         auto_route: snapshot.desktop_settings.tun_auto_route,
         dns_hijack: true,
         override_destination: true,
         ..TunConfig::default()
     });
-    Some(config)
+    Some((config, owners))
 }
 
 fn wintun_override_path() -> Option<PathBuf> {
@@ -1805,7 +1815,13 @@ fn parse_wintun_reserved(value: &str) -> Option<[u8; 3]> {
 }
 
 pub fn compile_native_config_without_tun(snapshot: &Snapshot) -> Option<CoreConfig> {
-    compile_native_config_for_server(snapshot, selected_server(snapshot)?)
+    compile_native_runtime_without_tun(snapshot).map(|(config, _)| config)
+}
+
+pub fn compile_native_runtime_without_tun(
+    snapshot: &Snapshot,
+) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
+    compile_native_runtime_for_server(snapshot, selected_server(snapshot)?)
 }
 
 fn selected_server(snapshot: &Snapshot) -> Option<&ServerProfile> {
@@ -1890,6 +1906,13 @@ pub fn compile_native_config_for_server(
     snapshot: &Snapshot,
     server: &ServerProfile,
 ) -> Option<CoreConfig> {
+    compile_native_runtime_for_server(snapshot, server).map(|(config, _)| config)
+}
+
+pub fn compile_native_runtime_for_server(
+    snapshot: &Snapshot,
+    server: &ServerProfile,
+) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
     let desktop = &snapshot.desktop_settings;
     let app = &snapshot.app_settings;
     if desktop.custom_dns_yaml_enabled
@@ -2200,27 +2223,31 @@ pub fn compile_native_config_for_server(
     // A supported configuration must also be constructible by the current data plane.
     icecore::OutboundRegistry::from_configs(&compiler.outbounds).ok()?;
 
-    Some(CoreConfig {
-        mode,
-        inbound: InboundConfig {
-            listen,
-            mixed_port,
-            socks_port,
-            http_port,
-            auth,
-            max_connections: Some(2048),
-            override_destination: true,
+    Some((
+        CoreConfig {
+            mode,
+            inbound: InboundConfig {
+                listen,
+                mixed_port,
+                socks_port,
+                http_port,
+                auth,
+                max_connections: Some(2048),
+                override_destination: true,
+                socks_udp: app.socks_udp,
+            },
+            default_proxy: "PROXY".into(),
+            outbounds: compiler.outbounds,
+            rules,
+            rule_sets: Default::default(),
+            dns: Some(dns),
+            tun: None,
+            outbound_interface_index: None,
+            app_lock,
+            find_process,
         },
-        default_proxy: "PROXY".into(),
-        outbounds: compiler.outbounds,
-        rules,
-        rule_sets: Default::default(),
-        dns: Some(dns),
-        tun: None,
-        outbound_interface_index: None,
-        app_lock,
-        find_process,
-    })
+        compiler.owners,
+    ))
 }
 
 fn compile_native_app_lock(
@@ -2228,7 +2255,10 @@ fn compile_native_app_lock(
     compiler: &mut OutboundCompiler<'_>,
 ) -> Option<Option<CoreAppLockConfig>> {
     let desktop = &snapshot.desktop_settings;
-    if desktop.app_locks.is_empty() && !desktop.app_lock_strict_unknown {
+    if desktop.app_locks.is_empty()
+        && !desktop.app_lock_strict_unknown
+        && desktop.app_lock_close_connections
+    {
         return Some(None);
     }
     let mut rules = Vec::with_capacity(desktop.app_locks.len());
@@ -2292,7 +2322,10 @@ pub fn compile_hot_native_app_lock(snapshot: &Snapshot) -> Option<Option<CoreApp
     {
         return None;
     }
-    if desktop.app_locks.is_empty() && !desktop.app_lock_strict_unknown {
+    if desktop.app_locks.is_empty()
+        && !desktop.app_lock_strict_unknown
+        && desktop.app_lock_close_connections
+    {
         return Some(None);
     }
     let rules = desktop
@@ -2388,6 +2421,7 @@ struct OutboundCompiler<'a> {
     outbounds: Vec<OutboundConfig>,
     visiting: HashSet<String>,
     targets: HashMap<String, String>,
+    owners: HashMap<String, String>,
     next_id: usize,
 }
 
@@ -2412,6 +2446,7 @@ impl<'a> OutboundCompiler<'a> {
             ],
             visiting: HashSet::new(),
             targets: HashMap::new(),
+            owners: HashMap::new(),
             next_id: 0,
         }
     }
@@ -2486,13 +2521,16 @@ impl<'a> OutboundCompiler<'a> {
             self.node(self.profiles.get(id).copied()?, front_name.clone(), None)?;
             dialer = Some(front_name);
         }
+        let owner_name = name.clone();
         if let Some(id) = landing {
             let main_name = self.name();
             self.node(node, main_name.clone(), dialer)?;
-            self.node(self.profiles.get(id).copied()?, name, Some(main_name))
+            self.node(self.profiles.get(id).copied()?, name, Some(main_name))?;
         } else {
-            self.node(node, name, dialer)
+            self.node(node, name, dialer)?;
         }
+        self.owners.insert(owner_name, node.id.clone());
+        Some(())
     }
 
     fn node(&mut self, node: &ServerProfile, name: String, dialer: Option<String>) -> Option<()> {
@@ -2741,7 +2779,9 @@ impl<'a> OutboundCompiler<'a> {
         if let Some(name) = self.targets.get(&key) {
             return Some(name.clone());
         }
-        let name = self.name();
+        // Deterministic target-bound name so switching a rule or App Lock from node A -> B
+        // always changes the outbound identifier in addition to outbound config fingerprints.
+        let name = format!("icecore-{kind}-{id}");
         if kind == "node" {
             let node = self.profiles.get(id).copied()?;
             self.node_with_hops(node, self.hops(node), name.clone())?;
@@ -3711,5 +3751,52 @@ mod tests {
             server_to_outbound(&masque, "mq".into(), None),
             Some(OutboundConfig::Masque { mode: Some(m), .. }) if m == "connect-udp"
         ));
+    }
+
+    #[test]
+    fn native_runtime_maps_tun_inbound_owners_and_app_lock_close_preference() {
+        let active = parse("socks5://active.example:1080");
+        let custom = parse("socks5://custom.example:1080");
+        let mut snapshot = selected(vec![active.clone(), custom.clone()], &active);
+        snapshot.app_settings.tun_mtu = 1400;
+        snapshot.app_settings.ipv6_enabled = false;
+        snapshot.app_settings.socks_udp = false;
+        snapshot.desktop_settings.tun_enabled = true;
+        snapshot.desktop_settings.app_locks_enabled = true;
+        snapshot.desktop_settings.app_lock_close_connections = false;
+        snapshot.desktop_settings.app_locks = vec![crate::models::AppLockRule {
+            id: "lock-1".into(),
+            name: "CustomApp".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessName,
+            target: "custom.exe".into(),
+            process_name: "custom.exe".into(),
+            action: AppLockAction::Proxy,
+            outbound_target_id: Some(format!("node:{}", custom.id)),
+            include_children: false,
+        }];
+
+        let (cfg, owners) = compile_native_runtime(&snapshot).unwrap();
+        let tun = cfg.tun.unwrap();
+        assert_eq!(tun.mtu, Some(1400));
+        assert!(!tun.ipv6_enabled);
+        assert!(!cfg.inbound.socks_udp);
+
+        let expected_outbound = format!("icecore-node-{}", custom.id);
+        assert_eq!(owners.get(&expected_outbound), Some(&custom.id));
+        assert_eq!(owners.get("PROXY"), Some(&active.id));
+        let lock = cfg.app_lock.unwrap();
+        assert!(!lock.close_connections);
+        assert!(matches!(
+            &lock.rules[0].action,
+            CoreAppLockAction::ProxyOnly { outbound } if outbound == &expected_outbound
+        ));
+
+        // Clearing the last App Lock while close_connections == false must still emit an explicit
+        // AppLockConfig so IceCore does not fall back to close_connections = true.
+        snapshot.desktop_settings.app_locks.clear();
+        let hot = compile_hot_native_app_lock(&snapshot).unwrap().unwrap();
+        assert!(!hot.close_connections);
+        assert!(hot.rules.is_empty());
     }
 }

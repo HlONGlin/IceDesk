@@ -145,6 +145,7 @@ fn clone_query_error(error: &CoreError) -> CoreError {
         CoreError::Protocol(value) => CoreError::Protocol(value.clone()),
         CoreError::AuthFailed => CoreError::AuthFailed,
         CoreError::Tls(value) => CoreError::Tls(value.clone()),
+        CoreError::Tun(value) => CoreError::Tun(value.clone()),
         CoreError::OutboundNotFound(value) => CoreError::OutboundNotFound(value.clone()),
         CoreError::Rejected => CoreError::Rejected,
         CoreError::Closed => CoreError::Closed,
@@ -451,6 +452,27 @@ impl DnsResolver {
                     .as_ref()
                     .is_some_and(|(range, _)| range.contains(ip)),
             }
+    }
+
+    pub(crate) fn flush_fake_ip(&self) -> crate::FakeIpFlushResult {
+        let flush = |pool: &Arc<Mutex<FakeIpPool>>| {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).flush_idle()
+        };
+        let (removed_v4, active_v4) = self
+            .fake_ip
+            .as_ref()
+            .map(|(_, pool)| flush(pool))
+            .unwrap_or_default();
+        let (removed_v6, active_v6) = self
+            .fake_ipv6
+            .as_ref()
+            .map(|(_, pool)| flush(pool))
+            .unwrap_or_default();
+        crate::FakeIpFlushResult {
+            removed_v4,
+            removed_v6,
+            retained_active: active_v4 + active_v6,
+        }
     }
 
     /// Atomically resolve and pin a mapping until the last guard clone drops.

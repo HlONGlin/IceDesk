@@ -333,6 +333,7 @@ pub fn replace(
         }
     }
     *target = updated;
+    crate::commands::app_lock::sanitize_app_lock_outbound_targets(snapshot);
     Ok(())
 }
 

@@ -264,18 +264,18 @@ impl TcpBufferBudget {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run(
-    device: Box<dyn TunPacketDevice>,
+pub(super) struct PreparedStack {
+    interface: Interface,
+    stack_device: PacketQueueDevice,
+    ipv6_enabled: bool,
+}
+
+/// Finish the fallible address and route setup before publishing a live TUN.
+pub(super) fn prepare(
     mtu: usize,
     address: (Ipv4Addr, u8),
     ipv6: Option<(Ipv6Addr, u8)>,
-    tcp_buffer_size: usize,
-    dns_hijack: bool,
-    stop: CancellationToken,
-    services: TunServices,
-) -> Result<()> {
-    let mut udp = UdpRelay::new(mtu, dns_hijack);
+) -> Result<PreparedStack> {
     let mut stack_device = PacketQueueDevice::new(mtu);
     let mut interface_config = InterfaceConfig::new(HardwareAddress::Ip);
     interface_config.random_seed = rand::random();
@@ -292,25 +292,39 @@ pub(super) async fn run(
         }
     });
     if address_error {
-        return Err(CoreError::InvalidConfig(
-            "TUN address capacity exceeded".into(),
-        ));
+        return Err(CoreError::Tun("TUN address capacity exceeded".into()));
     }
     interface
         .routes_mut()
         .add_default_ipv4_route(address.0)
-        .map_err(|_| {
-            CoreError::InvalidConfig("could not configure the TUN default route".into())
-        })?;
+        .map_err(|_| CoreError::Tun("could not configure the TUN default route".into()))?;
     if let Some((address, _)) = ipv6 {
         interface
             .routes_mut()
             .add_default_ipv6_route(address)
-            .map_err(|_| {
-                CoreError::InvalidConfig("could not configure the TUN IPv6 route".into())
-            })?;
+            .map_err(|_| CoreError::Tun("could not configure the TUN IPv6 route".into()))?;
     }
+    Ok(PreparedStack {
+        interface,
+        stack_device,
+        ipv6_enabled: ipv6.is_some(),
+    })
+}
 
+pub(super) async fn run(
+    device: Box<dyn TunPacketDevice>,
+    stack: PreparedStack,
+    tcp_buffer_size: usize,
+    dns_hijack: bool,
+    stop: CancellationToken,
+    services: TunServices,
+) -> Result<()> {
+    let PreparedStack {
+        mut interface,
+        mut stack_device,
+        ipv6_enabled,
+    } = stack;
+    let mut udp = UdpRelay::new(stack_device.mtu, dns_hijack);
     let mut sockets = SocketSet::new(Vec::new());
     let buffer_budget = TcpBufferBudget::new(tcp_buffer_size);
     let mut pending = HashMap::new();
@@ -354,7 +368,7 @@ pub(super) async fn run(
             }
             Some(packet) = incoming.recv() => {
                 let ipv6_packet = packet.first().is_some_and(|byte| byte >> 4 == 6);
-                if ipv6.is_some() || !ipv6_packet {
+                if ipv6_enabled || !ipv6_packet {
                     if udp::is_udp(&packet) {
                         udp.handle(&packet, &services);
                     } else {

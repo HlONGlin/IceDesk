@@ -193,9 +193,7 @@ impl TunHandle {
         services: TunServices,
     ) -> Result<Self> {
         if !config.enabled {
-            return Err(CoreError::InvalidConfig(
-                "cannot start a disabled TUN device".into(),
-            ));
+            return Err(CoreError::Tun("cannot start a disabled TUN device".into()));
         }
         #[cfg(windows)]
         {
@@ -219,28 +217,30 @@ impl TunHandle {
         services: TunServices,
     ) -> Result<Self> {
         if !config.enabled {
-            return Err(CoreError::InvalidConfig(
-                "cannot start a disabled TUN device".into(),
-            ));
+            return Err(CoreError::Tun("cannot start a disabled TUN device".into()));
         }
         let stop = parent_stop.child_token();
         let task_stop = stop.clone();
         let mtu = config.mtu.map(usize::from).unwrap_or_else(|| device.mtu());
-        let address = stack::parse_ipv4_config(config.ipv4.as_deref())?;
+        let address = stack::parse_ipv4_config(config.ipv4.as_deref())
+            .map_err(|error| CoreError::Tun(error.to_string()))?;
         let ipv6 = config
             .ipv6_enabled
             .then(|| stack::parse_ipv6_config(config.ipv6.as_deref()))
-            .transpose()?;
+            .transpose()
+            .map_err(|error| CoreError::Tun(error.to_string()))?;
         let tcp_buffer_size = config.tcp_buffer_size.unwrap_or(512 * 1024);
         if !(1..=4 * 1024 * 1024).contains(&tcp_buffer_size) {
-            return Err(CoreError::InvalidConfig(format!(
+            return Err(CoreError::Tun(format!(
                 "invalid TUN TCP buffer size {tcp_buffer_size}"
             )));
         }
         let dns_hijack = config.dns_hijack;
         if !(1280..=device.mtu().min(65_535)).contains(&mtu) {
-            return Err(CoreError::InvalidConfig(format!("invalid TUN MTU {mtu}")));
+            return Err(CoreError::Tun(format!("invalid TUN MTU {mtu}")));
         }
+        let stack = std::panic::catch_unwind(|| stack::prepare(mtu, address, ipv6))
+            .map_err(|_| CoreError::Tun("TUN stack initialization panicked".into()))??;
         services.telemetry.log(
             "info",
             format_args!("[TUN] started with MTU {mtu}, DNS interception: {dns_hijack}"),
@@ -253,9 +253,7 @@ impl TunHandle {
             let telemetry = services.telemetry.clone();
             let result = std::panic::AssertUnwindSafe(stack::run(
                 device,
-                mtu,
-                address,
-                ipv6,
+                stack,
                 tcp_buffer_size,
                 dns_hijack,
                 task_stop,

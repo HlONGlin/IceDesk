@@ -26,7 +26,7 @@ const MAX_CONCURRENT_PROBES: usize = 16;
 
 pub(super) struct Health {
     shared: Arc<Shared>,
-    started: Mutex<bool>,
+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 struct Shared {
@@ -74,7 +74,7 @@ impl Health {
                 wake: Notify::new(),
                 cancel: CancellationToken::new(),
             }),
-            started: Mutex::new(false),
+            worker: Mutex::new(None),
         };
         if !lazy {
             health.start();
@@ -84,12 +84,16 @@ impl Health {
 
     pub(super) fn start(&self) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
-            if !*started {
-                runtime.spawn(self.shared.clone().run());
-                *started = true;
+            let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if worker.is_none() && !self.shared.cancel.is_cancelled() {
+                *worker = Some(runtime.spawn(self.shared.clone().run()));
             }
         }
+    }
+
+    pub(super) fn stop(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.shared.cancel.cancel();
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub(super) fn active(&self) -> usize {
@@ -160,11 +164,13 @@ impl Shared {
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = timer.tick() => {},
                 _ = self.wake.notified() => {},
             }
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = self.probe_members() => {},
             }

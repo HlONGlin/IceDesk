@@ -414,6 +414,7 @@ pub async fn import_iceflow_backup(
                 route.mode = snapshot.app_settings.routing_mode;
             }
             snapshot.desktop_settings.active_routing_profile_id = "default".into();
+            super::app_lock::sanitize_app_lock_outbound_targets(snapshot);
             Ok(())
         })
         .await?;
@@ -473,6 +474,9 @@ pub async fn import_desktop_snapshot(
         snapshot.desktop_settings.active_routing_profile_id = String::from("default");
         snapshot.app_settings.routing_mode = RoutingMode::Rule;
     }
+    snapshot.desktop_settings.app_locks =
+        super::app_lock::validate_and_normalize_app_locks(snapshot.desktop_settings.app_locks)?;
+    super::app_lock::sanitize_app_lock_outbound_targets(&mut snapshot);
     state.stop(&app).await?;
     state
         .save_ui(&app, false, |current| {

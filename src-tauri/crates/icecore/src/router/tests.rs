@@ -540,3 +540,35 @@ fn compiled_indexes_preserve_full_first_match_decisions_against_linear_rules() {
         }
     }
 }
+
+#[test]
+fn negated_destination_rules_defer_on_cache_miss_but_respect_earlier_matches() {
+    let meta = domain("resolve.test", 443);
+    for operand in ["IP-CIDR=192.0.2.0/24", "GEOIP=CN"] {
+        let router = Router::new(
+            RoutingMode::Rule,
+            "DEFAULT".into(),
+            &[
+                rule(RuleKind::Domain, "early.test", "EARLY"),
+                rule(RuleKind::Not, operand, "NEGATED"),
+            ],
+        )
+        .unwrap();
+        let lookup = |meta: &SessionMeta, ips: &[IpAddr]| {
+            router.route_or_need_ip(RoutingMode::Rule, meta, (None, None), None, None, ips)
+        };
+        assert!(matches!(lookup(&meta, &[]), RouteLookup::NeedIp));
+        assert!(matches!(lookup(&domain("early.test", 443), &[]),
+            RouteLookup::Matched(d) if d.target == "EARLY"));
+        assert!(matches!(
+            lookup(&ip("192.0.2.1:443"), &[]),
+            RouteLookup::Matched(_)
+        ));
+        if operand.starts_with("IP-CIDR") {
+            assert!(matches!(lookup(&meta, &["192.0.2.1".parse().unwrap()]),
+                RouteLookup::Matched(d) if d.target == "DEFAULT"));
+            assert!(matches!(lookup(&meta, &["198.51.100.1".parse().unwrap()]),
+                RouteLookup::Matched(d) if d.target == "NEGATED"));
+        }
+    }
+}

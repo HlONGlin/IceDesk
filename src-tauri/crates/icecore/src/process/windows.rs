@@ -38,10 +38,11 @@ fn failure(code: u32) -> Lookup {
     }
 }
 
-// The four OWNER_PID row structures consist exclusively of DWORDs and byte
-// arrays, with a DWORD count immediately preceding the first row.
-// SAFETY: Implementors must be nonempty, plain integer records for which
-// every bit pattern is valid.
+/// Row following the DWORD count in a Windows OWNER_PID table.
+///
+/// # Safety
+/// Implementors must have the exact native row layout, be nonempty, and
+/// consist of plain integer fields for which every bit pattern is valid.
 unsafe trait TableRow: Copy {}
 unsafe impl TableRow for MIB_TCPROW_OWNER_PID {}
 unsafe impl TableRow for MIB_TCP6ROW_OWNER_PID {}

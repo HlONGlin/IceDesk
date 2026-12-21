@@ -57,6 +57,7 @@ pub(crate) fn error_kind(error: &crate::CoreError) -> String {
         Tls(_) => "TLS handshake failed".into(),
         OutboundNotFound(_) => "outbound not found".into(),
         Rejected => "rejected by rule".into(),
+        Tun(_) => "TUN error".into(),
         Closed => "connection closed".into(),
     }
 }

@@ -354,7 +354,9 @@ pub async fn update_geo_assets(app: AppHandle, state: State<'_, AppState>) -> Re
         }
     };
     updater::record_geo_check(directory)?;
-    if state.runtime().await.ok().is_some_and(|status| status.running) {
+    if state.core.reload_native_geo().await.ok() != Some(true)
+        && state.runtime().await.ok().is_some_and(|status| status.running)
+    {
         let _ = state.reload(&app).await;
     }
     emit_update_progress(
@@ -409,14 +411,30 @@ pub fn schedule_geo_updates(app: AppHandle) {
             if !updater::geo_update_due(directory, interval, SystemTime::now()) {
                 continue;
             }
-            let Some(controller) = state.core.geo_controller().await else {
-                retry_delay = Some(Duration::from_secs(120));
+            let result = if let Some(controller) = state.core.geo_controller().await {
+                controller
+                    .refresh_geo()
+                    .await
+                    .and_then(|()| updater::record_geo_check(directory))
+            } else if state.core.is_native_active() {
+                let channel = active_proxy_channel(&state).await;
+                updater::geo(directory, &settings.geo_source_mirror, channel.as_ref(), |_| {})
+                    .await
+                    .and_then(|_| updater::record_geo_check(directory))
+            } else {
+                retry_delay = Some(Duration::from_secs(300));
                 continue;
             };
-            let result = controller
-                .refresh_geo()
-                .await
-                .and_then(|()| updater::record_geo_check(directory));
+            if result.is_ok() && state.core.is_native_active() {
+                if let Err(error) = state.core.reload_native_geo().await {
+                    state.core.log(
+                        "warning",
+                        format!("Geo routing databases updated, hot-reload failed: {error}"),
+                    );
+                } else {
+                    state.core.log("info", "Updated Geo routing databases for IceCore".into());
+                }
+            }
             if result.is_err() {
                 retry_delay = Some(Duration::from_secs(30 * 60));
                 state.core.log(
@@ -452,9 +470,36 @@ pub async fn set_core_path(
 pub async fn export_diagnostics(state: State<'_, AppState>, path: String) -> Result<()> {
     let runtime = state.runtime().await?;
     let snapshot = state.database.base_snapshot()?;
-    let diagnostic = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,
-        "running":runtime.running,"coreReady":runtime.core_ready,"tunEnabled":runtime.tun_enabled,"coreVersion":runtime.core_version,
-        "systemProxyMode":runtime.system_proxy_mode,"servers":snapshot.store.servers.len(),"subscriptions":snapshot.store.subscriptions.len()});
+    let is_native = state.core.is_native_active();
+    let active_engine = if is_native {
+        "IceCore"
+    } else if runtime.running {
+        "Mihomo"
+    } else {
+        "Stopped"
+    };
+    let app_lock_diag = if is_native {
+        state.core.native_app_lock_diagnostics().await
+    } else {
+        None
+    };
+    let diagnostic = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "running": runtime.running,
+        "coreReady": runtime.core_ready,
+        "coreEngineMode": snapshot.desktop_settings.core_engine_mode,
+        "activeEngine": active_engine,
+        "tunEnabled": runtime.tun_enabled,
+        "coreVersion": runtime.core_version,
+        "systemProxyMode": runtime.system_proxy_mode,
+        "servers": snapshot.store.servers.len(),
+        "subscriptions": snapshot.store.subscriptions.len(),
+        "appLocksEnabled": snapshot.desktop_settings.app_locks_enabled,
+        "appLockRuleCount": snapshot.desktop_settings.app_locks.len(),
+        "appLockActiveRuleCount": snapshot.desktop_settings.app_locks.iter().filter(|r| r.enabled).count(),
+        "appLockDiagnostics": app_lock_diag,
+    });
     super::import_export::write_export(Path::new(&path), &serde_json::to_vec_pretty(&diagnostic)?)
 }
 

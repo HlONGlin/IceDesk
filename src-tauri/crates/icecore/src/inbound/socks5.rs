@@ -28,6 +28,7 @@ use super::{Client, Request, RouteFuture};
 pub(super) async fn handshake(
     client: &mut Client,
     auth: Option<&InboundAuth>,
+    socks_udp: bool,
 ) -> Result<(TargetAddr, Request)> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
@@ -55,7 +56,7 @@ pub(super) async fn handshake(
     }
     let command = match request[1] {
         1 => Request::Socks5,
-        3 => Request::UdpAssociate,
+        3 if socks_udp => Request::UdpAssociate,
         command => {
             reply(client, 7).await?;
             return Err(CoreError::Unsupported(format!("SOCKS5 command {command}")));

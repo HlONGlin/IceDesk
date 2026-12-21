@@ -100,6 +100,13 @@ impl Group {
         Ok(group)
     }
 
+    pub(super) fn stop_health(&self) -> Option<tokio::task::JoinHandle<()>> {
+        match &self.choice {
+            Choice::Health(health, _) => health.stop(),
+            _ => None,
+        }
+    }
+
     pub(super) fn select(&self, target: &str) -> Result<()> {
         let Choice::Selected(selected) = &self.choice else {
             return Err(CoreError::InvalidConfig(format!(

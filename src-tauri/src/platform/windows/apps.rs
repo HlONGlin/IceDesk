@@ -131,9 +131,10 @@ fn icon_cache() -> &'static Mutex<IconCache> {
     })
 }
 
-fn installed_apps_cache() -> &'static Mutex<Option<(Instant, HashMap<String, (String, String)>)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, HashMap<String, (String, String)>)>>> =
-        OnceLock::new();
+type InstalledAppsCache = Mutex<Option<(Instant, HashMap<String, (String, String)>)>>;
+
+fn installed_apps_cache() -> &'static InstalledAppsCache {
+    static CACHE: OnceLock<InstalledAppsCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -585,8 +586,8 @@ fn extract_icon_png_uncached(path: &str) -> Option<String> {
     }
 
     // Check if alpha channel is all-zero (legacy 24-bit icon without alpha)
-    let has_alpha = pixels.chunks_exact(4).any(|bgra| bgra[3] != 0);
-    for bgra in pixels.chunks_exact_mut(4) {
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|bgra| bgra[3] != 0);
+    for bgra in pixels.as_chunks_mut::<4>().0 {
         bgra.swap(0, 2); // BGRA -> RGBA
         if !has_alpha {
             // Make non-black pixels opaque when source bitmap lacked alpha channel

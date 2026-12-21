@@ -518,3 +518,85 @@ async fn enabling_first_child_rule_rechecks_existing_flow() {
     );
     engine.stop().await;
 }
+
+#[cfg(feature = "proto-socks")]
+#[tokio::test]
+async fn same_name_proxy_change_invalidates_only_dependent_locks() {
+    let socks = |name: &str, port, hop: Option<&str>| OutboundConfig::Socks5 {
+        name: name.into(),
+        server: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        version: 5,
+        tls: None,
+        dialer_proxy: hop.map(str::to_owned),
+    };
+    let mut cfg = config();
+    cfg.outbounds = vec![
+        OutboundConfig::Selector {
+            name: "PROXY".into(),
+            proxies: vec!["leaf".into()],
+            selected: "leaf".into(),
+        },
+        socks("leaf", 1080, Some("hop")),
+        socks("hop", 1081, None),
+        socks("custom", 1082, None),
+        socks("unused", 1083, None),
+    ];
+    let mut locks = policy(ProxyOnly {
+        outbound: "PROXY".into(),
+    });
+    locks.rules.push(AppLockRule {
+        id: "other".into(),
+        matcher: ProcessPath("c:/app/other.exe".into()),
+        action: ProxyOnly {
+            outbound: "custom".into(),
+        },
+        enabled: true,
+        include_children: false,
+    });
+    cfg.app_lock = Some(locks);
+    let engine = IceCoreEngine::start(cfg.clone()).await.unwrap();
+    let register = |id: &str, path: &str, outbound: &str, network| {
+        engine.telemetry().register_routed(
+            &session(id, network),
+            RouteDecision {
+                target: outbound.into(),
+                rule: "APP-LOCK".into(),
+                payload: id.into(),
+            },
+            Context {
+                identity: Some(identity(path)),
+                lock_id: Some(id.into()),
+                generation: engine.telemetry().policy_generation(),
+                ..Default::default()
+            },
+        )
+    };
+    let browser = register("app", "c:/app/browser.exe", "PROXY", Network::Tcp);
+    let other = register("other", "c:/app/other.exe", "custom", Network::Udp);
+    cfg.outbounds[4] = socks("unused", 2083, None);
+    engine.reload(cfg.clone()).await.unwrap();
+    assert_eq!(engine.telemetry().policy_generation(), 0);
+    cfg.outbounds[2] = socks("hop", 2081, None);
+    engine.reload(cfg.clone()).await.unwrap();
+    assert_eq!(engine.telemetry().policy_generation(), 1);
+    assert!(browser.cancellation().is_cancelled());
+    assert!(!other.cancellation().is_cancelled());
+    drop(browser);
+    cfg.outbounds[3] = socks("custom", 2082, None);
+    engine.reload(cfg.clone()).await.unwrap();
+    assert_eq!(engine.telemetry().policy_generation(), 2);
+    assert!(other.cancellation().is_cancelled());
+    drop(other);
+    let kept = register("other", "c:/app/other.exe", "custom", Network::Udp);
+    cfg.app_lock.as_mut().unwrap().close_connections = false;
+    engine.reload(cfg.clone()).await.unwrap();
+    cfg.outbounds[3] = socks("custom", 3082, None);
+    engine.reload(cfg).await.unwrap();
+    assert_eq!(engine.telemetry().policy_generation(), 4);
+    assert!(!kept.cancellation().is_cancelled());
+    drop(kept);
+    engine.stop().await;
+}

@@ -160,6 +160,7 @@ struct NativeActive {
     cancel: CancellationToken,
     inbound_ports: HashSet<u16>,
     config: CoreConfig,
+    owners: Arc<config_builder::ProxyOwners>,
     tun_active: Arc<std::sync::atomic::AtomicBool>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
@@ -390,10 +391,14 @@ impl CoreManager {
 
     pub async fn is_tun_active(&self) -> bool {
         let mut state = self.state.lock().await;
-        state.status.tun_enabled
-            && state
-                .mihomo_mut()
-                .is_some_and(|active| matches!(active.child.try_wait(), Ok(None)))
+        let tun_enabled = state.status.tun_enabled;
+        match state.active.as_mut() {
+            Some(Backend::Native(active)) => active.engine.is_tun_running(),
+            Some(Backend::Mihomo(active)) => {
+                tun_enabled && matches!(active.child.try_wait(), Ok(None))
+            }
+            None => false,
+        }
     }
 
     pub fn try_status(&self, configured: Option<&str>) -> Option<RuntimeStatus> {
@@ -409,6 +414,13 @@ impl CoreManager {
 
     fn refresh_status(&self, state: &mut CoreState, configured: Option<&str>) -> RuntimeStatus {
         self.clear_exited_mihomo(state);
+        if let Some(Backend::Native(active)) = state.active.as_ref() {
+            let live_tun = active.engine.is_tun_running();
+            active
+                .tun_active
+                .store(live_tun, std::sync::atomic::Ordering::Relaxed);
+            state.status.tun_enabled = live_tun;
+        }
         state.status.core_ready =
             state.engine_mode != CoreEngineMode::Mihomo || self.has_executable(configured);
         state.status.clone()
@@ -489,9 +501,16 @@ impl CoreManager {
         let effective_native = allow_native && engine_mode != CoreEngineMode::Mihomo;
         self.clear_exited_mihomo(&mut state);
         if effective_native {
-            if let Some(config) = icecore_adapter::compile_native_config(snapshot) {
+            if let Some((config, owners)) = icecore_adapter::compile_native_runtime(snapshot) {
                 return self
-                    .start_native_with_options(&mut state, snapshot, config, cancel, app_lock_reload)
+                    .start_native_with_options(
+                        &mut state,
+                        snapshot,
+                        config,
+                        owners,
+                        cancel,
+                        app_lock_reload,
+                    )
                     .await;
             }
             let reason = icecore_adapter::explain_native_fallback(snapshot);
@@ -527,6 +546,7 @@ impl CoreManager {
             config,
             owners,
             mut selector_targets,
+            logical_mode,
         } = config_builder::compile(snapshot, port, &secret)?;
         let managed_geo = config["mode"] == "rule"
             && config["geodata-mode"] == true
@@ -630,6 +650,7 @@ impl CoreManager {
             let previous_native = state.native().map(|active| {
                 (
                     active.config.clone(),
+                    active.owners.clone(),
                     active.engine.geo(),
                     state.status.clone(),
                 )
@@ -638,10 +659,10 @@ impl CoreManager {
             if let Err(error) =
                 new_active(self, &mut state, executable, new_file, config, port, secret).await
             {
-                if let Some((config, geo, status)) = previous_native {
+                if let Some((config, owners, geo, status)) = previous_native {
                     if let Ok(engine) = IceCoreEngine::start(config.clone()).await {
                         engine.set_geo(geo);
-                        self.install_native(&mut state, Arc::new(engine), config);
+                        self.install_native(&mut state, Arc::new(engine), config, owners);
                         state.status = status;
                         self.set_native_traffic_context(&state);
                     }
@@ -652,12 +673,6 @@ impl CoreManager {
         state.set_active_server(snapshot);
         state.status.tun_enabled = next_tun;
         state.status.last_error = None;
-        let logical_mode = snapshot
-            .desktop_settings
-            .routing_profiles
-            .iter()
-            .find(|p| p.id == snapshot.desktop_settings.active_routing_profile_id)
-            .map_or(snapshot.app_settings.routing_mode, |p| p.mode);
         let app_lock_active = config_builder::has_active_app_locks(&snapshot.desktop_settings);
         if let Some(active) = state.mihomo_mut() {
             active.managed_geo = managed_geo;
@@ -694,7 +709,7 @@ impl CoreManager {
         config: CoreConfig,
         cancel: &CancellationToken,
     ) -> Result<RuntimeStatus> {
-        self.start_native_with_options(state, snapshot, config, cancel, false)
+        self.start_native_with_options(state, snapshot, config, HashMap::new(), cancel, false)
             .await
     }
 
@@ -703,6 +718,7 @@ impl CoreManager {
         state: &mut CoreState,
         snapshot: &Snapshot,
         mut config: CoreConfig,
+        owners: config_builder::ProxyOwners,
         cancel: &CancellationToken,
         app_lock_reload: bool,
     ) -> Result<RuntimeStatus> {
@@ -714,7 +730,6 @@ impl CoreManager {
             }
         }
         let inbound = &config.inbound;
-        let tun_enabled = config.tun.as_ref().is_some_and(|tun| tun.enabled);
         let ports = [inbound.mixed_port, inbound.socks_port, inbound.http_port]
             .into_iter()
             .flatten()
@@ -730,8 +745,10 @@ impl CoreManager {
             return Err(Error::Cancelled);
         }
 
+        let owners = Arc::new(owners);
+
         // Like the controller reload, once applied this transaction must update the manager state.
-        let reloaded = if let Some(Backend::Native(active)) = state.active.as_mut() {
+        let (reloaded, actual_tun) = if let Some(Backend::Native(active)) = state.active.as_mut() {
             let result = active.engine.reload(config.clone()).await;
             active.inbound_ports = native_ports(&active.engine);
             result.map_err(native_error)?;
@@ -741,33 +758,115 @@ impl CoreManager {
             if !app_lock_reload {
                 active.engine.telemetry().close_all();
             }
+            let live_tun = active.engine.is_tun_running();
             active
                 .tun_active
-                .store(tun_enabled, std::sync::atomic::Ordering::Relaxed);
+                .store(live_tun, std::sync::atomic::Ordering::Relaxed);
             active.config = config;
-            true
+            active.owners = owners;
+            (true, live_tun)
         } else {
-            if state.mihomo().is_some() {
+            let previous_mihomo = state.mihomo().map(|active| {
+                (
+                    active.executable.clone(),
+                    active.config_value.clone(),
+                    active.managed_geo,
+                    active.selector_targets.clone(),
+                    active.live_selection.clone(),
+                    active.logical_mode,
+                    active.app_lock_active,
+                    state.status.clone(),
+                    self.traffic
+                        .read()
+                        .ok()
+                        .and_then(|t| t.as_ref().map(|ctx| ctx.owners.clone()))
+                        .unwrap_or_default(),
+                )
+            });
+            if previous_mihomo.is_some() {
                 icecore::OutboundRegistry::from_configs(&config.outbounds).map_err(native_error)?;
                 self.stop_backend(state).await;
             }
-            let engine = Arc::new(
-                IceCoreEngine::start(config.clone())
-                    .await
-                    .map_err(native_error)?,
-            );
+            let engine = match IceCoreEngine::start(config.clone()).await {
+                Ok(engine) => Arc::new(engine),
+                Err(error) => {
+                    let mapped = native_error(error);
+                    if let Some((
+                        executable,
+                        mut prev_config,
+                        managed_geo,
+                        selector_targets,
+                        live_selection,
+                        logical_mode,
+                        app_lock_active,
+                        prev_status,
+                        prev_owners,
+                    )) = previous_mihomo
+                    {
+                        if let (Ok(port), Ok(secret)) = (free_port(), secret()) {
+                            prev_config["external-controller"] =
+                                serde_json::json!(format!("127.0.0.1:{port}"));
+                            prev_config["secret"] = serde_json::json!(&*secret);
+                            if let Ok(file) =
+                                write_config_async(self.directory.clone(), prev_config.clone())
+                                    .await
+                            {
+                                if new_active(
+                                    self,
+                                    state,
+                                    executable,
+                                    file,
+                                    prev_config,
+                                    port,
+                                    secret,
+                                )
+                                .await
+                                .is_ok()
+                                {
+                                    state.status = RuntimeStatus {
+                                        controller_port: Some(port),
+                                        ..prev_status
+                                    };
+                                    if let Some(active) = state.mihomo_mut() {
+                                        active.managed_geo = managed_geo;
+                                        active.selector_targets = selector_targets;
+                                        active.live_selection = live_selection.clone();
+                                        active.logical_mode = logical_mode;
+                                        active.app_lock_active = app_lock_active;
+                                        if let Some(sel) = live_selection.as_deref() {
+                                            let _ =
+                                                active.controller.select_proxy("PROXY", sel).await;
+                                        }
+                                        self.set_live_controller(Some((
+                                            active.controller.clone(),
+                                            managed_geo,
+                                        )));
+                                    }
+                                    self.set_traffic_context(Some(TrafficContext {
+                                        port,
+                                        active_id: state.status.active_server_id.clone(),
+                                        owners: prev_owners,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    return Err(mapped);
+                }
+            };
             if let Some(geo) = geo {
                 engine.set_geo(geo);
             }
-            self.install_native(state, engine, config);
-            false
+            let live_tun = engine.is_tun_running();
+            self.install_native(state, engine, config, owners);
+            (false, live_tun)
         };
         state.set_active_server(snapshot);
         self.set_native_traffic_context(state);
         state.status.running = true;
         state.status.core_ready = true;
         state.status.core_version = Some(format!("IceCore {} (Rust)", icecore::VERSION));
-        state.status.tun_enabled = tun_enabled;
+        state.status.tun_enabled = actual_tun;
         state.status.controller_port = None;
         state.status.last_error = None;
         self.log(
@@ -787,11 +886,12 @@ impl CoreManager {
         state: &mut CoreState,
         engine: Arc<IceCoreEngine>,
         config: CoreConfig,
+        owners: Arc<config_builder::ProxyOwners>,
     ) {
         let cancel = CancellationToken::new();
         let logs = engine.subscribe_logs();
         let tun_active = Arc::new(std::sync::atomic::AtomicBool::new(
-            config.tun.as_ref().is_some_and(|tun| tun.enabled),
+            engine.is_tun_running(),
         ));
         let pump = tokio::spawn(pump_native_telemetry(
             engine.clone(),
@@ -808,17 +908,43 @@ impl CoreManager {
             engine,
             cancel,
             config,
+            owners,
             tun_active,
             pump: Some(pump),
         })));
     }
 
     fn set_native_traffic_context(&self, state: &CoreState) {
+        let owners = state
+            .native()
+            .map(|active| active.owners.clone())
+            .unwrap_or_default();
         self.set_traffic_context(Some(TrafficContext {
             port: NATIVE_STREAM_PORT,
             active_id: state.status.active_server_id.clone(),
-            owners: Arc::default(),
+            owners,
         }));
+    }
+
+    /// Hot-reloads `geosite.dat` / `geoip.dat` into the running native IceCore engine without
+    /// restarting listeners or Wintun. Returns `Ok(true)` if native IceCore was updated.
+    pub async fn reload_native_geo(&self) -> Result<bool> {
+        let config = {
+            let state = self.state.lock().await;
+            let Some(active) = state.native() else {
+                return Ok(false);
+            };
+            active.config.clone()
+        };
+        let geo = self.load_native_geo(&config).await?;
+        let state = self.state.lock().await;
+        let Some(active) = state.native() else {
+            return Ok(false);
+        };
+        if let Some(geo) = geo {
+            active.engine.set_geo(geo);
+        }
+        Ok(true)
     }
 
     async fn load_native_geo(&self, config: &CoreConfig) -> Result<Option<Arc<GeoMatcher>>> {
@@ -1007,17 +1133,38 @@ impl CoreManager {
         if !matches!(active.child.try_wait(), Ok(None)) {
             return Err(Error::CoreUnavailable);
         }
-        let config_builder::RuntimeConfig { config, .. } =
-            config_builder::compile_with_mode(snapshot, active.port, &active.secret, Some(mode))?;
+        let mut effective_snapshot = snapshot.clone();
+        effective_snapshot.desktop_settings.tun_enabled = previous_tun;
+        let config_builder::RuntimeConfig {
+            config,
+            logical_mode,
+            ..
+        } = config_builder::compile_with_mode(
+            &effective_snapshot,
+            active.port,
+            &active.secret,
+            Some(mode),
+        )?;
         let new_file = write_config_async(self.directory.clone(), config.clone()).await?;
         validate(&active.executable, &self.directory, &new_file.0).await?;
         active.controller.reload(&new_file.0, previous_tun).await?;
+        if previous_tun {
+            if let Err(error) = active.controller.verify_tun(true).await {
+                if active.restore_config(true).await.is_err()
+                    || active.controller.verify_tun(true).await.is_err()
+                {
+                    self.stop_backend(&mut state).await;
+                }
+                return Err(error);
+            }
+        }
         *active.redactor.write().await = Redactor::from_config(&config);
         active.config = new_file;
         active.config_value = config;
         active.selector_targets.clear();
-        active.logical_mode = mode;
-        active.app_lock_active = config_builder::has_active_app_locks(&snapshot.desktop_settings);
+        active.logical_mode = logical_mode;
+        active.app_lock_active =
+            config_builder::has_active_app_locks(&effective_snapshot.desktop_settings);
         let controller = active.controller.clone();
         tokio::spawn(async move {
             let _ = controller.close_all_connections().await;
@@ -1044,7 +1191,12 @@ impl CoreManager {
             .ok_or(Error::Cancelled)?;
         let previous = state.status.tun_enabled;
         if let Some(Backend::Native(active)) = state.active.as_mut() {
-            if previous == enabled {
+            let actual_tun = active.engine.is_tun_running();
+            if actual_tun == enabled {
+                active
+                    .tun_active
+                    .store(actual_tun, std::sync::atomic::Ordering::Relaxed);
+                state.status.tun_enabled = actual_tun;
                 return Ok(Some(state.status.clone()));
             }
             let mut config = active.config.clone();
@@ -1068,13 +1220,14 @@ impl CoreManager {
                 .reload(config.clone())
                 .await
                 .map_err(native_error)?;
+            let live_tun = active.engine.is_tun_running();
             active
                 .tun_active
-                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+                .store(live_tun, std::sync::atomic::Ordering::Relaxed);
             active.config = config;
-            state.status.tun_enabled = enabled;
+            state.status.tun_enabled = live_tun;
             state.status.last_error = None;
-            self.log("info", format!("IceCore TUN enabled={enabled}"));
+            self.log("info", format!("IceCore TUN enabled={live_tun}"));
             return Ok(Some(state.status.clone()));
         }
         let Some(active) = state.mihomo_mut() else {
@@ -1195,7 +1348,15 @@ impl CoreManager {
         let Some(active) = state.native() else {
             return false;
         };
-        active.engine.reload(active.config.clone()).await.is_ok()
+        let result = active.engine.flush_fake_ip();
+        self.log(
+            "info",
+            format!(
+                "Flushed IceCore FakeIP cache (removed {} IPv4, {} IPv6; retained {} active)",
+                result.removed_v4, result.removed_v6, result.retained_active
+            ),
+        );
+        true
     }
 
     pub async fn native_proxies(&self) -> Option<Value> {
@@ -1296,6 +1457,7 @@ impl CoreManager {
 fn native_error(error: CoreError) -> Error {
     match error {
         CoreError::Io(error) => Error::Io(error),
+        CoreError::Tun(_) => Error::TunApplyFailed,
         _ => Error::Mapping("IceCore rejected the runtime configuration"),
     }
 }
@@ -1433,6 +1595,7 @@ async fn pump_native_telemetry(
     const ECO_GOVERNOR_TICK: Duration = Duration::from_secs(2);
     const NET_DEBOUNCE: Duration = Duration::from_millis(300);
     const FALLBACK_NET_POLL: Duration = Duration::from_secs(15);
+    const MAX_ROAM_RETRIES: u32 = 5;
 
     native_active.store(true, std::sync::atomic::Ordering::Release);
     let _active_guard = NativeActiveGuard(native_active);
@@ -1445,6 +1608,8 @@ async fn pump_native_telemetry(
     let mut pending_logs = Vec::with_capacity(32);
     let mut log_deadline: Option<tokio::time::Instant> = None;
     let mut net_debounce: Option<tokio::time::Instant> = None;
+    let mut roam_retry_deadline: Option<tokio::time::Instant> = None;
+    let mut roam_retry_attempts: u32 = 0;
     let mut next_fallback_poll =
         (!has_os_watcher).then(|| tokio::time::Instant::now() + FALLBACK_NET_POLL);
     let mut last_fingerprint = tokio::task::spawn_blocking(
@@ -1483,7 +1648,11 @@ async fn pump_native_telemetry(
             }
         };
         let net_sleep = async {
-            match net_debounce {
+            let earliest = match (net_debounce, roam_retry_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match earliest {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
@@ -1568,34 +1737,51 @@ async fn pump_native_telemetry(
                 continue;
             }
             _ = net_notify.notified(), if has_os_watcher => {
+                roam_retry_attempts = 0;
+                roam_retry_deadline = None;
                 net_debounce = Some(tokio::time::Instant::now() + NET_DEBOUNCE);
                 continue;
             }
             _ = net_sleep => {
                 net_debounce = None;
+                roam_retry_deadline = None;
                 if let Ok(next_fp) = tokio::task::spawn_blocking(
                     crate::platform::direct_outbound_network_fingerprint,
                 )
                 .await
                 {
-                    if next_fp != last_fingerprint {
-                        let next_ifindex = next_fp.as_ref().map(|(index, _)| *index);
+                    let next_ifindex = next_fp.as_ref().map(|(index, _)| *index);
+                    if next_fp != last_fingerprint || last_ifindex != next_ifindex {
                         let next_bind = tun_active
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .then_some(next_ifindex)
                             .flatten();
-                        if let Err(error) = engine.on_network_change(next_bind) {
-                            pending_logs.push(streams::log_entry(
-                                "core",
-                                "warning",
-                                format!("network roaming rebind failed: {error}"),
-                            ));
-                            if log_deadline.is_none() {
-                                log_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                        match engine.on_network_change(next_bind) {
+                            Ok(()) => {
+                                last_fingerprint = next_fp;
+                                last_ifindex = next_ifindex;
+                                roam_retry_attempts = 0;
+                            }
+                            Err(error) => {
+                                roam_retry_attempts = roam_retry_attempts.saturating_add(1);
+                                if roam_retry_attempts <= MAX_ROAM_RETRIES {
+                                    let backoff = Duration::from_secs(
+                                        (1u64 << (roam_retry_attempts - 1).min(4)).min(15),
+                                    );
+                                    roam_retry_deadline = Some(tokio::time::Instant::now() + backoff);
+                                }
+                                pending_logs.push(streams::log_entry(
+                                    "core",
+                                    "warning",
+                                    format!("network roaming rebind failed (attempt {roam_retry_attempts}): {error}"),
+                                ));
+                                if log_deadline.is_none() {
+                                    log_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                                }
                             }
                         }
-                        last_fingerprint = next_fp;
-                        last_ifindex = next_ifindex;
+                    } else {
+                        roam_retry_attempts = 0;
                     }
                 }
                 continue;
@@ -1613,18 +1799,31 @@ async fn pump_native_telemetry(
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .then_some(next_ifindex)
                             .flatten();
-                        if let Err(error) = engine.on_network_change(next_bind) {
-                            pending_logs.push(streams::log_entry(
-                                "core",
-                                "warning",
-                                format!("network roaming rebind failed: {error}"),
-                            ));
-                            if log_deadline.is_none() {
-                                log_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                        match engine.on_network_change(next_bind) {
+                            Ok(()) => {
+                                last_fingerprint = next_fp;
+                                last_ifindex = next_ifindex;
+                                roam_retry_attempts = 0;
+                                roam_retry_deadline = None;
+                            }
+                            Err(error) => {
+                                roam_retry_attempts = roam_retry_attempts.saturating_add(1);
+                                if roam_retry_attempts <= MAX_ROAM_RETRIES {
+                                    let backoff = Duration::from_secs(
+                                        (1u64 << (roam_retry_attempts - 1).min(4)).min(15),
+                                    );
+                                    roam_retry_deadline = Some(tokio::time::Instant::now() + backoff);
+                                }
+                                pending_logs.push(streams::log_entry(
+                                    "core",
+                                    "warning",
+                                    format!("network roaming rebind failed (attempt {roam_retry_attempts}): {error}"),
+                                ));
+                                if log_deadline.is_none() {
+                                    log_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                                }
                             }
                         }
-                        last_fingerprint = next_fp;
-                        last_ifindex = next_ifindex;
                     }
                 }
                 continue;

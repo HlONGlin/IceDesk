@@ -16,6 +16,8 @@ pub struct InboundConfig {
     pub listen: IpAddr,
     pub mixed_port: Option<u16>,
     pub socks_port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub socks_udp: bool,
     pub http_port: Option<u16>,
     pub auth: Option<InboundAuth>,
     #[serde(default)]
@@ -30,6 +32,7 @@ impl Default for InboundConfig {
             listen: std::net::Ipv4Addr::LOCALHOST.into(),
             mixed_port: None,
             socks_port: None,
+            socks_udp: true,
             http_port: None,
             auth: None,
             max_connections: None,

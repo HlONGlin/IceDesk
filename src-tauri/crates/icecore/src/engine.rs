@@ -4,6 +4,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[path = "app_lock_tests.rs"]
 mod app_lock_tests;
@@ -19,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{CoreConfig, InboundAuth, InboundConfig, OutboundConfig, RoutingMode, TunConfig},
+    config::{CoreConfig, InboundConfig, OutboundConfig, RoutingMode, TunConfig},
     dns::DnsResolver,
     error::{CoreError, Result},
     geo::GeoMatcher,
@@ -31,6 +32,14 @@ use crate::{
     tun::{TunHandle, TunPacketDevice},
     types::{InboundKind, SessionMeta, TargetAddr},
 };
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FakeIpFlushResult {
+    pub removed_v4: usize,
+    pub removed_v6: usize,
+    pub retained_active: usize,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoundPorts {
@@ -58,9 +67,8 @@ struct Routing {
     registry: Option<Arc<OutboundRegistry>>,
     dns: Arc<DnsResolver>,
     geo: Arc<GeoMatcher>,
-    auth: Option<Arc<InboundAuth>>,
+    inbound: Arc<InboundConfig>,
     max_connections: usize,
-    override_destination: bool,
     dns_config: Option<crate::config::DnsConfig>,
     outbounds: Arc<[OutboundConfig]>,
     tun: Option<TunConfig>,
@@ -110,7 +118,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|config| config.override_destination)
         } else {
-            routing.override_destination
+            routing.inbound.override_destination
         }
     }
 
@@ -355,7 +363,7 @@ impl Listener {
                         }
                     }
                 };
-                let (kind, auth, permit) = {
+                let (kind, inbound, permit) = {
                     let routing = runtime.routing.load();
                     let Some(binding) = routing
                         .bindings
@@ -368,7 +376,7 @@ impl Listener {
                         runtime.telemetry.record_inbound_rejected();
                         continue;
                     };
-                    (binding.kind, routing.auth.clone(), permit)
+                    (binding.kind, routing.inbound.clone(), permit)
                 };
                 let listener_addr = stream.local_addr().ok();
                 let session = runtime.clone();
@@ -380,7 +388,7 @@ impl Listener {
                         stream,
                         source,
                         kind,
-                        auth.as_deref(),
+                        &inbound,
                         &session.telemetry,
                         &session.stop,
                         (
@@ -467,15 +475,15 @@ impl IceCoreEngine {
         tun_device: Option<Box<dyn TunPacketDevice>>,
         geo: Option<Arc<GeoMatcher>>,
     ) -> Result<Self> {
+        let external_tun = !cfg!(windows) || tun_device.is_some();
+        if !external_tun {
+            validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
+        }
         let telemetry = Arc::new(Telemetry::new());
         let mut routing = compile(&config, resolver, None, &telemetry.logs)?;
         if let Some(geo) = geo {
             routing.dns.set_geo(geo.clone());
             routing.geo = geo;
-        }
-        let external_tun = !cfg!(windows) || tun_device.is_some();
-        if !external_tun {
-            validate_auto_routes(routing.tun.as_ref(), routing.network_interface)?;
         }
         let tun_config = routing.tun.clone();
         #[cfg(not(feature = "tun"))]
@@ -633,6 +641,11 @@ impl IceCoreEngine {
         self.runtime.routing.load().dns.clone()
     }
 
+    /// Forget idle mappings without disturbing active leases or rebuilding the resolver.
+    pub fn flush_fake_ip(&self) -> FakeIpFlushResult {
+        self.dns().flush_fake_ip()
+    }
+
     pub fn group_states(&self) -> Vec<GroupState> {
         self.runtime
             .routing
@@ -771,6 +784,9 @@ impl IceCoreEngine {
             if runtime.stop.is_cancelled() {
                 return Err(CoreError::Closed);
             }
+            if !lifecycle.external_tun {
+                validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
+            }
             let previous_dns = runtime.routing.load().dns.clone();
             let mut routing = compile(
                 &config,
@@ -778,23 +794,13 @@ impl IceCoreEngine {
                 Some(&previous_dns),
                 &runtime.telemetry.logs,
             )?;
-            let Lifecycle {
-                listeners,
-                tun,
-                tun_config,
-                external_tun,
-                ..
-            } = &mut *lifecycle;
-            if *external_tun {
+            if lifecycle.external_tun {
                 // The device owner controls the packet stack through attach/detach.
-                routing.tun = tun_config.clone();
+                routing.tun = lifecycle.tun_config.clone();
             }
             apply_reload(
                 &runtime,
-                listeners,
-                tun,
-                tun_config,
-                *external_tun,
+                &mut lifecycle,
                 routing,
                 endpoints,
                 network_generation,
@@ -812,6 +818,16 @@ impl IceCoreEngine {
         if let Err(error) = tokio::spawn(async move {
             let mut lifecycle = lifecycle.lock().await;
             runtime.update_routing(|routing| routing.bindings.clear());
+            let workers = runtime
+                .routing
+                .load()
+                .registry
+                .as_ref()
+                .map(|registry| registry.stop_health_checks())
+                .unwrap_or_default();
+            for task in workers {
+                join_worker(&runtime, "health check", task).await;
+            }
             for listener in lifecycle.listeners.drain(..) {
                 join_worker(&runtime, "listener", listener.task).await;
             }
@@ -921,9 +937,8 @@ fn compile(
         registry,
         dns,
         geo: Arc::new(GeoMatcher::new()),
-        auth: config.inbound.auth.clone().map(Arc::new),
+        inbound: Arc::new(config.inbound.clone()),
         max_connections,
-        override_destination: config.inbound.override_destination,
         dns_config: config.dns.clone(),
         outbounds: config.outbounds.clone().into(),
         tun: config.tun.clone(),
@@ -970,7 +985,7 @@ async fn join_worker(runtime: &Runtime, name: &str, task: JoinHandle<()>) {
 
 fn validate_auto_routes(tun: Option<&TunConfig>, interface: Option<u32>) -> Result<()> {
     if tun.is_some_and(|t| t.enabled && t.auto_route) && interface.unwrap_or_default() == 0 {
-        return Err(CoreError::InvalidConfig(
+        return Err(CoreError::Tun(
             "Wintun auto_route requires a nonzero physical outbound_interface_index".into(),
         ));
     }
@@ -992,6 +1007,9 @@ fn rebind_network(runtime: &Runtime, routing: &mut Routing, interface: Option<u3
                 }
             }
         }
+        // Only retire the previous workers after the replacement is fully usable.
+        // Network change is synchronous, so signal cancellation without waiting.
+        drop(old_registry.stop_health_checks());
         routing.resolver = new_registry.clone();
         routing.registry = Some(new_registry);
     }
@@ -1002,17 +1020,18 @@ fn rebind_network(runtime: &Runtime, routing: &mut Routing, interface: Option<u3
 
 async fn apply_reload(
     runtime: &Arc<Runtime>,
-    listeners: &mut Vec<Listener>,
-    tun: &mut Option<TunHandle>,
-    tun_config: &mut Option<TunConfig>,
-    external_tun: bool,
+    lifecycle: &mut Lifecycle,
     mut routing: Routing,
     endpoints: Vec<(SocketAddr, InboundKind)>,
     network_generation: u64,
 ) -> Result<()> {
-    if !external_tun {
-        validate_auto_routes(routing.tun.as_ref(), routing.network_interface)?;
-    }
+    let external_tun = lifecycle.external_tun;
+    let Lifecycle {
+        listeners,
+        tun,
+        tun_config,
+        ..
+    } = lifecycle;
     let mut reused = Vec::new();
     let mut prepared = Vec::new();
     let mut overlapping = Vec::new();
@@ -1107,6 +1126,7 @@ async fn apply_reload(
 
     // Keep network changes serialized through publication, never across an await.
     let mut closing = policy_api::PolicyClosures::default();
+    let mut retired_health = Vec::new();
     let commit = (|| -> Result<()> {
         let _writer = runtime
             .routing_update
@@ -1132,6 +1152,9 @@ async fn apply_reload(
         routing.dns.set_geo(routing.geo.clone());
         closing = runtime.publish_policy(&current, &mut routing, false);
         runtime.routing.store(Arc::new(routing));
+        if let Some(registry) = &current.registry {
+            retired_health = registry.stop_health_checks();
+        }
         Ok(())
     })();
     if let Err(error) = commit {
@@ -1158,7 +1181,7 @@ async fn apply_reload(
                 let restored = TunHandle::start(previous, &runtime.stop, runtime.tun_services())
                     .await
                     .map_err(|rollback| {
-                        CoreError::Protocol(format!(
+                        CoreError::Tun(format!(
                             "network rebind failed: {error}; TUN rollback failed: {rollback}"
                         ))
                     })?;
@@ -1185,6 +1208,9 @@ async fn apply_reload(
         listeners.push(Listener::spawn(runtime.clone(), binding, socket));
     }
     closing.finish(&runtime.telemetry).await;
+    for task in retired_health {
+        join_worker(runtime, "retired health check", task).await;
+    }
     for task in retired {
         join_worker(runtime, "retired listener", task).await;
     }
@@ -1237,7 +1263,7 @@ async fn apply_tun_reload(
                             runtime
                                 .telemetry
                                 .log("error", format_args!("[TUN] {message}"));
-                            return Err(CoreError::Protocol(message));
+                            return Err(CoreError::Tun(message));
                         }
                     }
                 }
@@ -1274,6 +1300,42 @@ mod tun_lifecycle_tests {
     use super::*;
     use crate::inbound::tests::{config, MockResolver};
     use crate::tun::InMemoryTunDevice;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn missing_wintun_library_is_a_tun_failure() {
+        let mut cfg = config();
+        cfg.tun = Some(TunConfig {
+            enabled: true,
+            wintun_path: Some(
+                std::env::temp_dir()
+                    .join(uuid::Uuid::new_v4().to_string())
+                    .join("missing.dll")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        });
+        let error = IceCoreEngine::start(cfg).await.err().unwrap();
+        assert!(error.is_tun_error(), "{error}");
+        assert!(!CoreError::InvalidConfig("bad rule".into()).is_tun_error());
+    }
+
+    #[tokio::test]
+    async fn invalid_tun_address_fails_before_publication() {
+        let mut cfg = config();
+        cfg.tun = Some(TunConfig {
+            enabled: true,
+            ipv6: Some("invalid".into()),
+            ..Default::default()
+        });
+        let (device, _peer) = InMemoryTunDevice::pair(1500);
+        let error = IceCoreEngine::start_with_tun_device(cfg, Box::new(device))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_tun_error(), "{error}");
+    }
 
     #[test]
     fn native_split_routes_require_an_interface() {
@@ -1344,18 +1406,10 @@ mod tun_lifecycle_tests {
         engine.on_network_change(Some(17)).unwrap();
         {
             let mut lifecycle = engine.lifecycle.lock().await;
-            let Lifecycle {
-                listeners,
-                tun,
-                tun_config,
-                ..
-            } = &mut *lifecycle;
+            lifecycle.external_tun = true;
             apply_reload(
                 runtime,
-                listeners,
-                tun,
-                tun_config,
-                true,
+                &mut lifecycle,
                 prepared,
                 endpoints(&cfg.inbound).unwrap(),
                 0,
@@ -1388,6 +1442,7 @@ mod tun_lifecycle_tests {
         )
         .await
         .unwrap_err();
+        assert!(error.is_tun_error());
         assert!(error.to_string().contains("rollback failed"));
         assert!(!engine.is_tun_running());
         engine.stop().await;
@@ -1428,7 +1483,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{DnsConfig, OutboundConfig, RuleConfig, RuleKind},
+        config::{DnsConfig, InboundAuth, OutboundConfig, RuleConfig, RuleKind},
         inbound::tests::{config, connect, connect_tunnel, read_head, MockResolver},
     };
 
@@ -1436,6 +1491,143 @@ mod tests {
         let mut result = vec![0; expected.len()];
         client.read_exact(&mut result).await.unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn flush_removes_idle_mappings_without_reloading_or_reusing_leased_addresses() {
+        let mut cfg = config();
+        cfg.dns = Some(DnsConfig {
+            fake_ip: true,
+            fake_ip_cidr: Some("198.18.0.0/30".into()),
+            fake_ip_v6_cidr: Some("fd10::/127".into()),
+            ..Default::default()
+        });
+        let engine = IceCoreEngine::start(cfg).await.unwrap();
+        let routing = engine.runtime.routing.load_full();
+        let dns = &routing.dns;
+        let v4 = dns.allocate_fake_ip("active.test").unwrap();
+        let v6 = dns.allocate_fake_ipv6("active.test").unwrap();
+        let idle4 = dns.allocate_fake_ip("idle.test").unwrap();
+        let idle6 = dns.allocate_fake_ipv6("idle.test").unwrap();
+        let a = dns.lease_fake_ip(v4.into()).unwrap();
+        let b = dns.lease_fake_ip(v4.into()).unwrap();
+        let c = dns.lease_fake_ip(v6.into()).unwrap();
+        let result: crate::FakeIpFlushResult = engine.flush_fake_ip();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"removedV4":1, "removedV6":1, "retainedActive":2})
+        );
+        assert!(Arc::ptr_eq(&routing, &engine.runtime.routing.load_full()));
+        assert_eq!(dns.lookup_fake_ip(idle4), None);
+        assert_eq!(dns.lookup_fake_ip_addr(idle6.into()), None);
+        assert_eq!(dns.lookup_fake_ip(v4).as_deref(), Some("active.test"));
+        assert_eq!(
+            dns.lookup_fake_ip_addr(v6.into()).as_deref(),
+            Some("active.test")
+        );
+        assert_eq!(dns.allocate_fake_ip("new.test"), Some(idle4));
+        assert_eq!(dns.allocate_fake_ipv6("new.test"), Some(idle6));
+        drop((a, c));
+        assert_eq!(
+            engine.flush_fake_ip(),
+            FakeIpFlushResult {
+                removed_v4: 1,
+                removed_v6: 2,
+                retained_active: 1,
+            }
+        );
+        drop(b);
+        assert_eq!(engine.flush_fake_ip().removed_v4, 1);
+        assert_eq!(engine.flush_fake_ip(), FakeIpFlushResult::default());
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn health_workers_retire_on_reload_rebind_and_stop_even_with_live_snapshots() {
+        timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let url = format!("http://{}/probe", listener.local_addr().unwrap());
+            let mut cfg = config();
+            cfg.outbounds = vec![
+                OutboundConfig::UrlTest {
+                    name: "test".into(),
+                    proxies: vec!["DIRECT".into()],
+                    url: Some(url.clone()),
+                    interval_secs: None,
+                    tolerance_ms: None,
+                    lazy: false,
+                },
+                OutboundConfig::Fallback {
+                    name: "fallback".into(),
+                    proxies: vec!["DIRECT".into()],
+                    url: Some(url),
+                    interval_secs: None,
+                    lazy: false,
+                },
+            ];
+            let engine = IceCoreEngine::start(cfg.clone()).await.unwrap();
+            for operation in 0..3 {
+                // Hold both probes open and retain the old registry beyond publication.
+                let previous = engine.runtime.routing.load_full();
+                let mut probes = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(read_head(&mut stream).await.starts_with("GET /probe "));
+                    probes.push(stream);
+                }
+                match operation {
+                    0 => engine.reload(cfg.clone()).await.unwrap(),
+                    1 => engine.on_network_change(None).unwrap(),
+                    _ => engine.stop().await,
+                }
+                // The probe timeout is four seconds. Both must close by cancellation.
+                timeout(Duration::from_secs(2), async {
+                    for mut stream in probes {
+                        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                    }
+                })
+                .await
+                .unwrap();
+                drop(previous);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks_udp_switch_applies_to_both_listeners_on_reload() {
+        timeout(Duration::from_secs(5), async {
+            let mut cfg = config();
+            cfg.inbound.socks_port = Some(0);
+            let mut legacy = serde_json::to_value(&cfg.inbound).unwrap();
+            legacy.as_object_mut().unwrap().remove("socks_udp");
+            assert!(
+                serde_json::from_value::<InboundConfig>(legacy)
+                    .unwrap()
+                    .socks_udp
+            );
+            assert!(cfg.inbound.socks_udp);
+            let engine = IceCoreEngine::start(cfg.clone()).await.unwrap();
+            let ports = engine.bound_ports();
+            for enabled in [false, true] {
+                cfg.inbound.socks_udp = enabled;
+                engine.reload(cfg.clone()).await.unwrap();
+                for port in [ports.socks_port.unwrap(), ports.mixed_port.unwrap()] {
+                    let mut client = connect(port).await;
+                    client
+                        .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    let mut reply = [0; 12];
+                    client.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply[..4], [5, 0, 5, if enabled { 0 } else { 7 }]);
+                }
+            }
+            engine.stop().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

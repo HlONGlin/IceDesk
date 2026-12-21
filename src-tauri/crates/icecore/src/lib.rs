@@ -73,7 +73,7 @@ pub fn compiled_protocols() -> Vec<&'static str> {
     protocols
 }
 pub use dns::DnsResolver;
-pub use engine::IceCoreEngine;
+pub use engine::{FakeIpFlushResult, IceCoreEngine};
 pub use error::{CoreError, Result};
 pub use geo::GeoMatcher;
 pub use outbound::{probe_outbound_delay, GroupState, OutboundRegistry};

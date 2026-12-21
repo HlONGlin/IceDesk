@@ -60,6 +60,24 @@ pub async fn select_clash_proxy(
     name: String,
 ) -> Result<()> {
     let _guard = state.changes.lock().await;
+    if matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS"
+    ) {
+        if let Ok(desktop) = state.database.desktop_settings() {
+            if desktop.app_locks_enabled
+                && desktop.app_locks.iter().any(|rule| {
+                    rule.enabled
+                        && !rule.target.trim().is_empty()
+                        && rule.action == crate::models::AppLockAction::Proxy
+                })
+            {
+                return Err(Error::Mapping(
+                    "Cannot switch proxy group to DIRECT or REJECT while App Lock Proxy-Only is active",
+                ));
+            }
+        }
+    }
     let controller = match state.core.controller().await {
         Ok(controller) => controller,
         Err(Error::CoreUnavailable) if state.core.select_native_proxy(&group, &name).await => {

@@ -80,6 +80,7 @@ impl WintunDevice {
         WintunSession::open_library(Path::new(path), config, telemetry)
             .await
             .map(|session| Self(Arc::new(session)))
+            .map_err(|error| CoreError::Tun(format!("Wintun initialization failed: {error}")))
     }
 }
 

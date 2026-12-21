@@ -24,4 +24,12 @@ pub enum CoreError {
     Rejected,
     #[error("connection closed")]
     Closed,
+    #[error("tun error: {0}")]
+    Tun(String),
+}
+
+impl CoreError {
+    pub fn is_tun_error(&self) -> bool {
+        matches!(self, Self::Tun(_))
+    }
 }

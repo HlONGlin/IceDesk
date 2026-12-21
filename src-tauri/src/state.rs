@@ -308,9 +308,7 @@ impl AppState {
     }
 
     pub async fn poll_runtime(&self, app: &AppHandle) -> Result<()> {
-        let Ok(_guard) = self.changes.try_lock() else {
-            return Ok(());
-        };
+        let _guard = self.changes.lock().await;
         let desktop = self.database.desktop_settings()?;
         let mut status = self.core.status(desktop.core_path.as_deref()).await;
         self.recover_proxy_if_stopped(&mut status).await?;
@@ -592,6 +590,7 @@ impl AppState {
     }
 
     pub async fn select_group(&self, app: &AppHandle, group: Option<&str>) -> Result<()> {
+        let _guard = self.changes.lock().await;
         if self.database.select_group(group)? {
             let _ = app.emit_to("main", "group://selected", group);
             let snapshot = self.database.base_snapshot()?;

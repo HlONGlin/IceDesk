@@ -109,6 +109,7 @@ pub async fn delete_servers(
     Ok(state
         .save_ui(&app, true, |snapshot| {
             remove_matching(&mut snapshot.store, |node| id_set.contains(node.id.as_str()));
+            super::app_lock::sanitize_app_lock_outbound_targets(snapshot);
             Ok(())
         })
         .await?
@@ -233,6 +234,7 @@ pub async fn deduplicate_servers(
                     && Some(&node.id) != active.as_ref()
                     && !seen.insert(parser::identity(node))
             });
+            super::app_lock::sanitize_app_lock_outbound_targets(snapshot);
             Ok(())
         })
         .await?
@@ -252,6 +254,7 @@ pub async fn remove_invalid_servers(
                 (id_set.is_empty() || id_set.contains(node.id.as_str()))
                     && node.latency_ms.is_some_and(|latency| latency < 0)
             });
+            super::app_lock::sanitize_app_lock_outbound_targets(snapshot);
             Ok(())
         })
         .await?
@@ -341,6 +344,7 @@ pub(crate) fn drop_group(snapshot: &mut Snapshot, id: &str, remove_nodes: bool) 
             }
         }
     }
+    super::app_lock::sanitize_app_lock_outbound_targets(snapshot);
 }
 
 #[cfg(test)]

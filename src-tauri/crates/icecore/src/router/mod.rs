@@ -40,6 +40,7 @@ pub struct Router {
     has_process_rules: bool,
     has_domain_rules: bool,
     first_ip_rule: Option<usize>,
+    first_ip_can_match_on_missing: bool,
 }
 
 enum Predicate {
@@ -263,6 +264,17 @@ impl Predicate {
         }
     }
 
+    fn negates_destination_ip(&self) -> bool {
+        match self {
+            Self::Not(child) => child.uses_destination_ip(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::negates_destination_ip)
+            }
+            Self::RuleSet(set) => set.negates_destination_ip,
+            _ => false,
+        }
+    }
+
     fn uses_destination_ip(&self) -> bool {
         match self {
             Self::Destination(_) | Self::GeoIp(_) => true,
@@ -338,6 +350,7 @@ struct CompiledRuleSet {
     uses_domain: bool,
     uses_process: bool,
     uses_destination_ip: bool,
+    negates_destination_ip: bool,
 }
 
 struct RuleSets<'a> {
@@ -381,6 +394,7 @@ impl RuleSets<'_> {
             uses_domain: predicates.iter().any(Predicate::uses_domain),
             uses_process: predicates.iter().any(Predicate::uses_process),
             uses_destination_ip: predicates.iter().any(Predicate::uses_destination_ip),
+            negates_destination_ip: predicates.iter().any(Predicate::negates_destination_ip),
             predicates,
         });
         self.compiled.insert(name.to_owned(), set.clone());
@@ -551,6 +565,7 @@ impl Router {
             has_process_rules: false,
             has_domain_rules: false,
             first_ip_rule: None,
+            first_ip_can_match_on_missing: false,
         };
 
         let mut sets = RuleSets {
@@ -572,8 +587,9 @@ impl Router {
                 })?;
             router.has_process_rules |= predicate.uses_process();
             router.has_domain_rules |= predicate.uses_domain();
-            if predicate.uses_destination_ip() {
-                router.first_ip_rule.get_or_insert(index);
+            if router.first_ip_rule.is_none() && predicate.uses_destination_ip() {
+                router.first_ip_rule = Some(index);
+                router.first_ip_can_match_on_missing = predicate.negates_destination_ip();
             }
             router.decisions.push(RouteDecision {
                 target: rule.target.clone(),
@@ -665,9 +681,13 @@ impl Router {
         if meta.target.ip().is_none()
             && cached_ips.is_empty()
             && meta.target.domain().or(sniffed_domain).is_some()
-            && self
-                .first_ip_rule
-                .is_some_and(|first_ip| matched.is_none_or(|index| index > first_ip))
+            // A negated IP test can provisionally match its own index on an
+            // empty address list. Confirm it before accepting that decision.
+            && self.first_ip_rule.is_some_and(|first_ip| {
+                matched.is_none_or(|index| {
+                    index > first_ip || (index == first_ip && self.first_ip_can_match_on_missing)
+                })
+            })
         {
             return RouteLookup::NeedIp;
         }

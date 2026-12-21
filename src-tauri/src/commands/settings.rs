@@ -100,6 +100,7 @@ pub async fn save_workspace(
     state: State<'_, AppState>,
     workspace: WorkspaceSettings,
 ) -> Result<DesktopSettings> {
+    let _guard = state.changes.lock().await;
     let saved = state.database.update_desktop(|desk| {
         if let Some(layout) = workspace.layout_mode {
             desk.layout_mode = layout;

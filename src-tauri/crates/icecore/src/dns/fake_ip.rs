@@ -189,6 +189,7 @@ pub(super) struct FakeIpPool {
     by_domain: HashMap<Arc<str>, u128>,
     by_ip: HashMap<u128, Mapping>,
     idle: BTreeSet<(Instant, u128)>,
+    flushed: Vec<u128>,
 }
 
 struct Lease {
@@ -218,6 +219,7 @@ impl FakeIpPool {
             by_domain: HashMap::new(),
             by_ip: HashMap::new(),
             idle: BTreeSet::new(),
+            flushed: Vec::new(),
         }
     }
 
@@ -238,6 +240,8 @@ impl FakeIpPool {
         }
         let ip = if let Some(ip) = self.next {
             self.next = (ip < self.last).then(|| ip + 1);
+            ip
+        } else if let Some(ip) = self.flushed.pop() {
             ip
         } else {
             let &(deadline, ip) = self.idle.first()?;
@@ -261,6 +265,20 @@ impl FakeIpPool {
         self.idle.insert((reusable, ip));
         self.by_domain.insert(domain, ip);
         Some(ip)
+    }
+
+    /// The idle index excludes all leased addresses. Return counts of mappings,
+    /// not lease guards (several connections may use the same address).
+    pub(super) fn flush_idle(&mut self) -> (usize, usize) {
+        let removed = self.idle.len();
+        for (_, ip) in std::mem::take(&mut self.idle) {
+            if let Some(mapping) = self.by_ip.remove(&ip) {
+                debug_assert_eq!(mapping.active, 0);
+                self.by_domain.remove(&mapping.domain);
+                self.flushed.push(ip);
+            }
+        }
+        (removed, self.by_ip.len())
     }
 
     pub(super) fn lookup(&self, ip: u128) -> Option<String> {

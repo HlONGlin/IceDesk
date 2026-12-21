@@ -80,26 +80,30 @@ impl Runtime {
         explicit: bool,
     ) -> PolicyClosures {
         next.generation = old.generation;
-        if !explicit
-            && old.policy == next.policy
-            && old
-                .policy
-                .config
-                .rules
-                .iter()
-                .all(|rule| match &rule.action {
-                    crate::AppLockAction::DirectOnly => true,
-                    crate::AppLockAction::ProxyOnly { outbound } => {
-                        old.registry
-                            .as_ref()
-                            .is_some_and(|r| r.proxy_only(outbound))
-                            == next
-                                .registry
-                                .as_ref()
-                                .is_some_and(|r| r.proxy_only(outbound))
-                    }
-                })
-        {
+        // An adapter may reuse the same outbound name for a different node.
+        // Compare compiled dependency graphs once per target, outside the
+        // telemetry lock. Unrelated outbounds do not invalidate locked flows.
+        let changed_targets: std::collections::HashSet<&str> = next
+            .policy
+            .config
+            .rules
+            .iter()
+            .filter_map(|rule| match &rule.action {
+                crate::AppLockAction::ProxyOnly { outbound } => Some(outbound.as_str()),
+                crate::AppLockAction::DirectOnly => None,
+            })
+            .chain(std::iter::once("PROXY"))
+            .filter(|name| {
+                let definition = |routing: &Routing| {
+                    routing
+                        .registry
+                        .as_ref()
+                        .map(|registry| (registry.proxy_only(name), registry.fingerprint(name)))
+                };
+                definition(old) != definition(next)
+            })
+            .collect();
+        if !explicit && old.policy == next.policy && changed_targets.is_empty() {
             return Default::default();
         }
         next.generation = old.generation.wrapping_add(1);
@@ -123,6 +127,7 @@ impl Runtime {
                 || selected.is_some_and(|r| match &r.action {
                     crate::AppLockAction::ProxyOnly { outbound } => {
                         s.outbound != *outbound
+                            || changed_targets.contains(outbound.as_str())
                             || !next
                                 .registry
                                 .as_ref()

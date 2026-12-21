@@ -85,6 +85,8 @@ pub struct GroupState {
 pub struct OutboundRegistry {
     // Only compiled proxy leaves and groups whose entire selection graph is proxy-only.
     proxy_only: HashSet<String>,
+    // Computed in dependency order, including all group members and dialer hops.
+    fingerprints: HashMap<String, blake3::Hash>,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
     groups: HashMap<String, Arc<group::Group>>,
 }
@@ -92,6 +94,17 @@ pub struct OutboundRegistry {
 impl OutboundRegistry {
     pub(crate) fn proxy_only(&self, name: &str) -> bool {
         self.proxy_only.contains(name)
+    }
+
+    pub(crate) fn fingerprint(&self, name: &str) -> Option<blake3::Hash> {
+        self.fingerprints.get(name).copied()
+    }
+
+    pub(crate) fn stop_health_checks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.groups
+            .values()
+            .filter_map(|group| group.stop_health())
+            .collect()
     }
 
     pub fn from_configs(configs: &[OutboundConfig]) -> Result<Arc<Self>> {
@@ -165,6 +178,17 @@ impl OutboundRegistry {
                             registry.proxy_only.insert(name.to_owned());
                         }
                     }
+                    // Stream the definition into the digest so credentials are never
+                    // copied to a separate serialized buffer or logged.
+                    let mut hash = blake3::Hasher::new();
+                    serde_json::to_writer(&mut hash, current)
+                        .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+                    for dependency in dependencies(current) {
+                        hash.update(registry.fingerprints[dependency].as_bytes());
+                    }
+                    registry
+                        .fingerprints
+                        .insert(name.to_owned(), hash.finalize());
                     continue;
                 }
                 if !visiting.insert(name) {
@@ -181,12 +205,7 @@ impl OutboundRegistry {
                 }
                 ancestors.push(name);
                 path.push((current, true));
-                let dependencies = group::members(current)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str)
-                    .chain(dialer_name(current));
-                for dependency in dependencies {
+                for dependency in dependencies(current) {
                     let child = by_name
                         .get(dependency)
                         .copied()
@@ -200,6 +219,7 @@ impl OutboundRegistry {
 
     pub fn insert(&mut self, outbound: Arc<dyn Outbound>) {
         self.proxy_only.remove(outbound.name());
+        self.fingerprints.remove(outbound.name());
         self.groups.remove(outbound.name());
         self.outbounds.insert(outbound.name().to_owned(), outbound);
     }
@@ -235,6 +255,14 @@ impl OutboundResolver for OutboundRegistry {
     fn resolve(&self, name: &str) -> Option<Arc<dyn Outbound>> {
         self.outbounds.get(name).cloned()
     }
+}
+
+fn dependencies(config: &OutboundConfig) -> impl Iterator<Item = &str> {
+    group::members(config)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(dialer_name(config))
 }
 
 fn dialer_name(config: &OutboundConfig) -> Option<&str> {
