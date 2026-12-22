@@ -3,7 +3,10 @@ use super::packet::Packet;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::Duration,
 };
 
@@ -12,7 +15,7 @@ use smoltcp::{
     wire::{IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr},
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -21,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::Result,
     telemetry::{Connection, UdpQueue},
-    traits::Outbound,
+    traits::{BoxedUdpSocket, Outbound},
     types::{InboundKind, Network, SessionMeta, TargetAddr},
 };
 
@@ -150,6 +153,99 @@ struct Endpoints {
     remote: SocketAddr,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct NatKey {
+    client: SocketAddr,
+    outbound: String,
+    generation: u64,
+}
+
+struct NatFlowBinding {
+    remote: SocketAddr,
+    target: TargetAddr,
+    connection: Arc<Connection>,
+}
+
+struct NatSession {
+    socket: BoxedUdpSocket,
+    bindings: StdMutex<HashMap<SocketAddr, NatFlowBinding>>,
+    fallback_connection: StdMutex<Option<Arc<Connection>>>,
+    started: Instant,
+    last_activity_ms: AtomicU64,
+    stop: CancellationToken,
+    refs: AtomicUsize,
+}
+
+impl NatSession {
+    fn try_register_flow(
+        &self,
+        remote: SocketAddr,
+        target: TargetAddr,
+        connection: Arc<Connection>,
+    ) -> bool {
+        let mut bindings = self.bindings.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return false;
+        }
+        self.refs.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut fallback = self.fallback_connection.lock().unwrap();
+            if fallback.is_none() {
+                *fallback = Some(connection.clone());
+            }
+        }
+        bindings.insert(
+            remote,
+            NatFlowBinding {
+                remote,
+                target,
+                connection,
+            },
+        );
+        true
+    }
+
+    fn unregister_flow(&self, remote: SocketAddr) -> bool {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.remove(&remote);
+        let remaining = self.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 {
+            self.stop.cancel();
+            true
+        } else {
+            let next_fallback = bindings.values().next().map(|b| b.connection.clone());
+            *self.fallback_connection.lock().unwrap() = next_fallback;
+            false
+        }
+    }
+
+    fn resolve_reply(&self, source: &TargetAddr) -> Option<(SocketAddr, Option<Arc<Connection>>)> {
+        let bindings = self.bindings.lock().unwrap();
+        // Prefer an exact flow match (handles FakeIP domain rewriting as well as normal IPs).
+        if let Some(binding) = bindings.values().find(|b| matches_reply(&b.target, source)) {
+            return Some((binding.remote, Some(binding.connection.clone())));
+        }
+        // Full Cone NAT: forward packets from any external peer IP:port back to the client socket.
+        if let TargetAddr::Ip(addr) = source {
+            let fallback = self.fallback_connection.lock().unwrap().clone();
+            return Some((*addr, fallback));
+        }
+        None
+    }
+
+    fn touch(&self) {
+        let elapsed = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    fn idle_deadline(&self) -> Instant {
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        self.started + Duration::from_millis(last_ms) + FLOW_IDLE
+    }
+}
+
+type NatPool = Arc<Mutex<HashMap<NatKey, Arc<tokio::sync::OnceCell<Arc<NatSession>>>>>>;
+
 struct Flow {
     upload: mpsc::Sender<Packet>,
     stop: CancellationToken,
@@ -158,8 +254,10 @@ struct Flow {
 }
 
 pub(super) struct UdpRelay {
-    // A client socket can use different rules and upstream sockets for each destination.
+    // Track per-destination flows for routing/telemetry while sharing one Full Cone NAT socket
+    // per (client, outbound, policy_generation) via `nat_pool`.
     flows: HashMap<Endpoints, Flow>,
+    nat_pool: NatPool,
     tasks: JoinSet<()>,
     replies: mpsc::Sender<Packet>,
     pub responses: mpsc::Receiver<Packet>,
@@ -174,6 +272,7 @@ impl UdpRelay {
         let (replies, responses) = mpsc::channel(RESPONSE_QUEUE);
         Self {
             flows: HashMap::new(),
+            nat_pool: Arc::new(Mutex::new(HashMap::new())),
             tasks: JoinSet::new(),
             replies,
             responses,
@@ -260,6 +359,7 @@ impl UdpRelay {
         let registered = Arc::new(std::sync::OnceLock::new());
         let token = registered.clone();
         let task_stop = stop.clone();
+        let nat_pool = self.nat_pool.clone();
         self.tasks.spawn(async move {
             let (meta, (decision, outbound, context)) = tokio::select! {
                 biased;
@@ -281,11 +381,26 @@ impl UdpRelay {
             let connection = telemetry.register_routed(&meta, decision, context);
             let conn_stop = connection.cancellation().clone();
             let _ = token.set(conn_stop.clone());
+            let nat_key = NatKey {
+                client: endpoints.client,
+                outbound: outbound_name.clone(),
+                generation,
+            };
             tokio::select! {
                 biased;
                 _ = task_stop.cancelled() => {}
                 _ = conn_stop.cancelled() => {}
-                result = relay(outbound, &meta.target, connection, endpoints, receive, replies, mtu) => {
+                result = relay(
+                    nat_pool,
+                    nat_key,
+                    outbound,
+                    &meta.target,
+                    connection,
+                    endpoints,
+                    receive,
+                    replies,
+                    mtu,
+                ) => {
                     if let Err(error) = result {
                         telemetry.log_dial(Network::Udp, &outbound_name, &meta.target, &error);
                     }
@@ -320,7 +435,157 @@ impl UdpRelay {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn acquire_nat_session(
+    nat_pool: &NatPool,
+    nat_key: &NatKey,
+    outbound: &Arc<dyn Outbound>,
+    remote: SocketAddr,
+    target: &TargetAddr,
+    connection: &Arc<Connection>,
+    replies: mpsc::Sender<Packet>,
+    mtu: usize,
+) -> Result<Arc<NatSession>> {
+    loop {
+        let cell = {
+            let mut pool = nat_pool.lock().await;
+            if let Some(existing) = pool.get(nat_key) {
+                if existing
+                    .get()
+                    .is_some_and(|session| session.stop.is_cancelled())
+                {
+                    pool.remove(nat_key);
+                }
+            }
+            pool.entry(nat_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+
+        let result = cell
+            .get_or_try_init(|| async {
+                let socket = timeout(FLOW_IDLE, outbound.dial_udp())
+                    .await
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                let session = Arc::new(NatSession {
+                    socket,
+                    bindings: StdMutex::new(HashMap::new()),
+                    fallback_connection: StdMutex::new(None),
+                    started: Instant::now(),
+                    last_activity_ms: AtomicU64::new(0),
+                    stop: CancellationToken::new(),
+                    refs: AtomicUsize::new(0),
+                });
+                let rx_session = session.clone();
+                let rx_pool = nat_pool.clone();
+                let rx_key = nat_key.clone();
+                let client = nat_key.client;
+                let rx_replies = replies.clone();
+                tokio::spawn(async move {
+                    drive_nat_receiver(rx_session, rx_pool, rx_key, client, rx_replies, mtu).await;
+                });
+                Ok::<Arc<NatSession>, crate::CoreError>(session)
+            })
+            .await;
+
+        match result {
+            Ok(session) if session.try_register_flow(remote, target.clone(), connection.clone()) => {
+                return Ok(session.clone());
+            }
+            Ok(_) => {
+                // Session closed while we raced to acquire it; evict and retry.
+                let mut pool = nat_pool.lock().await;
+                if pool.get(nat_key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    pool.remove(nat_key);
+                }
+            }
+            Err(error) => {
+                let mut pool = nat_pool.lock().await;
+                if pool.get(nat_key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    pool.remove(nat_key);
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn drive_nat_receiver(
+    session: Arc<NatSession>,
+    nat_pool: NatPool,
+    nat_key: NatKey,
+    client: SocketAddr,
+    replies: mpsc::Sender<Packet>,
+    mtu: usize,
+) {
+    let mut buffer = vec![0; mtu.max(4096)];
+    let mut deadline = session.idle_deadline();
+    loop {
+        let next = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                _ = session.stop.cancelled() => Ok::<_, crate::CoreError>(None),
+                received = session.socket.recv_from(&mut buffer) => {
+                    let (length, source) = received?;
+                    if let Some((reply_source, connection)) = session.resolve_reply(&source) {
+                        let forwarded = buffer
+                            .get(..length)
+                            .and_then(|payload| build_packet(reply_source, client, payload, mtu))
+                            .is_some_and(|packet| match replies.try_send(packet) {
+                                Ok(()) => {
+                                    if let Some(conn) = &connection {
+                                        conn.record_download(length);
+                                    }
+                                    true
+                                }
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    if let Some(conn) = &connection {
+                                        conn.record_udp_drop(UdpQueue::TunDownload);
+                                    }
+                                    false
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                            });
+                        if forwarded {
+                            session.touch();
+                        }
+                        Ok(Some(forwarded))
+                    } else {
+                        Ok(Some(false))
+                    }
+                }
+            }
+        })
+        .await;
+        match next {
+            Ok(Ok(Some(true))) => deadline = session.idle_deadline(),
+            Ok(Ok(Some(false))) => {}
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Err(_) => {
+                let updated = session.idle_deadline();
+                if updated > Instant::now() {
+                    deadline = updated;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    session.stop.cancel();
+    let mut pool = nat_pool.lock().await;
+    if pool
+        .get(&nat_key)
+        .and_then(|cell| cell.get())
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        pool.remove(&nat_key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relay(
+    nat_pool: NatPool,
+    nat_key: NatKey,
     outbound: Arc<dyn Outbound>,
     target: &TargetAddr,
     connection: Connection,
@@ -329,38 +594,62 @@ async fn relay(
     replies: mpsc::Sender<Packet>,
     mtu: usize,
 ) -> Result<()> {
-    let socket = timeout(FLOW_IDLE, outbound.dial_udp())
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    let mut buffer = vec![0; mtu.max(4096)];
+    let connection = Arc::new(connection);
+    let session = acquire_nat_session(
+        &nat_pool,
+        &nat_key,
+        &outbound,
+        endpoints.remote,
+        target,
+        &connection,
+        replies,
+        mtu,
+    )
+    .await?;
+    struct FlowGuard {
+        session: Arc<NatSession>,
+        nat_pool: NatPool,
+        nat_key: NatKey,
+        remote: SocketAddr,
+    }
+    impl Drop for FlowGuard {
+        fn drop(&mut self) {
+            if self.session.unregister_flow(self.remote) {
+                let pool = self.nat_pool.clone();
+                let key = self.nat_key.clone();
+                let session = self.session.clone();
+                tokio::spawn(async move {
+                    let mut guard = pool.lock().await;
+                    if guard
+                        .get(&key)
+                        .and_then(|cell| cell.get())
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        guard.remove(&key);
+                    }
+                });
+            }
+        }
+    }
+    let _guard = FlowGuard {
+        session: session.clone(),
+        nat_pool,
+        nat_key,
+        remote: endpoints.remote,
+    };
+
     let mut deadline = Instant::now() + FLOW_IDLE;
     loop {
         let activity = tokio::time::timeout_at(deadline, async {
             tokio::select! {
+                biased;
+                _ = session.stop.cancelled() => Ok(None),
                 payload = upload.recv() => {
                     let Some(payload) = payload else { return Ok(None) };
-                    connection.record_upload(socket.send_to(&payload, target).await?);
+                    let written = session.socket.send_to(&payload, target).await?;
+                    connection.record_upload(written);
+                    session.touch();
                     Ok(Some(true))
-                }
-                received = socket.recv_from(&mut buffer) => {
-                    let (length, source) = received?;
-                    if !matches_reply(target, &source) {
-                        return Ok(Some(false));
-                    }
-                    let forwarded = buffer.get(..length).and_then(|payload| {
-                        build_packet(endpoints.remote, endpoints.client, payload, mtu)
-                    }).is_some_and(|packet| match replies.try_send(packet) {
-                        Ok(()) => {
-                            connection.record_download(length);
-                            true
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            connection.record_udp_drop(UdpQueue::TunDownload);
-                            false
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    });
-                    Ok(Some(forwarded))
                 }
             }
         })

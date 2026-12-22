@@ -229,6 +229,37 @@ pub(super) fn default_reality_mlkem768(node: &ServerProfile) -> bool {
         && !node.short_id.is_empty()
 }
 
+fn normalize_list_option(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) {
+            let cleaned: Vec<String> = items
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            return if cleaned.is_empty() {
+                String::new()
+            } else {
+                json!(cleaned).to_string()
+            };
+        }
+    }
+    let items: Vec<&str> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        json!(items).to_string()
+    }
+}
+
 fn sanitize_authority_userinfo(input: &str) -> std::borrow::Cow<'_, str> {
     let Some((scheme, rest)) = input.split_once("://") else {
         return std::borrow::Cow::Borrowed(input);
@@ -320,6 +351,65 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
     }
     let mut mlkem768 = None;
     for (key, value) in url.query_pairs().into_owned() {
+        if protocol == Protocol::Wireguard {
+            match key.to_ascii_lowercase().as_str() {
+                "publickey" | "public-key" | "pbk" => {
+                    node.public_key = value.replace(' ', "+");
+                    continue;
+                }
+                "private-key" | "privatekey" => {
+                    let decoded = value.replace(' ', "+");
+                    if !decoded.is_empty() {
+                        node.protocol_options.insert("private-key".into(), decoded);
+                    }
+                    continue;
+                }
+                "pre-shared-key" | "preshared-key" | "presharedkey" | "psk" => {
+                    node.protocol_options
+                        .insert("pre-shared-key".into(), value.replace(' ', "+"));
+                    continue;
+                }
+                "address" => {
+                    for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let target = if entry.contains(':') { "ipv6" } else { "ip" };
+                        node.protocol_options
+                            .entry(target.into())
+                            .or_insert_with(|| entry.into());
+                    }
+                    continue;
+                }
+                "allowedips" | "allowed-ips" => {
+                    let normalized = normalize_list_option(&value);
+                    if !normalized.is_empty() {
+                        node.protocol_options
+                            .insert("allowed-ips".into(), normalized);
+                    }
+                    continue;
+                }
+                "dns" => {
+                    let normalized = normalize_list_option(&value);
+                    if !normalized.is_empty() {
+                        node.protocol_options.insert("dns".into(), normalized);
+                    }
+                    continue;
+                }
+                "keepalive" | "persistent-keepalive" | "persistentkeepalive" => {
+                    if !value.trim().is_empty() {
+                        node.protocol_options
+                            .insert("keepalive".into(), value.trim().into());
+                    }
+                    continue;
+                }
+                "mtu" | "reserved" | "ip" | "ipv6" => {
+                    if !value.trim().is_empty() {
+                        node.protocol_options
+                            .insert(key.to_ascii_lowercase(), value.trim().into());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match key.as_str() {
             "type" | "network" if protocol == Protocol::Vless && value == "raw" => {
                 node.network = "tcp".into()
@@ -359,10 +449,6 @@ fn parse_authority(input: &str, protocol: Protocol) -> Result<ServerProfile> {
             "flow" => node.flow = value,
             "encryption" => node.encryption = value,
             "auth" | "password" if node.password.is_empty() => node.password = value,
-            "pre-shared-key" | "preshared-key" | "psk" if protocol == Protocol::Wireguard => {
-                node.protocol_options
-                    .insert("pre-shared-key".into(), value.replace(' ', "+"));
-            }
             _ => {
                 node.protocol_options.insert(key, value);
             }

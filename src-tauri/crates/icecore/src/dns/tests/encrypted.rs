@@ -47,17 +47,30 @@ fn parses_encrypted_nameservers_and_rejects_invalid_urls() {
         ("quic://Dns.Example.Test", "dns.example.test:853"),
         ("tls://[::1]:8853", "[::1]:8853"),
         ("https://example.test/custom?feature=1", "example.test:443"),
+        ("https://example.test/#PROXY", "example.test:443"),
+        ("1.1.1.1#PROXY", "1.1.1.1:53"),
         ("udp://localhost:553", "localhost:553"),
     ] {
         assert_eq!(Upstream::parse(input).unwrap().authority(), authority);
     }
+    assert_eq!(
+        Upstream::parse("https://example.test/#PROXY")
+            .unwrap()
+            .outbound(),
+        Some("PROXY")
+    );
+    assert_eq!(
+        Upstream::parse("1.1.1.1#PROXY").unwrap().outbound(),
+        Some("PROXY")
+    );
     for input in [
         "https://user@example.test",
         "tls://example.test/dns-query",
         "udp://example.test?x=1",
         "https://example.test:0/",
         "https://example.test:65536/",
-        "https://example.test/#policy",
+        "https://example.test/#",
+        "https://example.test/#a#b",
         "https://0.0.0.0/",
         "http://example.test/dns-query",
     ] {

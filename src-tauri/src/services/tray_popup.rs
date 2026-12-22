@@ -18,9 +18,16 @@ use crate::{
 };
 
 pub const LABEL: &str = "tray-menu";
-const WIDTH: f64 = 328.0;
+const WIDTH: f64 = 304.0;
 const MIN_HEIGHT: f64 = 240.0;
 const MAX_HEIGHT: f64 = 760.0;
+
+pub fn is_visible(app: &AppHandle) -> bool {
+    POPUP_WANTS_SHOW.load(Ordering::Acquire)
+        && app
+            .get_webview_window(LABEL)
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
+}
 const WARM_DESTROY_DELAY_MAIN_OPEN: Duration = Duration::from_secs(180);
 const WARM_DESTROY_DELAY_TRAY_ONLY: Duration = Duration::from_secs(45);
 const COLD_REVEAL_FALLBACK: Duration = Duration::from_millis(350);
@@ -209,6 +216,9 @@ pub(super) fn update(app: &AppHandle, content: TrayMenu) {
 pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Result<()> {
     let generation = POPUP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     POPUP_WANTS_SHOW.store(true, Ordering::Release);
+    if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+        app_state.core.set_tray_popup_visible(true);
+    }
     if let Ok(mut layout) = app.state::<MenuState>().layout.lock() {
         layout.last_cursor = Some(cursor);
     }
@@ -251,6 +261,9 @@ pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Res
 pub fn hide_popup(window: &WebviewWindow) {
     let generation = POPUP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     POPUP_WANTS_SHOW.store(false, Ordering::Release);
+    if let Some(app_state) = window.app_handle().try_state::<crate::state::AppState>() {
+        app_state.core.set_tray_popup_visible(false);
+    }
     if window.hide().is_ok() {
         crate::platform::set_webview_background(window, true);
     }
@@ -288,6 +301,9 @@ pub fn hide_popup(window: &WebviewWindow) {
 
 pub fn dismiss(app: &AppHandle) {
     POPUP_WANTS_SHOW.store(false, Ordering::Release);
+    if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+        app_state.core.set_tray_popup_visible(false);
+    }
     if let Some(window) = app.get_webview_window(LABEL) {
         hide_popup(&window);
     }
@@ -333,19 +349,26 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
     let content = tray_menu_state(window.clone())?;
     let app = window.app_handle();
     if let Some(id) = id {
-        let allowed = content
-            .groups
-            .iter()
-            .flatten()
-            .filter(|entry| entry.enabled)
-            .any(|entry| {
-                (entry.items.is_empty() && entry.id == id)
-                    || entry.items.iter().any(|item| item.enabled && item.id == id)
-            });
+        let allowed = matches!(id.as_str(), "proxy-toggle" | "tun-toggle" | "open-main")
+            || (content.core_ready && content.nodes.iter().any(|node| node.id == id))
+            || content
+                .groups
+                .iter()
+                .flatten()
+                .filter(|entry| entry.enabled)
+                .any(|entry| {
+                    (entry.items.is_empty() && entry.id == id)
+                        || entry.items.iter().any(|item| item.enabled && item.id == id)
+                });
         if !allowed {
             return Err(Error::NotFound);
         }
-        if id.starts_with("group:") {
+        if id.starts_with("group:")
+            || id == "proxy-toggle"
+            || id == "tun-toggle"
+            || id.starts_with("route:")
+            || id.starts_with("node:")
+        {
             dispatch(app, id);
             return Ok(());
         }

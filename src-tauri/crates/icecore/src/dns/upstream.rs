@@ -18,7 +18,11 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use super::wire::{self, Answer, RecordType};
-use crate::error::{CoreError, Result};
+use crate::{
+    error::{CoreError, Result},
+    traits::{BoxedStream, OutboundResolver},
+    types::TargetAddr,
+};
 
 const MAX_PACKET: usize = u16::MAX as usize;
 const MAX_HTTP_METADATA: usize = 32 * 1024;
@@ -38,21 +42,32 @@ pub(super) struct Upstream {
     host: String,
     port: u16,
     transport: Transport,
+    outbound: Option<String>,
 }
 
 impl Upstream {
     pub(super) fn parse(input: &str) -> Result<Self> {
         let invalid = || CoreError::InvalidConfig(format!("invalid DNS nameserver {input:?}"));
-        let (host, port, transport) = if let Ok(ip) = input.parse::<IpAddr>() {
+        let (raw_addr, outbound) = match input.split_once('#') {
+            Some((addr, tag)) => {
+                let tag = tag.trim();
+                if tag.is_empty() || tag.contains('#') {
+                    return Err(invalid());
+                }
+                (addr.trim(), Some(tag.to_owned()))
+            }
+            None => (input, None),
+        };
+        let (host, port, transport) = if let Ok(ip) = raw_addr.parse::<IpAddr>() {
             (ip.to_string(), 53, Transport::Udp)
-        } else if let Ok(address) = input.parse::<SocketAddr>() {
+        } else if let Ok(address) = raw_addr.parse::<SocketAddr>() {
             (address.ip().to_string(), address.port(), Transport::Udp)
         } else {
-            let (_, location) = input.split_once("://").ok_or_else(invalid)?;
+            let (_, location) = raw_addr.split_once("://").ok_or_else(invalid)?;
             if location.contains('#') {
                 return Err(invalid());
             }
-            let uri: Uri = input.parse().map_err(|_| invalid())?;
+            let uri: Uri = raw_addr.parse().map_err(|_| invalid())?;
             let authority = uri.authority().ok_or_else(invalid)?;
             if authority.as_str().contains('@') {
                 return Err(invalid());
@@ -112,6 +127,7 @@ impl Upstream {
             host,
             port,
             transport,
+            outbound,
         })
     }
 
@@ -129,6 +145,10 @@ impl Upstream {
 
     pub(super) fn host(&self) -> &str {
         &self.host
+    }
+
+    pub(super) fn outbound(&self) -> Option<&str> {
+        self.outbound.as_deref()
     }
 
     pub(super) fn is_literal(&self) -> bool {
@@ -166,6 +186,7 @@ impl Upstream {
         addresses: &[SocketAddr],
         interface: Option<NonZeroU32>,
         tls: Option<&TlsConnector>,
+        proxy: Option<&Arc<dyn OutboundResolver>>,
         domain: &str,
         kind: RecordType,
     ) -> Result<Answer> {
@@ -175,6 +196,53 @@ impl Upstream {
         let zero_id = zero_id || self.transport == Transport::Quic;
         let id = if zero_id { 0 } else { rand::random() };
         let request = wire::encode_query(id, domain, kind);
+
+        if let Some(outbound_name) = &self.outbound {
+            let resolver = proxy.ok_or_else(|| {
+                CoreError::Io(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("DNS outbound {outbound_name:?} is not attached"),
+                ))
+            })?;
+            let outbound = resolver
+                .resolve(outbound_name)
+                .ok_or_else(|| CoreError::OutboundNotFound(outbound_name.clone()))?;
+            let target = match self.host.parse::<IpAddr>() {
+                Ok(ip) => TargetAddr::Ip(SocketAddr::new(ip, self.port)),
+                Err(_) => TargetAddr::Domain(self.host.clone(), self.port),
+            };
+            #[cfg(feature = "dns-doq")]
+            if self.transport == Transport::Quic {
+                return Err(CoreError::Unsupported(
+                    "DoQ over proxy outbound is not supported".into(),
+                ));
+            }
+            let mut tcp: BoxedStream = outbound.dial_tcp(&target).await?;
+            let packet = match &self.transport {
+                // RFC 1035 DNS-over-TCP uses the exact same 2-byte length prefix as DoT,
+                // avoiding UDP relay dependency and ISP UDP:53 interception.
+                Transport::Udp => query_dot(&mut tcp, &request).await?,
+                #[cfg(feature = "dns-doq")]
+                Transport::Quic => unreachable!(),
+                Transport::Tls => {
+                    let tls = tls.expect("encrypted DNS uses a TLS connector");
+                    let server_name = ServerName::try_from(self.host.clone())
+                        .map_err(|_| protocol("invalid DNS TLS server name"))?;
+                    let mut stream = tls.connect(server_name, tcp).await?;
+                    query_dot(&mut stream, &request).await?
+                }
+                Transport::Https(path) => {
+                    let tls = tls.expect("encrypted DNS uses a TLS connector");
+                    let server_name = ServerName::try_from(self.host.clone())
+                        .map_err(|_| protocol("invalid DNS TLS server name"))?;
+                    let stream = tls.connect(server_name, tcp).await?;
+                    query_doh(stream, &self.authority(), path, &request).await?
+                }
+            };
+            return wire::decode_response(&packet, id, domain, kind)?
+                .ok_or_else(|| protocol("proxied DNS response does not match the query"));
+        }
+
         if self.transport == Transport::Udp {
             return query_udp(addresses, interface, &request, id, domain, kind).await;
         }

@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -10,8 +13,8 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    sync::{mpsc, watch},
-    time::{sleep_until, Instant},
+    sync::{mpsc, Mutex, OnceCell},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +22,7 @@ use crate::{
     config::InboundAuth,
     error::{CoreError, Result},
     telemetry::{Connection, Telemetry, UdpQueue},
-    traits::Outbound,
+    traits::{BoxedUdpSocket, Outbound},
     types::{InboundKind, Network, SessionMeta, TargetAddr},
 };
 
@@ -224,7 +227,7 @@ pub(super) async fn relay_udp(
     let mut local = client.reader().get_ref().local_addr()?;
     local.set_port(0);
     let socket = match UdpSocket::bind(local).await {
-        Ok(socket) => socket,
+        Ok(socket) => Arc::new(socket),
         Err(error) => {
             let error = CoreError::Io(error);
             reply(client, failure_code(&error)).await?;
@@ -241,6 +244,9 @@ pub(super) async fn relay_udp(
     let mut buffer = vec![0; MAX_UDP_PACKET];
     let mut peer = None;
     let mut flows: HashMap<TargetAddr, UdpFlow> = HashMap::new();
+    let nat_pool: SocksNatPool = Arc::new(Mutex::new(HashMap::new()));
+    let assoc_stop = stop.child_token();
+    let _assoc_guard = assoc_stop.clone().drop_guard();
     let mut relays = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -297,7 +303,9 @@ pub(super) async fn relay_udp(
                 flow.enqueue(payload, telemetry);
                 flows.insert(target.clone(), flow);
                 let routing = route(meta);
-                let socket = &socket;
+                let socket = socket.clone();
+                let nat_pool = nat_pool.clone();
+                let assoc_stop = assoc_stop.clone();
                 relays.push(async move {
                     let run = async {
                         let (meta, (decision, outbound, context)) = routing.await;
@@ -307,15 +315,30 @@ pub(super) async fn relay_udp(
                                 &CoreError::OutboundNotFound(decision.target.clone()));
                             return;
                         };
+                        let outbound_name = decision.target.clone();
                         let connection = telemetry.register_routed(&meta, decision.clone(), context);
                         let _ = registered.set(connection.cancellation().clone());
                         if generation != telemetry.policy_generation() {
                             return;
                         }
                         telemetry.log_route(&meta, &decision, None);
-                        let reply_as = (target != meta.target).then_some(&target);
-                        if let Err(error) = forward_udp(socket, sender, outbound, &meta.target, reply_as, connection, packets).await {
-                            telemetry.log_dial(Network::Udp, &decision.target, &meta.target, &error);
+                        let reply_as = (target != meta.target).then_some(target.clone());
+                        let nat_key = (outbound_name.clone(), generation);
+                        if let Err(error) = forward_udp(
+                            socket,
+                            sender,
+                            nat_pool,
+                            nat_key,
+                            assoc_stop,
+                            outbound,
+                            &meta.target,
+                            reply_as,
+                            connection,
+                            packets,
+                        )
+                        .await
+                        {
+                            telemetry.log_dial(Network::Udp, &outbound_name, &meta.target, &error);
                         }
                     };
                     tokio::select! {
@@ -330,68 +353,320 @@ pub(super) async fn relay_udp(
     }
 }
 
-async fn forward_udp(
-    socket: &UdpSocket,
+struct SocksNatBinding {
+    reply_as: Option<TargetAddr>,
+    connection: Arc<Connection>,
+}
+
+struct SocksNatSession {
+    upstream: BoxedUdpSocket,
+    bindings: StdMutex<HashMap<TargetAddr, SocksNatBinding>>,
+    fallback_connection: StdMutex<Option<Arc<Connection>>>,
+    started: Instant,
+    last_activity_ms: AtomicU64,
+    stop: CancellationToken,
+    refs: AtomicUsize,
+}
+
+impl SocksNatSession {
+    fn try_register(
+        &self,
+        target: TargetAddr,
+        reply_as: Option<TargetAddr>,
+        connection: Arc<Connection>,
+    ) -> bool {
+        let mut bindings = self.bindings.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return false;
+        }
+        self.refs.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut fallback = self.fallback_connection.lock().unwrap();
+            if fallback.is_none() {
+                *fallback = Some(connection.clone());
+            }
+        }
+        bindings.insert(
+            target,
+            SocksNatBinding {
+                reply_as,
+                connection,
+            },
+        );
+        true
+    }
+
+    fn unregister(&self, target: &TargetAddr) -> bool {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.remove(target);
+        let remaining = self.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 {
+            self.stop.cancel();
+            true
+        } else {
+            let next = bindings.values().next().map(|b| b.connection.clone());
+            *self.fallback_connection.lock().unwrap() = next;
+            false
+        }
+    }
+
+    fn resolve_reply(&self, source: &TargetAddr) -> (Option<TargetAddr>, Option<Arc<Connection>>) {
+        let bindings = self.bindings.lock().unwrap();
+        if let Some(binding) = bindings.get(source) {
+            return (binding.reply_as.clone(), Some(binding.connection.clone()));
+        }
+        if matches!(source, TargetAddr::Ip(_)) {
+            if let Some(binding) = bindings
+                .iter()
+                .find(|(target, b)| {
+                    b.reply_as.is_some()
+                        && target.domain().is_some()
+                        && target.port() == source.port()
+                })
+                .map(|(_, b)| b)
+            {
+                return (binding.reply_as.clone(), Some(binding.connection.clone()));
+            }
+        }
+        let fallback = self.fallback_connection.lock().unwrap().clone();
+        (None, fallback)
+    }
+
+    fn touch(&self) {
+        let elapsed = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    fn idle_deadline(&self) -> Instant {
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        self.started + Duration::from_millis(last_ms) + UDP_IDLE_TIMEOUT
+    }
+}
+
+type SocksNatKey = (String, u64);
+type SocksNatPool = Arc<Mutex<HashMap<SocksNatKey, Arc<OnceCell<Arc<SocksNatSession>>>>>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_socks_nat(
+    nat_pool: &SocksNatPool,
+    nat_key: &SocksNatKey,
+    assoc_stop: &CancellationToken,
+    socket: &Arc<UdpSocket>,
     peer: SocketAddr,
+    outbound: &Arc<dyn Outbound>,
+    target: &TargetAddr,
+    reply_as: Option<TargetAddr>,
+    connection: &Arc<Connection>,
+) -> Result<Arc<SocksNatSession>> {
+    loop {
+        let cell = {
+            let mut pool = nat_pool.lock().await;
+            if let Some(existing) = pool.get(nat_key) {
+                if existing.get().is_some_and(|s| s.stop.is_cancelled()) {
+                    pool.remove(nat_key);
+                }
+            }
+            pool.entry(nat_key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+
+        let result = cell
+            .get_or_try_init(|| async {
+                let upstream = tokio::time::timeout(UDP_IDLE_TIMEOUT, outbound.dial_udp())
+                    .await
+                    .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
+                let session = Arc::new(SocksNatSession {
+                    upstream,
+                    bindings: StdMutex::new(HashMap::new()),
+                    fallback_connection: StdMutex::new(None),
+                    started: Instant::now(),
+                    last_activity_ms: AtomicU64::new(0),
+                    stop: assoc_stop.child_token(),
+                    refs: AtomicUsize::new(0),
+                });
+                let rx_session = session.clone();
+                let rx_pool = nat_pool.clone();
+                let rx_key = nat_key.clone();
+                let rx_socket = socket.clone();
+                tokio::spawn(async move {
+                    drive_socks_nat_receiver(rx_session, rx_pool, rx_key, rx_socket, peer).await;
+                });
+                Ok::<Arc<SocksNatSession>, CoreError>(session)
+            })
+            .await;
+
+        match result {
+            Ok(session) if session.try_register(target.clone(), reply_as.clone(), connection.clone()) => {
+                return Ok(session.clone());
+            }
+            Ok(_) => {
+                let mut pool = nat_pool.lock().await;
+                if pool.get(nat_key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    pool.remove(nat_key);
+                }
+            }
+            Err(error) => {
+                let mut pool = nat_pool.lock().await;
+                if pool.get(nat_key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    pool.remove(nat_key);
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn drive_socks_nat_receiver(
+    session: Arc<SocksNatSession>,
+    nat_pool: SocksNatPool,
+    nat_key: SocksNatKey,
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+) {
+    let mut response = vec![0; MAX_UDP_HEADER + MAX_UDP_PACKET];
+    let mut deadline = session.idle_deadline();
+    loop {
+        let next = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                _ = session.stop.cancelled() => Ok::<_, CoreError>(None),
+                received = session.upstream.recv_from(&mut response[MAX_UDP_HEADER..]) => {
+                    let (size, source) = received?;
+                    let (reply_as, connection) = session.resolve_reply(&source);
+                    let mut header = [0; MAX_UDP_HEADER];
+                    let Some(length) = encode_address(reply_as.as_ref().unwrap_or(&source), &mut header[3..]) else {
+                        return Ok(Some(false));
+                    };
+                    let start = MAX_UDP_HEADER - (3 + length);
+                    response[start..MAX_UDP_HEADER].copy_from_slice(&header[..3 + length]);
+                    let end = MAX_UDP_HEADER + size;
+                    let max_size = if peer.is_ipv4() { 65_507 } else { 65_527 };
+                    if end - start <= max_size
+                        && socket.send_to(&response[start..end], peer).await.is_ok()
+                    {
+                        if let Some(conn) = connection {
+                            conn.record_download(size);
+                        }
+                        session.touch();
+                        return Ok(Some(true));
+                    }
+                    Ok(Some(false))
+                }
+            }
+        })
+        .await;
+        match next {
+            Ok(Ok(Some(true))) => deadline = session.idle_deadline(),
+            Ok(Ok(Some(false))) => {}
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Err(_) => {
+                let updated = session.idle_deadline();
+                if updated > Instant::now() {
+                    deadline = updated;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    session.stop.cancel();
+    let mut pool = nat_pool.lock().await;
+    if pool
+        .get(&nat_key)
+        .and_then(|c| c.get())
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        pool.remove(&nat_key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_udp(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    nat_pool: SocksNatPool,
+    nat_key: SocksNatKey,
+    assoc_stop: CancellationToken,
     outbound: Arc<dyn Outbound>,
     target: &TargetAddr,
-    reply_as: Option<&TargetAddr>,
+    reply_as: Option<TargetAddr>,
     connection: Connection,
     mut packets: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
+    let conn_stop = connection.cancellation().clone();
+    let connection = Arc::new(connection);
     let relay = async {
-        let upstream = tokio::time::timeout(UDP_IDLE_TIMEOUT, outbound.dial_udp())
-            .await
-            .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
-        let (activity, last_packet) = watch::channel(Instant::now());
-        let uploading = async {
-            while let Some(payload) = packets.recv().await {
-                let written = upstream.send_to(&payload, target).await?;
-                connection.record_upload(written);
-                activity.send_replace(Instant::now());
-            }
-            Ok::<(), CoreError>(())
-        };
-        let downloading = async {
-            let mut response = vec![0; MAX_UDP_HEADER + MAX_UDP_PACKET];
-            loop {
-                let (size, source) = upstream.recv_from(&mut response[MAX_UDP_HEADER..]).await?;
-                let mut header = [0; MAX_UDP_HEADER];
-                let Some(length) = encode_address(reply_as.unwrap_or(&source), &mut header[3..])
-                else {
-                    continue;
-                };
-                let start = MAX_UDP_HEADER - (3 + length);
-                response[start..MAX_UDP_HEADER].copy_from_slice(&header[..3 + length]);
-                let end = MAX_UDP_HEADER + size;
-                let max_size = if peer.is_ipv4() { 65_507 } else { 65_527 };
-                if end - start <= max_size
-                    && socket.send_to(&response[start..end], peer).await.is_ok()
-                {
-                    connection.record_download(size);
-                    activity.send_replace(Instant::now());
+        let session = acquire_socks_nat(
+            &nat_pool,
+            &nat_key,
+            &assoc_stop,
+            &socket,
+            peer,
+            &outbound,
+            target,
+            reply_as,
+            &connection,
+        )
+        .await?;
+        struct Guard {
+            session: Arc<SocksNatSession>,
+            nat_pool: SocksNatPool,
+            nat_key: SocksNatKey,
+            target: TargetAddr,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if self.session.unregister(&self.target) {
+                    let pool = self.nat_pool.clone();
+                    let key = self.nat_key.clone();
+                    let session = self.session.clone();
+                    tokio::spawn(async move {
+                        let mut guard = pool.lock().await;
+                        if guard
+                            .get(&key)
+                            .and_then(|c| c.get())
+                            .is_some_and(|current| Arc::ptr_eq(current, &session))
+                        {
+                            guard.remove(&key);
+                        }
+                    });
                 }
             }
+        }
+        let _guard = Guard {
+            session: session.clone(),
+            nat_pool,
+            nat_key,
+            target: target.clone(),
         };
-        let idle = async {
-            loop {
-                let deadline = *last_packet.borrow() + UDP_IDLE_TIMEOUT;
-                if deadline <= Instant::now() {
-                    break;
+        let mut deadline = Instant::now() + UDP_IDLE_TIMEOUT;
+        loop {
+            let next = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    _ = session.stop.cancelled() => Ok::<_, CoreError>(None),
+                    payload = packets.recv() => {
+                        let Some(payload) = payload else { return Ok(None) };
+                        let written = session.upstream.send_to(&payload, target).await?;
+                        connection.record_upload(written);
+                        session.touch();
+                        Ok(Some(true))
+                    }
                 }
-                sleep_until(deadline).await;
+            })
+            .await;
+            match next {
+                Ok(Ok(Some(true))) => deadline = Instant::now() + UDP_IDLE_TIMEOUT,
+                Ok(Ok(Some(false))) => {}
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(None)) | Err(_) => return Ok(()),
             }
-            Ok::<(), CoreError>(())
-        };
-        tokio::select! {
-            result = uploading => result,
-            result = downloading => result,
-            result = idle => result,
         }
     };
     tokio::select! {
         biased;
-        _ = connection.cancellation().cancelled() => Ok(()),
+        _ = conn_stop.cancelled() => Ok(()),
         result = relay => result,
     }
 }

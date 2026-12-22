@@ -1,3 +1,4 @@
+import { ArrowDown, ArrowUp } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
@@ -18,6 +19,23 @@ const engineChoices: readonly Choice<CoreEngineMode>[] = [
   ['NATIVE', 'coreEngineNative'],
   ['MIHOMO', 'coreEngineMihomo'],
 ];
+
+const toolbarShortcutIds = ['reload', 'appLock', 'floatingBall', 'routing', 'dns', 'groups', 'options', 'hotkeys'] as const;
+type ToolbarShortcutId = typeof toolbarShortcutIds[number];
+const toolbarShortcutLabels: Record<ToolbarShortcutId, string> = {
+  reload: 'shortcutReload',
+  appLock: 'shortcutAppLock',
+  floatingBall: 'shortcutFloatingBall',
+  routing: 'shortcutRouting',
+  dns: 'shortcutDns',
+  groups: 'shortcutGroups',
+  options: 'shortcutOptions',
+  hotkeys: 'shortcutHotkeys',
+};
+const normalizeToolbarShortcuts = (shortcuts?: string[]): ToolbarShortcutId[] => {
+  const valid = (shortcuts ?? ['reload']).filter((value): value is ToolbarShortcutId => (toolbarShortcutIds as readonly string[]).includes(value));
+  return [...new Set<ToolbarShortcutId>(valid.length > 0 ? valid : ['reload'])];
+};
 
 function SettingsGroup({ title, children }: { title?: string; children: ReactNode }) {
   return <section className="option-group" aria-label={title}>
@@ -44,6 +62,27 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   const changeApp = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setApp(old => ({ ...old, [key]: value }));
   const changeDesk = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) => setDesk(old => ({ ...old, [key]: value }));
   const localized = <T extends string>(choices: readonly Choice<T>[]): Choice<T>[] => choices.map(([value, label]) => [value, t(label)]);
+  const enabledToolbarShortcuts = normalizeToolbarShortcuts(d.navShortcuts);
+  const orderedToolbarShortcuts = [...enabledToolbarShortcuts, ...toolbarShortcutIds.filter(id => !enabledToolbarShortcuts.includes(id))];
+  const toggleToolbarShortcut = (id: ToolbarShortcutId) => {
+    if (enabledToolbarShortcuts.includes(id)) {
+      if (enabledToolbarShortcuts.length > 1) changeDesk('navShortcuts', enabledToolbarShortcuts.filter(value => value !== id));
+      return;
+    }
+    changeDesk('navShortcuts', [...enabledToolbarShortcuts, id]);
+  };
+  const moveToolbarShortcut = (id: ToolbarShortcutId, offset: -1 | 1) => {
+    const index = enabledToolbarShortcuts.indexOf(id);
+    const target = index + offset;
+    if (index < 0 || target < 0 || target >= enabledToolbarShortcuts.length) return;
+    const next = [...enabledToolbarShortcuts];
+    const current = next[index];
+    const adjacent = next[target];
+    if (!current || !adjacent) return;
+    next[index] = adjacent;
+    next[target] = current;
+    changeDesk('navShortcuts', next);
+  };
   const asset = (update?: () => Promise<unknown>) => {
     setAssetBusy(true);
     void attempt(async () => { await update?.(); setGeo(await desktop.geoStatus()); }).finally(() => setAssetBusy(false));
@@ -93,6 +132,23 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
           <SelectField label={t('textSize')} value={a.textSize} options={localized([['SMALL', 'small'], ['MEDIUM', 'medium'], ['LARGE', 'large']])} onChange={value => changeApp('textSize', value)} />
           <SelectField label={t('language')} value={a.language} options={[['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', 'English']]} onChange={value => changeApp('language', value)} />
           <SelectField label={t('layout')} value={d.layoutMode} options={localized([['HORIZONTAL', 'horizontal'], ['VERTICAL', 'vertical'], ['LIST_ONLY', 'listOnly']])} onChange={value => changeDesk('layoutMode', value)} />
+        </SettingsGroup>
+        <SettingsGroup title={t('toolbarShortcuts')}>
+          <p className="toolbar-shortcuts-hint muted">{t('toolbarShortcutsHint')}</p>
+          <div className="toolbar-shortcuts-list">
+            {orderedToolbarShortcuts.map(id => {
+              const enabled = enabledToolbarShortcuts.includes(id);
+              const position = enabledToolbarShortcuts.indexOf(id);
+              const label = t(toolbarShortcutLabels[id]);
+              return <div className="toolbar-shortcut-row" data-enabled={enabled} key={id}>
+                <label className="toolbar-shortcut-label"><input type="checkbox" checked={enabled} onChange={() => toggleToolbarShortcut(id)} /><span>{label}</span></label>
+                <div className="toolbar-shortcut-actions">
+                  <Button variant="ghost" className="icon-button" aria-label={`${t('moveUp')} ${label}`} title={t('moveUp')} disabled={!enabled || position === 0} onClick={() => moveToolbarShortcut(id, -1)}><ArrowUp size={14} /></Button>
+                  <Button variant="ghost" className="icon-button" aria-label={`${t('moveDown')} ${label}`} title={t('moveDown')} disabled={!enabled || position === enabledToolbarShortcuts.length - 1} onClick={() => moveToolbarShortcut(id, 1)}><ArrowDown size={14} /></Button>
+                </div>
+              </div>;
+            })}
+          </div>
         </SettingsGroup>
         <SettingsGroup title={t('windowBehavior')}>
           <SelectField label={t('closeBehavior')} value={d.closeToTray ? 'closeToTray' : d.minimizeOnClose ? 'minimizeOnClose' : 'quitOnClose'} options={localized([['closeToTray', 'closeToTray'], ['minimizeOnClose', 'minimizeOnClose'], ['quitOnClose', 'quitOnClose']])} onChange={value => setDesk(old => ({ ...old, closeToTray: value === 'closeToTray', minimizeOnClose: value === 'minimizeOnClose' }))} />

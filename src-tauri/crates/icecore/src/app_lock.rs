@@ -144,6 +144,14 @@ impl AppLockPolicy {
                 stats.proxy.fetch_add(1, Relaxed);
                 outbound.clone()
             }
+            AppLockAction::Block => {
+                stats.blocked.fetch_add(1, Relaxed);
+                return Some(RouteDecision {
+                    target: "REJECT".into(),
+                    rule: "APP-LOCK-BLOCKED".into(),
+                    payload: rule.id.clone(),
+                });
+            }
         };
         Some(RouteDecision {
             target,

@@ -188,6 +188,106 @@ async fn udp_nat_preserves_source_and_routes_each_destination() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn udp_nat_reuses_socket_per_client_port_and_delivers_full_cone_replies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FullConeOutbound {
+        dials: Arc<AtomicUsize>,
+        inject_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<EchoPacket>>>>,
+    }
+
+    impl Outbound for FullConeOutbound {
+        fn name(&self) -> &str {
+            "FULLCONE"
+        }
+        fn kind(&self) -> &'static str {
+            "FULLCONE"
+        }
+        fn dial_tcp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, Result<BoxedStream>> {
+            Box::pin(async { Err(CoreError::Rejected) })
+        }
+        fn dial_udp(&self) -> BoxFuture<'_, Result<BoxedUdpSocket>> {
+            let dials = self.dials.clone();
+            let inject_tx = self.inject_tx.clone();
+            Box::pin(async move {
+                dials.fetch_add(1, Ordering::SeqCst);
+                let (send, recv) = mpsc::channel(8);
+                *inject_tx.lock().unwrap() = Some(send.clone());
+                Ok(Box::new(EchoSocket {
+                    send,
+                    recv: recv.into(),
+                }) as BoxedUdpSocket)
+            })
+        }
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let (device, mut peer) = InMemoryTunDevice::pair(1500);
+        let router = Router::new(RoutingMode::Global, "FULLCONE".into(), &[]).unwrap();
+        let telemetry = Arc::new(Telemetry::new());
+        let dials = Arc::new(AtomicUsize::new(0));
+        let inject_tx = Arc::new(std::sync::Mutex::new(None));
+        let outbound: Arc<dyn Outbound> = Arc::new(FullConeOutbound {
+            dials: dials.clone(),
+            inject_tx: inject_tx.clone(),
+        });
+        let mut tun = TunHandle::start_with_device(
+            &TunConfig {
+                enabled: true,
+                ..TunConfig::default()
+            },
+            Box::new(device),
+            &CancellationToken::new(),
+            TunServices {
+                telemetry: telemetry.clone(),
+                route: Arc::new(move |meta, _| {
+                    let decision = router.route(&meta);
+                    let outbound = outbound.clone();
+                    Box::pin(async move { (meta, (decision, Some(outbound), Default::default())) })
+                }),
+                should_sniff: Arc::new(|_| false),
+                dns: Arc::new(|| panic!("DNS interception is disabled")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let client: SocketAddr = "10.255.255.2:54199".parse().unwrap();
+        let stun: SocketAddr = "45.121.184.23:3478".parse().unwrap();
+        let opponent: SocketAddr = "124.156.216.226:28400".parse().unwrap();
+        let unsolicited: SocketAddr = "203.0.113.99:40000".parse().unwrap();
+
+        for remote in [stun, opponent] {
+            peer.send_packet(&udp::build_packet(client, remote, b"hello", 1500).unwrap())
+                .await
+                .unwrap();
+            let response = peer.recv_packet().await.unwrap();
+            assert_eq!(
+                udp::parse_packet(&response),
+                Some((remote, client, b"hello".as_slice()))
+            );
+        }
+        // Endpoint-Independent Mapping: both destinations from client:54199 share ONE dial_udp().
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        // Endpoint-Independent Filtering: unsolicited peer sending to the mapped socket reaches client.
+        let tx = inject_tx.lock().unwrap().clone().unwrap();
+        tx.send((b"p2p-punch".to_vec(), TargetAddr::Ip(unsolicited)))
+            .await
+            .unwrap();
+        let response = peer.recv_packet().await.unwrap();
+        assert_eq!(
+            udp::parse_packet(&response),
+            Some((unsolicited, client, b"p2p-punch".as_slice()))
+        );
+
+        tun.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 pub(super) async fn dns_exchange(peer: &mut InMemoryTunPeer, name: &str, kind: u16) -> Vec<u8> {
     let (client, remote, query) = dns_query(name, kind);
     peer.send_packet(&udp::build_packet(client, remote, &query, 1500).unwrap())

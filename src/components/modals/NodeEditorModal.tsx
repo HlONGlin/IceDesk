@@ -14,7 +14,7 @@ const extensions: Partial<Record<Protocol, string[]>> = {
   SHADOWSOCKS: ['plugin'], SHADOWSOCKSR: ['protocol', 'protocol-param', 'obfs', 'obfs-param'],
   HYSTERIA: ['up', 'down', 'obfs', 'protocol', 'mport'], HYSTERIA2: ['up', 'down', 'obfs', 'obfs-password', 'mport'],
   TUIC: ['congestion-controller', 'udp-relay-mode', 'reduce-rtt', 'heartbeat-interval'],
-  WIREGUARD: ['ip', 'ipv6', 'pre-shared-key', 'reserved', 'mtu', 'allowed-ips'],
+  WIREGUARD: ['ip', 'ipv6', 'pre-shared-key', 'reserved', 'mtu', 'keepalive', 'dns', 'allowed-ips'],
   MIERU: ['transport', 'port-range', 'multiplexing'], ANYTLS: ['idle-session-check-interval', 'idle-session-timeout', 'min-idle-session'],
   SUDOKU: ['table-type', 'custom-table', 'http-masks', 'padding-min', 'padding-max', 'enable-pure-downlink'],
 };
@@ -40,7 +40,9 @@ export default function NodeEditorModal({ data, route, onClose }: { data: Bootst
   });
   const [tab, setTab] = useState('structured');
   const [yaml, setYaml] = useState('');
-  const [options, setOptions] = useState(() => Object.entries(node.protocolOptions).filter(([key]) => !(extensions[node.protocol] ?? []).includes(key)).map(([key, value]) => key + '=' + value).join('\n'));
+  const isManagedOption = (protocol: Protocol, key: string) =>
+    (extensions[protocol] ?? []).includes(key) || (protocol === 'WIREGUARD' && key === 'private-key');
+  const [options, setOptions] = useState(() => Object.entries(node.protocolOptions).filter(([key]) => !isManagedOption(node.protocol, key)).map(([key, value]) => key + '=' + value).join('\n'));
   const [validating, setValidating] = useState(false);
   const [yamlValid, setYamlValid] = useState<boolean>();
   const validation = useRef(0);
@@ -54,7 +56,19 @@ export default function NodeEditorModal({ data, route, onClose }: { data: Bootst
   const extended = extensions[p] ?? [];
   const parsedOptions = lines(options).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const);
   const optionsValid = parsedOptions.every(([key, value]) => Boolean(key && value && !['type', 'server', 'port', 'name'].includes(key)));
-  const structured = () => ({ ...node, protocolOptions: { ...Object.fromEntries(Object.entries(node.protocolOptions).filter(([key]) => extended.includes(key) || key === 'mode')), ...Object.fromEntries(parsedOptions) } });
+  const structured = () => {
+    const mergedOptions: Record<string, string> = {
+      ...Object.fromEntries(Object.entries(node.protocolOptions).filter(([key]) => isManagedOption(p, key) || key === 'mode')),
+      ...Object.fromEntries(parsedOptions),
+    };
+    if (p === 'WIREGUARD') {
+      const wgPrivateKey = mergedOptions['private-key'] || node.password;
+      if (wgPrivateKey) mergedOptions['private-key'] = wgPrivateKey;
+      else delete mergedOptions['private-key'];
+      return { ...node, password: '', protocolOptions: mergedOptions };
+    }
+    return { ...node, protocolOptions: mergedOptions };
+  };
   const needsUuid = ['VMESS', 'VLESS'].includes(p);
   const needsPassword = ['TROJAN', 'SHADOWSOCKS', 'SHADOWSOCKSR', 'HYSTERIA', 'HYSTERIA2', 'TUIC', 'ANYTLS', 'MIERU', 'SUDOKU'].includes(p);
   const valid = node.name.trim() && (custom ? node.customRawYaml?.trim() : composition ? composition.serverIds.length > 1 && composition.intervalSeconds >= 10 && composition.intervalSeconds <= 86400 : node.address.trim() && node.port >= 1 && node.port <= 65535 && optionsValid && (node.clashConfig || ((!needsUuid || node.uuid.trim()) && (!needsPassword || node.password.trim() || (p === 'TUIC' && node.uuid.trim())) && (p !== 'WIREGUARD' || ((node.password || node.protocolOptions['private-key']) && node.publicKey)) && (node.tls !== 'reality' || node.publicKey))));
@@ -71,7 +85,7 @@ export default function NodeEditorModal({ data, route, onClose }: { data: Bootst
         const decoded = await decode();
         setNode(decoded);
         setBase(decoded);
-        setOptions(Object.entries(decoded.protocolOptions).filter(([key]) => !(extensions[decoded.protocol] ?? []).includes(key)).map(([key, option]) => key + '=' + option).join('\n'));
+        setOptions(Object.entries(decoded.protocolOptions).filter(([key]) => !isManagedOption(decoded.protocol, key)).map(([key, option]) => key + '=' + option).join('\n'));
       }
       setTab(value);
     } finally { setValidating(false); }
@@ -103,7 +117,20 @@ export default function NodeEditorModal({ data, route, onClose }: { data: Bootst
         {text('address')}<NumberField label={t('port')} value={node.port} min={1} max={65535} onChange={value => set('port', value)} />
         {['HTTP', 'SOCKS', 'MIERU'].includes(p) && text('username')}
         {(needsUuid || p === 'TUIC') && text('uuid', true, 'UUID')}
-        {p === 'WIREGUARD' && <>{text('password', true, 'privateKey')}{text('publicKey')}</>}
+        {p === 'WIREGUARD' && <>
+          <TextField
+            label={t('privateKey')}
+            type="password"
+            value={node.protocolOptions['private-key'] ?? node.password ?? ''}
+            onChange={value => setNode(old => {
+              const nextOptions = { ...old.protocolOptions };
+              if (value) nextOptions['private-key'] = value;
+              else delete nextOptions['private-key'];
+              return { ...old, password: '', protocolOptions: nextOptions };
+            })}
+          />
+          {text('publicKey')}
+        </>}
         {(needsPassword || ['HTTP', 'SOCKS'].includes(p)) && text('password', true, p === 'TUIC' ? 'tokenOrPassword' : 'password')}
         {['VMESS', 'SHADOWSOCKS', 'SHADOWSOCKSR'].includes(p) && text('security', false, 'cipher')}
         {p === 'VLESS' && <>{text('flow')}{text('encryption')}</>}

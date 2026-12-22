@@ -149,6 +149,8 @@ pub enum AppLockAction {
     Proxy,
     #[serde(rename = "DIRECT")]
     Direct,
+    #[serde(rename = "BLOCK")]
+    Block,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]

@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    app::diff::{core_inputs_unchanged, needs_proxy_recovery, runtime_config_changed},
     error::{Error, Result},
     mihomo::{
         config_builder,
@@ -228,6 +229,10 @@ impl AppState {
             }))
     }
 
+    pub fn can_transparent_app_lock(&self) -> bool {
+        self.platform.is_elevated() && self.wintun_ready()
+    }
+
     pub async fn restore_at_startup(&self, app: &AppHandle, enable_tun: bool) {
         let result = if enable_tun {
             let result = self.set_tun(app, true).await.map(|_| ());
@@ -244,6 +249,35 @@ impl AppState {
         };
         if let Err(error) = result {
             self.core.record_startup_error(error.to_string()).await;
+        }
+        // If global proxy stayed stopped, still start standalone Proxifier App Routing mode
+        // when active App Lock rules exist and transparent Wintun interception is available.
+        {
+            let _guard = self.changes.lock().await;
+            if let Ok(snapshot) = self.database.base_snapshot() {
+                let status = self
+                    .core
+                    .status(snapshot.desktop_settings.core_path.as_deref())
+                    .await;
+                if !status.running
+                    && config_builder::has_active_app_locks(&snapshot.desktop_settings)
+                    && self.can_transparent_app_lock()
+                    && snapshot.desktop_settings.core_engine_mode
+                        != crate::models::CoreEngineMode::Mihomo
+                {
+                    match self
+                        .core
+                        .start_app_lock_standalone(&snapshot, &CancellationToken::new())
+                        .await
+                    {
+                        Ok(next) => publish(app, &snapshot, &next),
+                        Err(error) => self.core.log(
+                            "warning",
+                            format!("Standalone App Routing did not start: {error}"),
+                        ),
+                    }
+                }
+            }
         }
         self.restoring_core.store(false, Ordering::Release);
     }
@@ -418,6 +452,7 @@ impl AppState {
         self.remember_status(&status);
         let _ = app.emit_to("main", "server://activated", &status);
         crate::services::tray::schedule_refresh(app, &snapshot, &status);
+        crate::services::floating_ball::schedule_refresh(app, &snapshot, &status);
         Ok(())
     }
 
@@ -465,7 +500,14 @@ impl AppState {
             Cow::Borrowed(snapshot)
         };
         self.verify_tun(&snapshot)?;
-        self.core.start_for_app_lock_reload(&snapshot).await
+        self.core
+            .start_with_intercept(
+                &snapshot,
+                &CancellationToken::new(),
+                self.can_transparent_app_lock(),
+                true,
+            )
+            .await
     }
 
     async fn start_cancellable(
@@ -482,7 +524,10 @@ impl AppState {
             Cow::Borrowed(snapshot)
         };
         self.verify_tun(&snapshot)?;
-        let status = self.core.start_cancellable(&snapshot, cancel).await?;
+        let status = self
+            .core
+            .start_with_intercept(&snapshot, cancel, self.can_transparent_app_lock(), false)
+            .await?;
         let mode = snapshot.desktop_settings.system_proxy_mode;
         if matches!(mode, SystemProxyMode::Auto | SystemProxyMode::Pac) {
             if let Err(error) = self.apply_proxy(&snapshot, mode).await {
@@ -577,8 +622,26 @@ impl AppState {
     pub async fn stop(&self, app: &AppHandle) -> Result<RuntimeStatus> {
         let _guard = self.changes.lock().await;
         self.database.set_resume_core(false)?;
-        let status = self.stop_inner().await?;
-        publish(app, &self.database.base_snapshot()?, &status);
+        let snapshot = self.database.base_snapshot()?;
+        let keep_standalone = config_builder::has_active_app_locks(&snapshot.desktop_settings)
+            && self.can_transparent_app_lock()
+            && snapshot.desktop_settings.core_engine_mode != crate::models::CoreEngineMode::Mihomo;
+        let status = if keep_standalone {
+            self.flush_traffic();
+            let restored = self.restore_proxy().await;
+            let standalone = self
+                .core
+                .start_app_lock_standalone(&snapshot, &CancellationToken::new())
+                .await;
+            restored?;
+            match standalone {
+                Ok(status) => status,
+                Err(_) => self.core.stop().await,
+            }
+        } else {
+            self.stop_inner().await?
+        };
+        publish(app, &snapshot, &status);
         Ok(status)
     }
 
@@ -606,6 +669,7 @@ impl AppState {
                     ..RuntimeStatus::default()
                 });
             crate::services::tray::schedule_refresh(app, &snapshot, &status);
+            crate::services::floating_ball::schedule_refresh(app, &snapshot, &status);
         }
         Ok(())
     }
@@ -689,7 +753,11 @@ impl AppState {
         cancel: &CancellationToken,
     ) -> Result<RuntimeStatus> {
         let enabled = snapshot.desktop_settings.tun_enabled;
-        if let Some(status) = self.core.switch_tun(enabled, cancel).await? {
+        if let Some(status) = self
+            .core
+            .switch_tun(enabled, cancel, self.can_transparent_app_lock())
+            .await?
+        {
             return Ok(status);
         }
         self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
@@ -754,26 +822,52 @@ impl AppState {
             .await;
         let mut runtime_changed = false;
         if before_status.running && proposal.store.selected_id.is_none() {
-            self.stop_inner().await?;
+            if config_builder::has_active_app_locks(&proposal.desktop_settings)
+                && self.can_transparent_app_lock()
+                && proposal.desktop_settings.core_engine_mode
+                    != crate::models::CoreEngineMode::Mihomo
+            {
+                self.flush_traffic();
+                self.restore_proxy().await?;
+                self.core
+                    .start_app_lock_standalone(&proposal, &CancellationToken::new())
+                    .await?;
+            } else {
+                self.stop_inner().await?;
+            }
             runtime_changed = true;
         } else if before_status.running && may_reload && !core_inputs_unchanged(&before, &proposal)
         {
-            let needs_reload = before.desktop_settings.core_path
-                != proposal.desktop_settings.core_path
-                || before.desktop_settings.core_engine_mode
-                    != proposal.desktop_settings.core_engine_mode
-                || before.desktop_settings.app_locks_enabled
-                    != proposal.desktop_settings.app_locks_enabled
-                || before.desktop_settings.app_lock_close_connections
-                    != proposal.desktop_settings.app_lock_close_connections
-                || before.desktop_settings.app_lock_strict_unknown
-                    != proposal.desktop_settings.app_lock_strict_unknown
-                || before.desktop_settings.app_locks != proposal.desktop_settings.app_locks
-                || config_builder::build(&before, 0, "").ok().as_ref()
-                    != Some(&config_builder::build(&proposal, 0, "")?);
+            let native_active = self.core.is_native_active();
+            let needs_reload = runtime_config_changed(
+                &before,
+                &proposal,
+                native_active,
+                self.can_transparent_app_lock(),
+            )?;
             if needs_reload {
                 self.start(&proposal).await?;
                 runtime_changed = true;
+            } else if !native_active && before.store != proposal.store {
+                self.core
+                    .invalidate_mihomo_selectors(&before, &proposal)
+                    .await;
+            }
+        } else if before_status.app_lock_standalone
+            && may_reload
+            && !core_inputs_unchanged(&before, &proposal)
+        {
+            if config_builder::has_active_app_locks(&proposal.desktop_settings)
+                && self.can_transparent_app_lock()
+                && proposal.desktop_settings.core_engine_mode
+                    != crate::models::CoreEngineMode::Mihomo
+            {
+                let _ = self
+                    .core
+                    .start_app_lock_standalone(&proposal, &CancellationToken::new())
+                    .await;
+            } else {
+                let _ = self.stop_inner().await;
             }
         }
         let previous_autostart = before.desktop_settings.autostart_mode();
@@ -820,60 +914,6 @@ impl AppState {
     }
 }
 
-fn core_inputs_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
-    if before.store != after.store {
-        return false;
-    }
-    let mut app_a = before.app_settings.clone();
-    let app_b = &after.app_settings;
-    // UI-only preferences never affect compiled Mihomo runtime configuration.
-    app_a.theme = app_b.theme;
-    app_a.night_mode = app_b.night_mode;
-    app_a.text_size = app_b.text_size;
-    app_a.language = app_b.language;
-    app_a.test_url.clone_from(&app_b.test_url);
-    app_a.show_public_ip = app_b.show_public_ip;
-    app_a.show_traffic_stats = app_b.show_traffic_stats;
-    app_a.show_node_latency = app_b.show_node_latency;
-    app_a.log_retention_days = app_b.log_retention_days;
-    if &app_a != app_b {
-        return false;
-    }
-
-    let mut desk_a = before.desktop_settings.clone();
-    let desk_b = &after.desktop_settings;
-    desk_a.layout_mode = desk_b.layout_mode;
-    desk_a.split_ratio = desk_b.split_ratio;
-    desk_a.vertical_split_ratio = desk_b.vertical_split_ratio;
-    desk_a.visible_columns.clone_from(&desk_b.visible_columns);
-    desk_a.column_widths.clone_from(&desk_b.column_widths);
-    desk_a.always_on_top = desk_b.always_on_top;
-    desk_a.close_to_tray = desk_b.close_to_tray;
-    desk_a.minimize_on_close = desk_b.minimize_on_close;
-    desk_a.auto_hide_on_start = desk_b.auto_hide_on_start;
-    desk_a.start_on_boot = desk_b.start_on_boot;
-    desk_a.start_on_boot_as_admin = desk_b.start_on_boot_as_admin;
-    desk_a.auto_check_update = desk_b.auto_check_update;
-    desk_a.check_update_via_proxy = desk_b.check_update_via_proxy;
-    desk_a.allow_insecure_subscriptions = desk_b.allow_insecure_subscriptions;
-    desk_a.speed_test_concurrency = desk_b.speed_test_concurrency;
-    desk_a.speed_test_timeout_ms = desk_b.speed_test_timeout_ms;
-    desk_a
-        .speed_download_url
-        .clone_from(&desk_b.speed_download_url);
-    desk_a.udp_test_target.clone_from(&desk_b.udp_test_target);
-    desk_a.ip_lookup_url.clone_from(&desk_b.ip_lookup_url);
-    desk_a.hotkeys.clone_from(&desk_b.hotkeys);
-    desk_a.system_proxy_not_local = desk_b.system_proxy_not_local;
-    desk_a
-        .system_proxy_exceptions
-        .clone_from(&desk_b.system_proxy_exceptions);
-    desk_a.pac_port = desk_b.pac_port;
-    desk_a.pac_rules.clone_from(&desk_b.pac_rules);
-    desk_a.geo_update_interval_hours = desk_b.geo_update_interval_hours;
-    &desk_a == desk_b
-}
-
 async fn set_autostart(
     app: &AppHandle,
     previous: AutostartMode,
@@ -892,12 +932,5 @@ async fn set_autostart(
 pub fn publish(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {
     app.state::<AppState>().publish_runtime(app, status);
     crate::services::tray::schedule_refresh(app, snapshot, status);
-}
-
-fn needs_proxy_recovery(status: &RuntimeStatus) -> bool {
-    !status.running
-        && matches!(
-            status.system_proxy_mode,
-            SystemProxyMode::Auto | SystemProxyMode::Pac
-        )
+    crate::services::floating_ball::schedule_refresh(app, snapshot, status);
 }

@@ -8,6 +8,9 @@ export interface RuntimeStatus {
   activeServerName: string | null;
   systemProxyMode: SystemProxyMode;
   tunEnabled: boolean;
+  appLockActive?: boolean;
+  appLockInterceptActive?: boolean;
+  appLockStandalone?: boolean;
   controllerPort: number | null;
   lastError: string | null;
 }
@@ -83,10 +86,24 @@ export interface AppLockDiagnostics {
 }
 export interface AppLockStatus {
   running: boolean;
+  proxyRunning?: boolean;
   engine: string;
   tunEnabled: boolean;
+  appLockActive?: boolean;
+  appLockInterceptActive?: boolean;
+  appLockStandalone?: boolean;
+  isAdmin?: boolean;
+  wintunReady?: boolean;
   systemProxyMode: SystemProxyMode;
-  coverage: 'full_tun' | 'system_proxy_only' | 'manual_proxy_only' | 'stopped' | string;
+  coverage:
+    | 'standalone_transparent'
+    | 'transparent_bypass'
+    | 'full_tun'
+    | 'system_proxy_only'
+    | 'manual_proxy_only'
+    | 'needs_elevation'
+    | 'stopped'
+    | string;
   supportsStrictUnknown?: boolean;
   supportsChildProcess?: boolean;
   supportsTargetedClose?: boolean;

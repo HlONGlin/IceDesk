@@ -1,7 +1,9 @@
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 
+pub mod app;
 pub mod commands;
+pub mod engine;
 
 pub mod error;
 pub mod mihomo;
@@ -38,7 +40,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&["tray-menu"])
+                .with_denylist(&["tray-menu", "floating-ball"])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         .difference(tauri_plugin_window_state::StateFlags::DECORATIONS),
@@ -92,6 +94,25 @@ pub fn run() {
             commands::core::set_system_proxy_mode,
             commands::core::set_tun_enabled,
             commands::core::set_clash_mode,
+            commands::floating_ball::floating_ball_state,
+            commands::floating_ball::floating_ball_set_expanded,
+            commands::floating_ball::floating_ball_set_peek,
+            commands::floating_ball::floating_ball_set_opacity,
+            commands::floating_ball::floating_ball_set_auto_hide,
+            commands::floating_ball::floating_ball_save_position,
+            commands::floating_ball::floating_ball_toggle_visible,
+            commands::floating_ball::floating_ball_select_group,
+            commands::floating_ball::floating_ball_activate_node,
+            commands::floating_ball::floating_ball_toggle_proxy,
+            commands::floating_ball::floating_ball_toggle_tun,
+            commands::floating_ball::floating_ball_lookup_exit_ip,
+            commands::floating_ball::floating_ball_open_main,
+            commands::floating_ball::floating_ball_set_mode,
+            commands::floating_ball::floating_ball_move_to,
+            commands::floating_ball::floating_ball_begin_drag,
+            commands::floating_ball::floating_ball_set_routing_mode,
+            commands::floating_ball::floating_ball_ping_nodes,
+            commands::floating_ball::floating_ball_hide,
             commands::import_export::parse_import_preview,
             commands::import_export::drain_deep_links,
             commands::import_export::commit_import,
@@ -147,6 +168,7 @@ pub fn run() {
             app.manage(state);
 
             services::tray::install(app.handle(), &snapshot)?;
+            services::floating_ball::install(app.handle());
             let _ = commands::settings::register_hotkeys(
                 app.handle(),
                 &snapshot.desktop_settings.hotkeys,
@@ -181,8 +203,10 @@ pub fn run() {
                 app.state::<state::AppState>().core.set_ui_visible(true);
                 let _ = services::tray::create_main_window(app.handle(), true)?;
             }
-            forward_core_events(app.handle().clone(), events);
-            watch_core(app.handle().clone());
+            app::telemetry::spawn_pipelines(app.handle().clone(), events);
+            if snapshot.desktop_settings.floating_ball_enabled {
+                let _ = services::floating_ball::show_on_main_thread(app.handle());
+            }
             let enable_tun = std::env::args().any(|arg| arg == "--enable-tun");
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -214,6 +238,29 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         services::tray::popup::dismiss(window.app_handle());
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if window.label() == services::floating_ball::LABEL {
+                match event {
+                    WindowEvent::Moved(_) => {
+                        services::floating_ball::schedule_save_position(window.app_handle());
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let app_handle = window.app_handle().clone();
+                        services::floating_ball::hide(&app_handle);
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_handle.state::<state::AppState>();
+                            let _ = state
+                                .save(&app_handle, false, |snapshot| {
+                                    snapshot.desktop_settings.floating_ball_enabled = false;
+                                    Ok(())
+                                })
+                                .await;
+                        });
                     }
                     _ => {}
                 }
@@ -283,101 +330,5 @@ pub fn run() {
             tauri::async_runtime::block_on(state.shutdown());
         }
         _ => {}
-    });
-}
-
-fn forward_core_events(
-    app: tauri::AppHandle,
-    mut events: tokio::sync::broadcast::Receiver<mihomo::streams::StreamEvent>,
-) {
-    use mihomo::streams::StreamEvent;
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<state::AppState>();
-        let logs_dir = state.directory.join("logs");
-        let mut traffic = services::traffic::Tracker::default();
-        let mut refresh = std::time::Instant::now();
-        let mut changed = false;
-        let mut log_flush_deadline: Option<tokio::time::Instant> = None;
-        loop {
-            let flush_future = async {
-                match log_flush_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            };
-            let event = tokio::select! {
-                _ = flush_future => {
-                    log_flush_deadline = None;
-                    let writer = state.log_writer.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Ok(mut writer) = writer.lock() {
-                            writer.flush_if_due();
-                        }
-                    });
-                    continue;
-                }
-                received = events.recv() => match received {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                },
-            };
-            match event {
-                StreamEvent::Traffic(payload) => {
-                    if state.core.is_ui_visible() {
-                        let _ = app.emit_to("main", "runtime://traffic", traffic.rates(&payload));
-                    }
-                }
-                StreamEvent::Log(entries) => {
-                    if let Ok(mut recent) = state.recent_logs.lock() {
-                        recent.push_batch(&entries);
-                    }
-                    if state.core.is_ui_visible() {
-                        let _ = app.emit_to("main", "monitor://log", &entries);
-                    }
-                    if let Some(retention_days) = state.database.log_retention_days() {
-                        let writer = state.log_writer.clone();
-                        let dir = logs_dir.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if let Ok(mut writer) = writer.lock() {
-                                writer.persist_entries(&dir, retention_days, &entries);
-                            }
-                        });
-                    }
-                    if log_flush_deadline.is_none() {
-                        log_flush_deadline =
-                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
-                    }
-                }
-                StreamEvent::Connections {
-                    port,
-                    payload,
-                    visible,
-                } => {
-                    changed |= traffic.record(&state, port, &payload);
-                    if changed && refresh.elapsed().as_secs() >= 3 {
-                        if state.core.is_ui_visible() {
-                            let _ = app.emit_to("main", "traffic://totals-changed", ());
-                        }
-                        refresh = std::time::Instant::now();
-                        changed = false;
-                    }
-                    if visible && state.core.is_ui_visible() {
-                        let _ = app.emit_to("main", "monitor://connections", payload);
-                    }
-                }
-            }
-        }
-    });
-}
-
-fn watch_core(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<state::AppState>();
-        let core_exit = state.core.core_exit();
-        loop {
-            core_exit.notified().await;
-            let _ = state.poll_runtime(&app).await;
-        }
     });
 }

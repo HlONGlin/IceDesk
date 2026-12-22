@@ -131,6 +131,8 @@ fn config(addr: SocketAddr, chained: bool) -> OutboundConfig {
         mtu: Some(1280),
         reserved: Some(RESERVED),
         peers: Vec::new(),
+        remote_dns_resolve: false,
+        dns: Vec::new(),
         dialer_proxy: chained.then(|| "hop".into()),
     }
 }

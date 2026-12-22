@@ -540,7 +540,8 @@ fn runtime_settings(
         json!({"enable":true,"ipv6":app.ipv6_enabled,"enhanced-mode":if app.fake_dns {"fake-ip"} else {"redir-host"},
             "fake-ip-range":desk.fake_ip_range,"fake-ip-range6":desk.fake_ip_range6,"fake-ip-filter":desk.fake_ip_filter,
             "default-nameserver":app.dns_servers,"proxy-server-nameserver":[proxy_server],"direct-nameserver":[domestic],
-            "nameserver":[remote],"use-system-hosts":desk.use_system_hosts,"use-hosts":true})
+            "nameserver":[remote],"nameserver-policy":{"geosite:cn":[domestic],"+.cn":[domestic]},
+            "use-system-hosts":desk.use_system_hosts,"use-hosts":true})
     };
     if !dns.is_object() {
         return Err(Error::InvalidYaml);
@@ -731,10 +732,13 @@ pub fn build_proxy(profile: &ServerProfile, name: &str) -> Result<Object> {
             }
         }
         Protocol::Wireguard => {
-            node.remove("udp");
+            node.insert("udp".into(), json!(true));
             put_text(&mut node, "public-key", &profile.public_key);
             if !profile.protocol_options.contains_key("private-key") {
                 put_text(&mut node, "private-key", &profile.password);
+            }
+            if !profile.protocol_options.contains_key("remote-dns-resolve") {
+                node.insert("remote-dns-resolve".into(), json!(true));
             }
         }
         Protocol::Hysteria => {
@@ -1425,7 +1429,7 @@ fn validate_proxy_only_outbounds(object: &Object, app_lock_rules: &[String]) -> 
         let Some(target) = rule.rsplit(',').next().map(str::trim) else {
             continue;
         };
-        if target.eq_ignore_ascii_case("DIRECT") {
+        if target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
             continue;
         }
         validate_proxy_only_graph(target, &proxies, &groups, &mut visiting, &mut verified)?;
@@ -1529,6 +1533,7 @@ fn compile_app_locks(
         };
         let outbound = match lock.action {
             AppLockAction::Direct => "DIRECT".to_owned(),
+            AppLockAction::Block => "REJECT".to_owned(),
             AppLockAction::Proxy => match lock
                 .outbound_target_id
                 .as_deref()

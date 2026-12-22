@@ -541,6 +541,7 @@ fn clash_profile_unsupported_reason(node: &ServerProfile) -> Option<String> {
             "reserved",
             "mtu",
             "peers",
+            "allowed-ips",
             "remote-dns-resolve",
             "dns",
             "keepalive",
@@ -762,6 +763,9 @@ pub fn server_to_outbound(
             "mtu",
             "reserved",
             "keepalive",
+            "dns",
+            "allowed-ips",
+            "remote-dns-resolve",
             "amnezia-jc",
             "amnezia-jmin",
             "amnezia-jmax",
@@ -1282,22 +1286,31 @@ pub fn server_to_outbound(
             let mut ipv6_addr = None;
             for key in ["ip", "ipv6"] {
                 if let Some(address) = option(&[key])? {
-                    let (ip, _) = address.split_once('/').unwrap_or((&address, ""));
+                    let (ip, prefix) = address.split_once('/').unwrap_or((&address, ""));
                     let parsed = ip.parse::<IpAddr>().ok()?;
                     if (key == "ip") != parsed.is_ipv4() {
                         return None;
                     }
-                    if key == "ip" {
-                        ipv4_addr = Some(address);
+                    let normalized = if prefix.is_empty() {
+                        if parsed.is_ipv4() {
+                            format!("{ip}/32")
+                        } else {
+                            format!("{ip}/128")
+                        }
                     } else {
-                        ipv6_addr = Some(address);
+                        address
+                    };
+                    if key == "ip" {
+                        ipv4_addr = Some(normalized);
+                    } else {
+                        ipv6_addr = Some(normalized);
                     }
                 }
             }
-            let local_address = match (&ipv4_addr, &ipv6_addr) {
-                (Some(v4), Some(v6)) => format!("{v4},{v6}"),
-                (Some(v4), None) => v4.clone(),
-                (None, Some(v6)) => v6.clone(),
+            let (local_address, local_ipv6) = match (ipv4_addr, ipv6_addr) {
+                (Some(v4), Some(v6)) => (v4, Some(v6)),
+                (Some(v4), None) => (v4, None),
+                (None, Some(v6)) => (v6, None),
                 (None, None) => return None,
             };
             let preshared_key = option(&["pre-shared-key"])?;
@@ -1311,7 +1324,22 @@ pub fn server_to_outbound(
             };
             let keepalive_secs = option(&["keepalive"])?.and_then(|v| v.parse::<u16>().ok());
             let amnezia = extract_amnezia(node);
-            let peers = extract_wireguard_peers(node);
+            let mut peers = extract_wireguard_peers(node);
+            if peers.is_empty() {
+                let allowed_ips = extract_wireguard_string_list(node, "allowed-ips");
+                if !allowed_ips.is_empty() {
+                    peers.push(icecore::WireGuardPeer {
+                        server: node.address.clone(),
+                        port: node.port,
+                        public_key: node.public_key.clone(),
+                        preshared_key: preshared_key.clone(),
+                        allowed_ips,
+                        reserved,
+                    });
+                }
+            }
+            let dns = extract_wireguard_string_list(node, "dns");
+            let remote_dns_resolve = extract_wireguard_bool(node, "remote-dns-resolve").unwrap_or(true);
             Some(OutboundConfig::WireGuard {
                 name,
                 server: node.address.clone(),
@@ -1320,12 +1348,14 @@ pub fn server_to_outbound(
                 peer_public_key: node.public_key.clone(),
                 preshared_key,
                 local_address,
-                local_ipv6: ipv6_addr,
+                local_ipv6,
                 mtu,
                 reserved,
                 keepalive_secs,
                 amnezia,
                 peers,
+                remote_dns_resolve,
+                dns,
                 dialer_proxy,
             })
         }
@@ -1751,6 +1781,54 @@ fn extract_wireguard_peers(node: &ServerProfile) -> Vec<icecore::WireGuardPeer> 
         .collect()
 }
 
+fn extract_wireguard_string_list(node: &ServerProfile, key: &str) -> Vec<String> {
+    if let Some(raw) = node.protocol_options.get(key) {
+        let trimmed = raw.trim();
+        if let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return items
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        return trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(arr) = node
+        .clash_config
+        .as_ref()
+        .and_then(|raw| raw.get(key))
+        .and_then(serde_json::Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn extract_wireguard_bool(node: &ServerProfile, key: &str) -> Option<bool> {
+    if let Some(raw) = node.protocol_options.get(key) {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        };
+    }
+    node.clash_config
+        .as_ref()
+        .and_then(|raw| raw.get(key))
+        .and_then(serde_json::Value::as_bool)
+}
+
 fn parse_mbps(value: &str) -> Option<u32> {
     let value = value.trim().to_ascii_lowercase();
     value
@@ -1772,13 +1850,25 @@ pub fn compile_native_config(snapshot: &Snapshot) -> Option<CoreConfig> {
 pub fn compile_native_runtime(
     snapshot: &Snapshot,
 ) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
+    compile_native_runtime_with_intercept(snapshot, false)
+}
+
+/// Compile an IceDesk `Snapshot` into a native `icecore::CoreConfig`, optionally engaging
+/// transparent App-Lock-only Wintun interception even when global TUN mode is turned off.
+pub fn compile_native_runtime_with_intercept(
+    snapshot: &Snapshot,
+    allow_transparent_app_lock: bool,
+) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
     use crate::models::CoreEngineMode;
     if snapshot.desktop_settings.core_engine_mode == CoreEngineMode::Mihomo {
         return None;
     }
     let (mut config, owners) = compile_native_runtime_without_tun(snapshot)?;
     let app = &snapshot.app_settings;
-    let enabled = snapshot.desktop_settings.tun_enabled;
+    let global_tun = snapshot.desktop_settings.tun_enabled;
+    let has_active_locks = super::config_builder::has_active_app_locks(&snapshot.desktop_settings);
+    let transparent_only = !global_tun && allow_transparent_app_lock && has_active_locks;
+    let enabled = global_tun || transparent_only;
     if enabled {
         config.outbound_interface_index = crate::platform::direct_outbound_interface_index();
     }
@@ -1792,9 +1882,72 @@ pub fn compile_native_runtime(
         auto_route: snapshot.desktop_settings.tun_auto_route,
         dns_hijack: true,
         override_destination: true,
+        app_lock_only: transparent_only,
         ..TunConfig::default()
     });
     Some((config, owners))
+}
+
+/// Compile a standalone Proxifier-style native `icecore::CoreConfig` when global proxy mode is
+/// stopped: binds no local proxy ports, leaves all unmatched traffic `DIRECT`, and enforces
+/// App Lock rules (specific node/group, active proxy, direct, or block) via transparent Wintun.
+pub fn compile_native_app_lock_standalone(
+    snapshot: &Snapshot,
+) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
+    use crate::models::CoreEngineMode;
+    let desktop = &snapshot.desktop_settings;
+    let app = &snapshot.app_settings;
+    if desktop.core_engine_mode == CoreEngineMode::Mihomo
+        || !super::config_builder::has_active_app_locks(desktop)
+    {
+        return None;
+    }
+    let mut compiler = OutboundCompiler::new(&snapshot.store);
+    if let Some(server) = selected_server(snapshot) {
+        let _ = compiler.node_with_hops(server, compiler.hops(server), "PROXY".into());
+    }
+    let app_lock = compile_native_app_lock(snapshot, &mut compiler)?;
+    let dns = build_native_dns(snapshot, &compiler.outbounds)?;
+    icecore::DnsResolver::from_config(Some(&dns)).ok()?;
+    icecore::Router::new(CoreMode::Direct, "PROXY".into(), &[]).ok()?;
+    icecore::OutboundRegistry::from_configs(&compiler.outbounds).ok()?;
+    Some((
+        CoreConfig {
+            mode: CoreMode::Direct,
+            inbound: InboundConfig {
+                listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                mixed_port: None,
+                socks_port: None,
+                http_port: None,
+                auth: None,
+                max_connections: Some(2048),
+                override_destination: true,
+                socks_udp: app.socks_udp,
+            },
+            default_proxy: "PROXY".into(),
+            outbounds: compiler.outbounds,
+            rules: Vec::new(),
+            rule_sets: Default::default(),
+            dns: Some(dns),
+            tun: Some(TunConfig {
+                enabled: true,
+                name: "IceDesk".into(),
+                mtu: Some(app.tun_mtu.clamp(1280, 9000)),
+                ipv4: Some("10.255.255.1/30".into()),
+                ipv6_enabled: app.ipv6_enabled,
+                wintun_path: wintun_override_path().map(|path| path.to_string_lossy().into_owned()),
+                auto_route: desktop.tun_auto_route,
+                dns_hijack: true,
+                override_destination: true,
+                app_lock_only: true,
+                ..TunConfig::default()
+            }),
+            outbound_interface_index: crate::platform::direct_outbound_interface_index(),
+            app_lock,
+            find_process: true,
+        },
+        compiler.owners,
+    ))
 }
 
 fn wintun_override_path() -> Option<PathBuf> {
@@ -2141,77 +2294,8 @@ pub fn compile_native_runtime_for_server(
         });
     }
 
-    let mut hosts = BTreeMap::new();
-    for (host, value) in &desktop.dns_hosts {
-        let host = host.trim().to_ascii_lowercase();
-        let ip = value.trim().parse::<IpAddr>().ok()?;
-        if !host.is_empty() {
-            hosts.insert(host, ip);
-        }
-    }
-    let domestic_dns = app.domestic_dns.trim();
-    let remote_dns = app.remote_dns.trim();
-    let mut nameserver_policy = BTreeMap::new();
-    let mut fallback = Vec::new();
-    let mut fallback_filter_geoip = None;
-    let mut fallback_filter_domains = Vec::new();
-    let nameservers: Vec<String> = if !domestic_dns.is_empty()
-        && !remote_dns.is_empty()
-        && !domestic_dns.eq_ignore_ascii_case(remote_dns)
-    {
-        nameserver_policy.insert("geosite:cn".into(), vec![domestic_dns.to_owned()]);
-        nameserver_policy.insert("+.cn".into(), vec![domestic_dns.to_owned()]);
-        fallback.push(remote_dns.to_owned());
-        fallback_filter_geoip = Some("CN".into());
-        fallback_filter_domains.extend([
-            "+.google.com".into(),
-            "+.youtube.com".into(),
-            "+.github.com".into(),
-            "+.twitter.com".into(),
-            "+.x.com".into(),
-            "+.telegram.org".into(),
-        ]);
-        [&desktop.proxy_server_dns, &app.domestic_dns]
-            .into_iter()
-            .chain(&app.dns_servers)
-            .map(|server| server.trim())
-            .filter(|server| !server.is_empty())
-            .map(str::to_owned)
-            .collect()
-    } else {
-        [
-            &desktop.proxy_server_dns,
-            &app.domestic_dns,
-            &app.remote_dns,
-        ]
-        .into_iter()
-        .chain(&app.dns_servers)
-        .map(|server| server.trim())
-        .filter(|server| !server.is_empty())
-        .map(str::to_owned)
-        .collect()
-    };
-    let fake_ip_v6_cidr = (app.fake_dns && app.ipv6_enabled).then(|| {
-        let configured = desktop.fake_ip_range6.trim();
-        if configured.is_empty() {
-            "fc00::/18".to_owned()
-        } else {
-            configured.to_owned()
-        }
-    });
-    let dns = DnsConfig {
-        nameservers,
-        nameserver_policy,
-        fallback,
-        fallback_filter_geoip,
-        fallback_filter_domains,
-        fake_ip: app.fake_dns,
-        fake_ip_cidr: app.fake_dns.then(|| desktop.fake_ip_range.clone()),
-        fake_ip_v6_cidr,
-        hosts,
-        fake_ip_filter: merged_fake_ip_filter(&desktop.fake_ip_filter),
-    };
     let app_lock = compile_native_app_lock(snapshot, &mut compiler)?;
+    let dns = build_native_dns(snapshot, &compiler.outbounds)?;
     let has_active_app_lock = app_lock
         .as_ref()
         .is_some_and(|cfg| cfg.enabled && cfg.rules.iter().any(|r| r.enabled));
@@ -2250,6 +2334,162 @@ pub fn compile_native_runtime_for_server(
     ))
 }
 
+fn collect_proxy_server_domains(outbounds: &[OutboundConfig]) -> Vec<String> {
+    let mut domains = Vec::new();
+    let mut push_domain = |raw: &str| {
+        let host = raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !host.is_empty()
+            && host.parse::<IpAddr>().is_err()
+            && !domains.iter().any(|existing| existing == &host)
+        {
+            domains.push(host);
+        }
+    };
+    for outbound in outbounds {
+        match outbound {
+            OutboundConfig::Socks5 { server, .. }
+            | OutboundConfig::Http { server, .. }
+            | OutboundConfig::Shadowsocks { server, .. }
+            | OutboundConfig::ShadowTls { server, .. }
+            | OutboundConfig::Snell { server, .. }
+            | OutboundConfig::Trojan { server, .. }
+            | OutboundConfig::Vless { server, .. }
+            | OutboundConfig::Vmess { server, .. }
+            | OutboundConfig::Hysteria2 { server, .. }
+            | OutboundConfig::Tuic { server, .. }
+            | OutboundConfig::AnyTls { server, .. }
+            | OutboundConfig::ShadowsocksR { server, .. }
+            | OutboundConfig::Hysteria { server, .. }
+            | OutboundConfig::Mieru { server, .. }
+            | OutboundConfig::Sudoku { server, .. }
+            | OutboundConfig::Ssh { server, .. }
+            | OutboundConfig::Masque { server, .. } => push_domain(server),
+            OutboundConfig::WireGuard { server, peers, .. } => {
+                push_domain(server);
+                for peer in peers {
+                    push_domain(&peer.server);
+                }
+            }
+            OutboundConfig::Direct { .. }
+            | OutboundConfig::Reject { .. }
+            | OutboundConfig::LoadBalance { .. }
+            | OutboundConfig::Selector { .. }
+            | OutboundConfig::UrlTest { .. }
+            | OutboundConfig::Fallback { .. } => {}
+        }
+    }
+    domains
+}
+
+fn tag_dns_outbound(server: &str, outbound: Option<&str>) -> String {
+    let trimmed = server.trim();
+    if trimmed.is_empty() || trimmed.contains('#') {
+        return trimmed.to_owned();
+    }
+    match outbound {
+        Some(tag) => format!("{trimmed}#{tag}"),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option<DnsConfig> {
+    let desktop = &snapshot.desktop_settings;
+    let app = &snapshot.app_settings;
+    let mut hosts = BTreeMap::new();
+    for (host, value) in &desktop.dns_hosts {
+        let host = host.trim().to_ascii_lowercase();
+        let ip = value.trim().parse::<IpAddr>().ok()?;
+        if !host.is_empty() {
+            hosts.insert(host, ip);
+        }
+    }
+    let domestic_dns = app.domestic_dns.trim();
+    let remote_dns = app.remote_dns.trim();
+    let proxy_server_dns = desktop.proxy_server_dns.trim();
+    let has_proxy_outbound = outbounds.iter().any(|o| o.name() == "PROXY");
+    let use_proxy_dns = app.dns_proxy_enabled
+        && has_proxy_outbound
+        && app.routing_mode != RoutingMode::Direct;
+    let proxy_tag = use_proxy_dns.then_some("PROXY");
+
+    let direct_bootstrap: Vec<String> = [proxy_server_dns, domestic_dns]
+        .into_iter()
+        .filter(|server| !server.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let mut nameserver_policy = BTreeMap::new();
+    if !direct_bootstrap.is_empty() {
+        // Resolve every proxy server hostname directly so dialing PROXY never loops on #PROXY DNS.
+        for domain in collect_proxy_server_domains(outbounds) {
+            nameserver_policy.insert(domain, direct_bootstrap.clone());
+        }
+    }
+    if !domestic_dns.is_empty() {
+        let cn_servers = vec![domestic_dns.to_owned()];
+        nameserver_policy.insert("geosite:cn".into(), cn_servers.clone());
+        nameserver_policy.insert("+.cn".into(), cn_servers.clone());
+        nameserver_policy.insert("*.lan".into(), cn_servers.clone());
+        nameserver_policy.insert("*.local".into(), cn_servers.clone());
+        nameserver_policy.insert("+.msftconnecttest.com".into(), cn_servers.clone());
+        nameserver_policy.insert("+.msftncsi.com".into(), cn_servers);
+    }
+
+    // Default nameservers handle all non-CN domains (both Redir-Host queries and Fake-IP
+    // routing lookups). Never put domestic_dns here when remote_dns is configured, or every
+    // foreign domain will leak to domestic/ISP DNS first.
+    let mut nameservers: Vec<String> = Vec::new();
+    if !remote_dns.is_empty() {
+        nameservers.push(tag_dns_outbound(remote_dns, proxy_tag));
+    }
+    for server in &app.dns_servers {
+        let server = server.trim();
+        if server.is_empty()
+            || server.eq_ignore_ascii_case(domestic_dns)
+            || server.eq_ignore_ascii_case(proxy_server_dns)
+        {
+            continue;
+        }
+        let tagged = tag_dns_outbound(server, proxy_tag);
+        if !nameservers.contains(&tagged) {
+            nameservers.push(tagged);
+        }
+    }
+    if nameservers.is_empty() {
+        for server in [domestic_dns, proxy_server_dns] {
+            if !server.is_empty() && !nameservers.iter().any(|s| s == server) {
+                nameservers.push(server.to_owned());
+            }
+        }
+    }
+
+    let fake_ip_v6_cidr = (app.fake_dns && app.ipv6_enabled).then(|| {
+        let configured = desktop.fake_ip_range6.trim();
+        if configured.is_empty() {
+            "fc00::/18".to_owned()
+        } else {
+            configured.to_owned()
+        }
+    });
+    Some(DnsConfig {
+        nameservers,
+        nameserver_policy,
+        fallback: Vec::new(),
+        fallback_filter_geoip: None,
+        fallback_filter_domains: Vec::new(),
+        fake_ip: app.fake_dns,
+        fake_ip_cidr: app.fake_dns.then(|| desktop.fake_ip_range.clone()),
+        fake_ip_v6_cidr,
+        hosts,
+        fake_ip_filter: merged_fake_ip_filter(&desktop.fake_ip_filter),
+    })
+}
+
 fn compile_native_app_lock(
     snapshot: &Snapshot,
     compiler: &mut OutboundCompiler<'_>,
@@ -2274,6 +2514,7 @@ fn compile_native_app_lock(
         };
         let action = match lock.action {
             AppLockAction::Direct => CoreAppLockAction::DirectOnly,
+            AppLockAction::Block => CoreAppLockAction::Block,
             AppLockAction::Proxy => {
                 let outbound = match lock
                     .outbound_target_id
@@ -2341,6 +2582,7 @@ pub fn compile_hot_native_app_lock(snapshot: &Snapshot) -> Option<Option<CoreApp
             };
             let action = match lock.action {
                 AppLockAction::Direct => CoreAppLockAction::DirectOnly,
+                AppLockAction::Block => CoreAppLockAction::Block,
                 AppLockAction::Proxy => CoreAppLockAction::ProxyOnly {
                     outbound: "PROXY".to_owned(),
                 },
@@ -2420,6 +2662,7 @@ struct OutboundCompiler<'a> {
     profiles: HashMap<&'a str, &'a ServerProfile>,
     outbounds: Vec<OutboundConfig>,
     visiting: HashSet<String>,
+    emitted: HashMap<(String, Option<String>), String>,
     targets: HashMap<String, String>,
     owners: HashMap<String, String>,
     next_id: usize,
@@ -2445,6 +2688,7 @@ impl<'a> OutboundCompiler<'a> {
                 },
             ],
             visiting: HashSet::new(),
+            emitted: HashMap::new(),
             targets: HashMap::new(),
             owners: HashMap::new(),
             next_id: 0,
@@ -2482,6 +2726,25 @@ impl<'a> OutboundCompiler<'a> {
             .unwrap_or_default()
     }
 
+    fn node_reusable(
+        &mut self,
+        node: &ServerProfile,
+        dialer: Option<String>,
+    ) -> Option<String> {
+        if self.visiting.contains(&node.id) {
+            return None;
+        }
+        if node.composition.is_none() {
+            let key = (node.id.clone(), dialer.clone());
+            if let Some(existing) = self.emitted.get(&key) {
+                return Some(existing.clone());
+            }
+        }
+        let name = self.name();
+        self.node(node, name.clone(), dialer)?;
+        Some(name)
+    }
+
     fn node_with_hops(
         &mut self,
         node: &ServerProfile,
@@ -2517,14 +2780,12 @@ impl<'a> OutboundCompiler<'a> {
         }
         let mut dialer = None;
         if let Some(id) = front {
-            let front_name = self.name();
-            self.node(self.profiles.get(id).copied()?, front_name.clone(), None)?;
+            let front_name = self.node_reusable(self.profiles.get(id).copied()?, None)?;
             dialer = Some(front_name);
         }
         let owner_name = name.clone();
         if let Some(id) = landing {
-            let main_name = self.name();
-            self.node(node, main_name.clone(), dialer)?;
+            let main_name = self.node_reusable(node, dialer)?;
             self.node(self.profiles.get(id).copied()?, name, Some(main_name))?;
         } else {
             self.node(node, name, dialer)?;
@@ -2556,13 +2817,13 @@ impl<'a> OutboundCompiler<'a> {
                             return None;
                         }
                         let hop = self.profiles.get(id.as_str()).copied()?;
-                        let hop_name = if index == last {
-                            name.clone()
+                        if index == last {
+                            self.node(hop, name.clone(), dialer)?;
+                            dialer = Some(name.clone());
                         } else {
-                            self.name()
-                        };
-                        self.node(hop, hop_name.clone(), dialer)?;
-                        dialer = Some(hop_name);
+                            let hop_name = self.node_reusable(hop, dialer)?;
+                            dialer = Some(hop_name);
+                        }
                     }
                 }
                 ProxyCompositionKind::Balance => {
@@ -2599,13 +2860,26 @@ impl<'a> OutboundCompiler<'a> {
                                 .iter()
                                 .find(|candidate| candidate.name == target_name)
                         })?;
-                    let front_name = self.name();
-                    self.node(front, front_name.clone(), None)?;
+                    let front_name = self.node_reusable(front, None)?;
                     effective_dialer = Some(front_name);
                 }
             }
+            // Reuse an already-emitted WireGuard outbound so multiple routes/chains never spawn
+            // competing Noise sessions for the same WireGuard peer key.
+            let emit_key = (node.id.clone(), effective_dialer.clone());
+            if node.protocol == Protocol::Wireguard {
+                if let Some(existing) = self.emitted.get(&emit_key).cloned() {
+                    self.outbounds.push(OutboundConfig::Selector {
+                        name,
+                        selected: existing.clone(),
+                        proxies: vec![existing],
+                    });
+                    self.visiting.remove(&node.id);
+                    return Some(());
+                }
+            }
             // 2. Automatically decompose Clash `type: ss` + `plugin: shadow-tls` into ShadowTls hop + SS.
-            let mut outbound = server_to_outbound(node, name, effective_dialer.clone())?;
+            let mut outbound = server_to_outbound(node, name.clone(), effective_dialer.clone())?;
             if let OutboundConfig::Shadowsocks {
                 ref mut plugin,
                 ref mut plugin_opts,
@@ -2679,6 +2953,7 @@ impl<'a> OutboundCompiler<'a> {
                 }
             }
             self.outbounds.push(outbound);
+            self.emitted.entry(emit_key).or_insert(name);
         }
         self.visiting.remove(&node.id);
         Some(())
@@ -3482,6 +3757,70 @@ mod tests {
                 && peer_public_key == "peer-public-key" && local_address == "10.0.0.2/32"
         ));
 
+        let pasted_wg = crate::parser::share_links::parse(
+            "wireguard://AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8%3D@wg.example:13606?publickey=CAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJic%3D&address=10.66.0.2%2F32&dns=1.1.1.1%2C+8.8.8.8&mtu=1420&keepalive=25&allowedips=0.0.0.0%2F0#JP-WG",
+        )
+        .unwrap();
+        assert!(matches!(
+            server_to_outbound(&pasted_wg, "wg-pasted".into(), None),
+            Some(OutboundConfig::WireGuard {
+                name,
+                server,
+                port: 13606,
+                local_address,
+                local_ipv6: None,
+                mtu: Some(1420),
+                keepalive_secs: Some(25),
+                peers,
+                ..
+            }) if name == "wg-pasted"
+                && server == "wg.example"
+                && local_address == "10.66.0.2/32"
+                && peers.len() == 1
+                && peers[0].allowed_ips == vec!["0.0.0.0/0"]
+        ));
+
+        let bare_dual_wg = crate::parser::share_links::parse(
+            "wireguard://AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8%3D@wg.example:13606?publickey=CAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJic%3D&address=10.66.0.2,fd00::2",
+        )
+        .unwrap();
+        assert!(matches!(
+            server_to_outbound(&bare_dual_wg, "wg-dual".into(), None),
+            Some(OutboundConfig::WireGuard {
+                local_address,
+                local_ipv6: Some(v6),
+                ..
+            }) if local_address == "10.66.0.2/32" && v6 == "fd00::2/128"
+        ));
+
+        let mut wg_hop = pasted_wg;
+        wg_hop.id = "wg-hop".into();
+        let mut landing = parse("socks5://landing.example:1080");
+        landing.id = "landing-hop".into();
+        let mut chain = composition(ProxyCompositionKind::Chain, &[&wg_hop, &landing]);
+        chain.id = "wg-chain".into();
+        let mut snapshot = selected(vec![wg_hop.clone(), landing.clone(), chain.clone()], &wg_hop);
+        snapshot.app_settings.routing_rules.push(RoutingRule {
+            domains: vec!["example.com".into()],
+            outbound_target_id: Some(format!("node:{}", chain.id)),
+            ..Default::default()
+        });
+        let compiled = compile_native_config(&snapshot).unwrap();
+        let wg_count = compiled
+            .outbounds
+            .iter()
+            .filter(|o| matches!(o, OutboundConfig::WireGuard { .. }))
+            .count();
+        assert_eq!(wg_count, 1, "WireGuard outbound must be shared across PROXY and chains");
+        assert!(compiled.outbounds.iter().any(|o| matches!(
+            o,
+            OutboundConfig::Socks5 {
+                server,
+                dialer_proxy: Some(dialer),
+                ..
+            } if server == "landing.example" && dialer == "PROXY"
+        )));
+
         let mut ssr = ServerProfile {
             id: "ssr".into(),
             protocol: Protocol::Shadowsocksr,
@@ -3798,5 +4137,66 @@ mod tests {
         let hot = compile_hot_native_app_lock(&snapshot).unwrap().unwrap();
         assert!(!hot.close_connections);
         assert!(hot.rules.is_empty());
+    }
+
+    #[test]
+    fn decoupled_transparent_intercept_and_standalone_proxifier_mode() {
+        let node_a = parse("socks5://node-a.example:1080");
+        let node_b = parse("socks5://node-b.example:1080");
+        let mut snapshot = selected(vec![node_a.clone(), node_b.clone()], &node_a);
+        snapshot.desktop_settings.tun_enabled = false;
+        snapshot.desktop_settings.app_locks_enabled = true;
+        snapshot.desktop_settings.app_locks = vec![
+            crate::models::AppLockRule {
+                id: "lock-node-b".into(),
+                name: "Cursor".into(),
+                enabled: true,
+                match_kind: AppLockMatchKind::ProcessName,
+                target: "cursor.exe".into(),
+                process_name: "cursor.exe".into(),
+                action: AppLockAction::Proxy,
+                outbound_target_id: Some(format!("node:{}", node_b.id)),
+                include_children: true,
+            },
+            crate::models::AppLockRule {
+                id: "lock-block".into(),
+                name: "Telemetry".into(),
+                enabled: true,
+                match_kind: AppLockMatchKind::ProcessName,
+                target: "telemetry.exe".into(),
+                process_name: "telemetry.exe".into(),
+                action: AppLockAction::Block,
+                outbound_target_id: None,
+                include_children: false,
+            },
+        ];
+
+        // 1. Global Proxy ON + Global TUN OFF + transparent intercept allowed -> app_lock_only TUN!
+        let (cfg, owners) = compile_native_runtime_with_intercept(&snapshot, true).unwrap();
+        let tun = cfg.tun.unwrap();
+        assert!(tun.enabled);
+        assert!(tun.app_lock_only);
+        assert_eq!(
+            owners.get(&format!("icecore-node-{}", node_b.id)),
+            Some(&node_b.id)
+        );
+        let lock = cfg.app_lock.unwrap();
+        assert!(matches!(lock.rules[1].action, CoreAppLockAction::Block));
+
+        // 2. Global Proxy OFF (even with selected_id = None) -> Proxifier Standalone Mode!
+        snapshot.store.selected_id = None;
+        let (standalone, standalone_owners) =
+            compile_native_app_lock_standalone(&snapshot).unwrap();
+        assert_eq!(standalone.mode, CoreMode::Direct);
+        assert_eq!(standalone.inbound.mixed_port, None);
+        assert_eq!(standalone.inbound.socks_port, None);
+        assert_eq!(standalone.inbound.http_port, None);
+        let stun = standalone.tun.unwrap();
+        assert!(stun.enabled && stun.app_lock_only);
+        assert!(standalone.find_process);
+        assert_eq!(
+            standalone_owners.get(&format!("icecore-node-{}", node_b.id)),
+            Some(&node_b.id)
+        );
     }
 }

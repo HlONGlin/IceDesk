@@ -237,6 +237,12 @@ impl Runtime {
             app_lock::reject("UNMAPPED-FAKE-IP")
         } else if let Some(lock) = forced {
             lock
+        } else if tun && routing.tun.as_ref().is_some_and(|t| t.app_lock_only) {
+            crate::RouteDecision {
+                target: "DIRECT".into(),
+                rule: "APP-LOCK-BYPASS".into(),
+                payload: String::new(),
+            }
         } else {
             let mut cached_ips = if routing.mode == RoutingMode::Rule {
                 meta.target
@@ -919,6 +925,7 @@ fn compile(
             )
         }
     };
+    dns.attach_outbounds(&resolver);
     Ok(Routing {
         policy: Arc::new(crate::app_lock::AppLockPolicy::compile(
             config.app_lock.clone(),
@@ -1013,6 +1020,7 @@ fn rebind_network(runtime: &Runtime, routing: &mut Routing, interface: Option<u3
         routing.resolver = new_registry.clone();
         routing.registry = Some(new_registry);
     }
+    dns.attach_outbounds(&routing.resolver);
     routing.dns = dns;
     routing.network_interface = interface;
     Ok(())

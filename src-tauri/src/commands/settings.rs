@@ -41,6 +41,8 @@ pub async fn save_desktop_settings(
         return Err(Error::InvalidData);
     }
     crate::services::udp_probe::Target::parse(&settings.udp_test_target)?;
+    settings.nav_shortcuts =
+        crate::models::sanitize_nav_shortcuts(std::mem::take(&mut settings.nav_shortcuts));
     let old = state.database.desktop_settings()?;
     let shortcuts_changed = old.hotkeys != settings.hotkeys;
     if shortcuts_changed {
@@ -64,6 +66,12 @@ pub async fn save_desktop_settings(
             settings.app_lock_close_connections = current.app_lock_close_connections;
             settings.app_lock_strict_unknown = current.app_lock_strict_unknown;
             settings.app_locks.clone_from(&current.app_locks);
+            settings.floating_ball_enabled = current.floating_ball_enabled;
+            settings.floating_ball_opacity =
+                crate::services::floating_ball::clamp_opacity(current.floating_ball_opacity);
+            settings.floating_ball_auto_hide = current.floating_ball_auto_hide;
+            settings.floating_ball_x = current.floating_ball_x;
+            settings.floating_ball_y = current.floating_ball_y;
             snapshot.desktop_settings = settings;
             Ok(())
         })

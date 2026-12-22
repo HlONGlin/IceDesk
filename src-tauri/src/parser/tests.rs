@@ -364,3 +364,79 @@ fn db_crud_rollback_and_cross_day_traffic() {
     .unwrap();
     assert!(db.snapshot().unwrap().store.servers.is_empty());
 }
+
+#[test]
+fn wireguard_uri_maps_address_allowed_ips_dns_and_roundtrips() {
+    let uri = concat!(
+        "wireguard://AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8%3D@example.test:13606?",
+        "publickey=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHx8%3D&",
+        "address=10.66.0.2%2F32%2C+fd00%3A%3A2%2F128&",
+        "dns=1.1.1.1%2C+8.8.8.8&mtu=1420&keepalive=25&allowedips=0.0.0.0%2F0%2C%3A%3A%2F0#",
+        "%E6%97%A5%E6%9C%AC1(wg)"
+    );
+    let node = share_links::parse(uri).expect("parse wireguard uri");
+    assert_eq!(node.protocol, Protocol::Wireguard);
+    assert_eq!(node.name, "日本1(wg)");
+    assert_eq!(node.address, "example.test");
+    assert_eq!(node.port, 13606);
+    assert_eq!(
+        node.public_key,
+        "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHx8="
+    );
+    assert_eq!(
+        node.protocol_options.get("private-key").map(String::as_str),
+        Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+    );
+    assert_eq!(
+        node.protocol_options.get("ip").map(String::as_str),
+        Some("10.66.0.2/32")
+    );
+    assert_eq!(
+        node.protocol_options.get("ipv6").map(String::as_str),
+        Some("fd00::2/128")
+    );
+    assert_eq!(
+        node.protocol_options.get("mtu").map(String::as_str),
+        Some("1420")
+    );
+    assert_eq!(
+        node.protocol_options.get("keepalive").map(String::as_str),
+        Some("25")
+    );
+    assert_eq!(
+        node.protocol_options.get("allowed-ips").map(String::as_str),
+        Some(r#"["0.0.0.0/0","::/0"]"#)
+    );
+    assert_eq!(
+        node.protocol_options.get("dns").map(String::as_str),
+        Some(r#"["1.1.1.1","8.8.8.8"]"#)
+    );
+    assert!(!node.protocol_options.contains_key("address"));
+    assert!(!node.protocol_options.contains_key("allowedips"));
+
+    let built = build_proxy(&node, &node.name).expect("build wireguard proxy");
+    assert_eq!(built["ip"], "10.66.0.2/32");
+    assert_eq!(built["ipv6"], "fd00::2/128");
+    assert_eq!(built["mtu"], 1420);
+    assert_eq!(built["keepalive"], 25);
+    assert_eq!(built["dns"], serde_json::json!(["1.1.1.1", "8.8.8.8"]));
+    assert_eq!(
+        built["peers"][0]["allowed-ips"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert_eq!(
+        built["peers"][0]["public-key"],
+        "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHx8="
+    );
+
+    let exported = share_links::export(&node).expect("export wireguard uri");
+    let reparsed = share_links::parse(&exported).expect("reparse wireguard uri");
+    assert_eq!(reparsed.protocol_options.get("ip"), node.protocol_options.get("ip"));
+    assert_eq!(reparsed.protocol_options.get("ipv6"), node.protocol_options.get("ipv6"));
+    assert_eq!(
+        reparsed.protocol_options.get("allowed-ips"),
+        node.protocol_options.get("allowed-ips")
+    );
+    assert_eq!(reparsed.protocol_options.get("dns"), node.protocol_options.get("dns"));
+    assert_eq!(reparsed.public_key, node.public_key);
+}

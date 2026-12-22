@@ -2,14 +2,17 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   AppWindow,
+  Ban,
   FolderOpen,
   Globe,
   Lock,
   Plus,
   RefreshCcw,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Split,
   Trash2,
   Zap,
@@ -65,6 +68,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
   const [pickerTab, setPickerTab] = useState<'running' | 'installed'>('running');
   const [search, setSearch] = useState('');
   const [manualName, setManualName] = useState('');
+  const [pickTarget, setPickTarget] = useState('');
   const [apps, setApps] = useState<LocalApp[]>();
   const [loadingApps, setLoadingApps] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
@@ -166,14 +170,29 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     );
   }, [apps, pickerTab, deferredSearch]);
 
-  const addOrUpdateApp = (app: LocalApp, action: AppLockAction, matchKind: AppLockMatchKind = 'PROCESS_PATH') => {
+  const addOrUpdateApp = (
+    app: LocalApp,
+    action: AppLockAction,
+    matchKind: AppLockMatchKind = 'PROCESS_PATH',
+    targetOutbound?: string | null,
+  ) => {
     const target = matchKind === 'PROCESS_DIR' ? (app.dir || app.path) : matchKind === 'PROCESS_NAME' ? (app.processName || app.name) : app.path;
     if (!target.trim()) return;
+    const outboundTargetId = action === 'PROXY'
+      ? (targetOutbound !== undefined ? (targetOutbound || null) : (pickTarget || null))
+      : null;
     const key = normalizeKey(matchKind, target);
     setRules(current => {
       const existing = current.find(r => normalizeKey(r.matchKind, r.target) === key);
       if (existing) {
-        return current.map(r => r.id === existing.id ? { ...r, action, enabled: true, outboundTargetId: action === 'DIRECT' ? null : r.outboundTargetId } : r);
+        return current.map(r => r.id === existing.id
+          ? {
+              ...r,
+              action,
+              enabled: true,
+              outboundTargetId: action === 'PROXY' ? (outboundTargetId ?? r.outboundTargetId ?? null) : null,
+            }
+          : r);
       }
       const id = crypto.randomUUID();
       if (app.path && isAbsoluteExePath(app.path)) {
@@ -187,7 +206,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
         target,
         processName: app.processName || (matchKind === 'PROCESS_NAME' ? target : ''),
         action,
-        outboundTargetId: null,
+        outboundTargetId,
         includeChildren: false,
       };
       return [next, ...current];
@@ -240,7 +259,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     setRules(current => current.map(rule => {
       if (rule.id !== id) return rule;
       const next = { ...rule, ...patch };
-      if (patch.action === 'DIRECT') next.outboundTargetId = null;
+      if (patch.action === 'DIRECT' || patch.action === 'BLOCK') next.outboundTargetId = null;
       return next;
     }));
   };
@@ -288,7 +307,23 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     }
   };
 
-  const enableTunQuick = () => {
+  const authorizeTransparentIntercept = () => {
+    useWorkspace.getState().open({
+      name: 'confirm',
+      text: t('appLockElevateConfirm'),
+      confirm: async () => {
+        try {
+          // Elevate WITHOUT turning on global TUN mode: IceCore automatically engages
+          // app-lock-only transparent interception while leaving unmatched apps direct.
+          await desktop.restartElevated(false);
+        } catch (err) {
+          if (err !== 'The operation was cancelled') throw err;
+        }
+      },
+    });
+  };
+
+  const enableTunFallbackMihomo = () => {
     void changeCore('tun', async () => {
       try {
         const nextStatus = await desktop.setTun(true);
@@ -328,7 +363,8 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
 
   const proxyCount = rules.filter(r => r.enabled && r.action === 'PROXY').length;
   const directCount = rules.filter(r => r.enabled && r.action === 'DIRECT').length;
-  const activeCount = proxyCount + directCount;
+  const blockCount = rules.filter(r => r.enabled && r.action === 'BLOCK').length;
+  const activeCount = proxyCount + directCount + blockCount;
   const hasInvalid = conflicts.size > 0 || rules.some(r => {
     const target = r.target.trim();
     if (!target) return true;
@@ -337,9 +373,30 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     return target.includes('\\') || target.includes('/');
   });
   const isMihomo = status ? status.engine === 'Mihomo' : data.desktopSettings.coreEngineMode === 'MIHOMO';
+  const isAdmin = status?.isAdmin ?? data.isAdmin;
   const supportsStrictUnknown = status?.supportsStrictUnknown ?? !isMihomo;
   const supportsChildProcess = status?.supportsChildProcess ?? !isMihomo;
-  const coverage = status?.coverage ?? (runtime.running ? (runtime.tunEnabled ? 'full_tun' : 'system_proxy_only') : 'stopped');
+  const coverage = status?.coverage ?? (
+    runtime.appLockStandalone
+      ? 'standalone_transparent'
+      : runtime.running
+        ? (runtime.tunEnabled ? 'full_tun' : runtime.appLockInterceptActive ? 'transparent_bypass' : 'system_proxy_only')
+        : 'stopped'
+  );
+  const isFullCoverage = coverage === 'standalone_transparent' || coverage === 'transparent_bypass' || coverage === 'full_tun';
+  const canAuthorizeTransparent = !isMihomo && !isAdmin && !isFullCoverage && data.platform === 'windows';
+
+  const coverageTitle = (() => {
+    switch (coverage) {
+      case 'standalone_transparent': return t('appLockCoverageStandalone');
+      case 'transparent_bypass': return t('appLockCoverageTransparent');
+      case 'full_tun': return t('appLockCoverageTun');
+      case 'needs_elevation': return t('appLockCoverageNeedsElevation');
+      case 'system_proxy_only': return t('appLockCoverageSysProxy');
+      case 'manual_proxy_only': return t('appLockCoverageManual');
+      default: return t('appLockCoverageStopped');
+    }
+  })();
 
   return (
     <FormModal
@@ -350,20 +407,12 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
       disabled={hasInvalid}
       className="app-lock-modal"
     >
-      {/* Coverage & Runtime Diagnostics Banner */}
+      {/* Decoupled Coverage & Runtime Diagnostics Banner */}
       <div className={'app-lock-banner is-' + coverage}>
         <div className="app-lock-banner-main">
-          {coverage === 'full_tun' ? <ShieldCheck size={16} /> : coverage === 'stopped' ? <Lock size={16} /> : <AlertTriangle size={16} />}
+          {isFullCoverage ? <ShieldCheck size={16} /> : coverage === 'stopped' ? <Lock size={16} /> : <AlertTriangle size={16} />}
           <div>
-            <strong>
-              {coverage === 'full_tun'
-                ? t('appLockCoverageTun')
-                : coverage === 'system_proxy_only'
-                  ? t('appLockCoverageSysProxy')
-                  : coverage === 'manual_proxy_only'
-                    ? t('appLockCoverageManual')
-                    : t('appLockCoverageStopped')}
-            </strong>
+            <strong>{coverageTitle}</strong>
             <small>
               {t('appLockEngineLabel', { engine: status?.engine ?? (isMihomo ? 'Mihomo' : 'IceCore') })}
               {status?.diagnostics && (
@@ -382,8 +431,13 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
           </div>
         </div>
         <div className="app-lock-banner-actions">
-          {runtime.running && coverage !== 'full_tun' && (
-            <Button variant="primary" onClick={enableTunQuick}>
+          {canAuthorizeTransparent && (
+            <Button variant="primary" onClick={authorizeTransparentIntercept}>
+              <Zap size={13} />{t('appLockEnableTransparent')}
+            </Button>
+          )}
+          {isMihomo && runtime.running && !isFullCoverage && (
+            <Button variant="primary" onClick={enableTunFallbackMihomo}>
               <Zap size={13} />{t('appLockEnableTun')}
             </Button>
           )}
@@ -416,7 +470,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
 
       {/* Split Workspace */}
       <div className="app-lock-workspace">
-        {/* Left: Locked Rules */}
+        {/* Left: Locked Rules with inline node selection */}
         <section className="app-lock-pane" aria-label={t('appLockRules')}>
           <header className="app-lock-pane-head">
             <h3>{t('appLockRules')} <span className="muted">{activeCount}/{rules.length}</span></h3>
@@ -424,6 +478,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
               <button type="button" aria-pressed={ruleFilter === 'ALL'} onClick={() => setRuleFilter('ALL')}>{t('appLockFilterAll')} <span>{rules.length}</span></button>
               <button type="button" aria-pressed={ruleFilter === 'PROXY'} onClick={() => setRuleFilter('PROXY')}>{t('appLockProxyOnly')} <span>{proxyCount}</span></button>
               <button type="button" aria-pressed={ruleFilter === 'DIRECT'} onClick={() => setRuleFilter('DIRECT')}>{t('appLockDirectOnly')} <span>{directCount}</span></button>
+              <button type="button" aria-pressed={ruleFilter === 'BLOCK'} onClick={() => setRuleFilter('BLOCK')}>{t('appLockBlockOnly')} <span>{blockCount}</span></button>
             </div>
           </header>
 
@@ -470,11 +525,6 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                       <small>
                         <span className="app-lock-kind-tag">{t(rule.matchKind === 'PROCESS_PATH' ? 'appLockKindPath' : rule.matchKind === 'PROCESS_DIR' ? 'appLockKindDir' : 'appLockKindName')}</span>
                         {rule.includeChildren && <span className="app-lock-kind-tag">{t('appLockChildrenTag')}</span>}
-                        {rule.outboundTargetId && rule.action === 'PROXY' && (
-                          <span className="app-lock-kind-tag">
-                            {targets.entries.get(rule.outboundTargetId)?.name ?? t('missingOutbound')}
-                          </span>
-                        )}
                         <span className="app-lock-path-text">{rule.target}</span>
                       </small>
                     </button>
@@ -485,7 +535,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                         aria-pressed={rule.action === 'PROXY'}
                         onClick={() => updateRule(rule.id, { action: 'PROXY' })}
                       >
-                        <Globe size={12} />{t('appLockProxyOnly')}
+                        <Globe size={12} />{t('proxy')}
                       </button>
                       <button
                         type="button"
@@ -493,13 +543,47 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                         aria-pressed={rule.action === 'DIRECT'}
                         onClick={() => updateRule(rule.id, { action: 'DIRECT' })}
                       >
-                        <Split size={12} />{t('appLockDirectOnly')}
+                        <Split size={12} />{t('direct')}
+                      </button>
+                      <button
+                        type="button"
+                        className="is-block"
+                        aria-pressed={rule.action === 'BLOCK'}
+                        onClick={() => updateRule(rule.id, { action: 'BLOCK' })}
+                      >
+                        <Ban size={12} />{t('block')}
                       </button>
                     </div>
+                    <IconButton
+                      label={t('appLockMatchScope') + ' · ' + rule.name}
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedRuleId(expanded ? undefined : rule.id)}
+                    >
+                      <SlidersHorizontal size={13} />
+                    </IconButton>
                     <IconButton label={t('delete')} onClick={() => setRules(curr => curr.filter(r => r.id !== rule.id))}>
                       <Trash2 size={14} />
                     </IconButton>
                   </div>
+
+                  {/* Direct inline Node / Group picker right on every PROXY rule card */}
+                  {rule.action === 'PROXY' && (
+                    <div className="app-lock-card-target">
+                      <span className="app-lock-target-label">
+                        <Server size={12} aria-hidden="true" />
+                        {t('appLockOutboundLabel')}
+                      </span>
+                      <TargetField
+                        compact
+                        label={t('appLockProxyTarget') + ' · ' + rule.name}
+                        value={rule.outboundTargetId ?? ''}
+                        onChange={val => updateRule(rule.id, { outboundTargetId: val || null })}
+                        catalog={targets}
+                        emptyLabel={t('appLockFollowActiveNode')}
+                        missingLabel={t('missingOutbound')}
+                      />
+                    </div>
+                  )}
 
                   {expanded && (
                     <div className="app-lock-card-detail">
@@ -513,16 +597,6 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                           ['PROCESS_NAME', t('appLockKindName')],
                         ]}
                       />
-                      {rule.action === 'PROXY' && (
-                        <TargetField
-                          label={t('appLockProxyTarget')}
-                          value={rule.outboundTargetId ?? ''}
-                          onChange={val => updateRule(rule.id, { outboundTargetId: val || null })}
-                          catalog={targets}
-                          emptyLabel={t('appLockFollowActiveNode')}
-                          missingLabel={t('missingOutbound')}
-                        />
-                      )}
                       <div className="app-lock-children-field">
                         <ToggleField
                           label={t('appLockIncludeChildren')}
@@ -566,6 +640,21 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
               />
               {search && <IconButton label={t('clearSearch')} onClick={() => setSearch('')}>×</IconButton>}
             </label>
+            <div className="app-lock-default-target">
+              <span className="app-lock-target-label">
+                <Server size={12} aria-hidden="true" />
+                {t('appLockQuickTarget')}
+              </span>
+              <TargetField
+                compact
+                label={t('appLockQuickTarget')}
+                value={pickTarget}
+                onChange={setPickTarget}
+                catalog={targets}
+                emptyLabel={t('appLockFollowActiveNode')}
+                missingLabel={t('missingOutbound')}
+              />
+            </div>
             <div className="app-lock-browse-row">
               <Button variant="ghost" onClick={() => void browseExecutable('PROXY')}>
                 <Plus size={13} />{t('appLockBrowseExe')}
@@ -596,7 +685,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                       type="button"
                       className={'app-lock-pick-btn is-proxy' + (existing?.action === 'PROXY' ? ' is-active' : '')}
                       onClick={() => addOrUpdateApp(app, 'PROXY', 'PROCESS_PATH')}
-                      title={t('appLockProxyOnly')}
+                      title={pickTarget ? (targets.entries.get(pickTarget)?.name ?? t('appLockProxyOnly')) : t('appLockProxyOnly')}
                     >
                       {t('proxy')}
                     </button>
@@ -607,6 +696,14 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                       title={t('appLockDirectOnly')}
                     >
                       {t('direct')}
+                    </button>
+                    <button
+                      type="button"
+                      className={'app-lock-pick-btn is-block' + (existing?.action === 'BLOCK' ? ' is-active' : '')}
+                      onClick={() => addOrUpdateApp(app, 'BLOCK', 'PROCESS_PATH')}
+                      title={t('appLockBlockOnly')}
+                    >
+                      {t('block')}
                     </button>
                   </div>
                 </div>
@@ -632,6 +729,9 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
             </Button>
             <Button variant="ghost" disabled={!manualName.trim()} onClick={() => addManualProcessName('DIRECT')}>
               + {t('direct')}
+            </Button>
+            <Button variant="ghost" disabled={!manualName.trim()} onClick={() => addManualProcessName('BLOCK')}>
+              + {t('block')}
             </Button>
           </footer>
         </section>

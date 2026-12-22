@@ -7,7 +7,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
@@ -24,6 +24,7 @@ use crate::{
     error::{CoreError, Result},
     geo::GeoMatcher,
     telemetry::{emit_log, error_kind, CoreLog},
+    traits::OutboundResolver,
 };
 
 mod fake_ip;
@@ -34,7 +35,7 @@ use fake_ip::{FakeIpFilter, FakeIpPool, FilterPattern, Ipv4Range, Ipv6Range};
 use upstream::Upstream;
 use wire::{Answer, RecordType};
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const STALE_GRACE: Duration = Duration::from_secs(30);
 const REFRESH_RETRY: Duration = Duration::from_secs(1);
 const MAX_CACHE_ENTRIES: usize = 4096;
@@ -225,6 +226,7 @@ struct QueryContext {
     tls: Option<tokio_rustls::TlsConnector>,
     policy: Policy,
     logs: Option<tokio::sync::broadcast::Sender<CoreLog>>,
+    outbounds: RwLock<Option<Weak<dyn OutboundResolver>>>,
 }
 
 impl Default for DnsResolver {
@@ -298,10 +300,10 @@ impl DnsResolver {
         // System hostname lookups could reenter the TUN DNS handler. Bootstrap
         // upstream names using only resolvers reachable by literal address.
         let bootstrap = if (interface.is_some() || cfg!(target_os = "android"))
-            && servers().any(|server| !server.is_literal())
+            && servers().any(|server| server.outbound().is_none() && !server.is_literal())
         {
             let mut servers: Vec<_> = servers()
-                .filter(|server| server.is_literal())
+                .filter(|server| server.outbound().is_none() && server.is_literal())
                 .cloned()
                 .collect();
             if servers.is_empty() {
@@ -322,6 +324,7 @@ impl DnsResolver {
                 tls,
                 policy,
                 logs: None,
+                outbounds: RwLock::new(None),
             }),
             lookup: ArcSwap::from_pointee(LookupState::default()),
             fake_ip: None,
@@ -572,6 +575,12 @@ impl DnsResolver {
         upstream.logs = Some(logs.clone());
         if let Some(bootstrap) = &mut upstream.bootstrap {
             bootstrap.set_logs(logs);
+        }
+    }
+
+    pub(crate) fn attach_outbounds(&self, resolver: &Arc<dyn OutboundResolver>) {
+        if let Ok(mut guard) = self.upstream.outbounds.write() {
+            *guard = Some(Arc::downgrade(resolver));
         }
     }
 
@@ -851,13 +860,22 @@ async fn query(
     kind: RecordType,
 ) -> Result<Option<Resolved>> {
     timeout(QUERY_TIMEOUT, async {
-        let bootstrapped_ips = match &resolver.bootstrap {
-            Some(bootstrap) if !upstream.is_literal() => {
-                Some(bootstrap.resolve_ip(upstream.host()).await?)
-            }
-            _ => None,
+        let proxy = resolver
+            .outbounds
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(Weak::upgrade));
+        let addresses = if upstream.outbound().is_some() {
+            Vec::new()
+        } else {
+            let bootstrapped_ips = match &resolver.bootstrap {
+                Some(bootstrap) if !upstream.is_literal() => {
+                    Some(bootstrap.resolve_ip(upstream.host()).await?)
+                }
+                _ => None,
+            };
+            upstream.addresses(bootstrapped_ips).await?
         };
-        let addresses = upstream.addresses(bootstrapped_ips).await?;
         let mut current = domain.to_owned();
         let mut seen = Vec::new();
         let mut ttl = u32::MAX;
@@ -872,6 +890,7 @@ async fn query(
                     &addresses,
                     resolver.interface,
                     resolver.tls.as_ref(),
+                    proxy.as_ref(),
                     &current,
                     kind,
                 )

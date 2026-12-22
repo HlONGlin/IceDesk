@@ -18,6 +18,8 @@ use super::api::Controller;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamMode {
     pub ui_visible: bool,
+    pub floating_ball_visible: bool,
+    pub tray_popup_visible: bool,
     pub show_connections: bool,
     pub track_traffic: bool,
     pub log_level: LogLevel,
@@ -27,6 +29,8 @@ impl Default for StreamMode {
     fn default() -> Self {
         Self {
             ui_visible: true,
+            floating_ball_visible: false,
+            tray_popup_visible: false,
             show_connections: false,
             track_traffic: true,
             log_level: LogLevel::Info,
@@ -35,6 +39,12 @@ impl Default for StreamMode {
 }
 
 impl StreamMode {
+    /// Returns `true` when any surface that visualizes live transfer rates
+    /// (the main window, floating ball, or tray popup) is currently visible.
+    pub fn traffic_visible(self) -> bool {
+        self.ui_visible || self.floating_ball_visible || self.tray_popup_visible
+    }
+
     fn log_query(self) -> Option<&'static str> {
         match self.log_level {
             LogLevel::Debug => Some("debug"),
@@ -195,7 +205,7 @@ fn spawn_traffic(
 ) {
     tokio::spawn(async move {
         loop {
-            if !mode.borrow_and_update().ui_visible {
+            if !mode.borrow_and_update().traffic_visible() {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     changed = mode.changed() => {
@@ -219,7 +229,7 @@ fn spawn_traffic(
                         _ = cancel.cancelled() => return,
                         changed = mode.changed() => {
                             if changed.is_err() { return; }
-                            if !mode.borrow().ui_visible {
+                            if !mode.borrow().traffic_visible() {
                                 break;
                             }
                         }
@@ -237,7 +247,7 @@ fn spawn_traffic(
                     }
                 }
             }
-            if !mode.borrow().ui_visible {
+            if !mode.borrow().traffic_visible() {
                 continue;
             }
             tokio::select! {

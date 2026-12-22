@@ -1,5 +1,5 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { FolderOpen, Search, SquareTerminal } from 'lucide-react';
+import { Check, FolderOpen, Search, SquareTerminal } from 'lucide-react';
 import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { desktop } from '../../lib/tauri';
@@ -63,8 +63,8 @@ export default function LogsView() {
         { label: t('copySelection'), run: () => { if (selected.current) void attempt(() => copy(selected.current)); } },
         { label: t('copyAll'), disabled: !logs.length, run: () => void attempt(() => copy(logs.map(format).join('\n'))) },
         { label: t('clear'), run: () => { useWorkspace.setState({ logs: [] }); if (frozen) setFrozen([]); } },
-        { label: (!frozen ? '✓ ' : '') + t('autoRefresh'), run: () => setFrozen(frozen ? undefined : logs) },
-        { label: (scrolling ? '✓ ' : '') + t('autoScroll'), run: () => setScrolling(!scrolling) },
+        { label: t('autoRefresh'), icon: !frozen ? <Check size={14} /> : <span className="menu-check-spacer" aria-hidden="true" />, run: () => setFrozen(frozen ? undefined : logs) },
+        { label: t('autoScroll'), icon: scrolling ? <Check size={14} /> : <span className="menu-check-spacer" aria-hidden="true" />, run: () => setScrolling(!scrolling) },
       ]} />
     </div>
     {!visible.length ? <Empty icon={<SquareTerminal size={25} />} title={t(term || level ? 'noResults' : 'noLogs')} hint={t('noLogsHint')} /> : <div ref={ref} className="log-output" aria-label={t('logs')} tabIndex={0} onMouseUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }} onKeyUp={() => { selected.current = window.getSelection()?.toString() ?? ''; }}>

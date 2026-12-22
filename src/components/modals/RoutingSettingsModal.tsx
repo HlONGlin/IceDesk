@@ -54,7 +54,7 @@ function RuleDetails({ rule, index, name, onChange, targets }: { rule: RoutingRu
     </div>
     <div className="routing-detail-fields field-grid">
       <header className="full"><h4>{t('matchConditions')}</h4><p className="muted">{t('matchConditionsHint')}</p></header>
-      {activeConditionCount >= 2 && <div className="full" role="note" style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', color: 'var(--text-primary)', fontSize: 12, lineHeight: 1.5 }}>{t('multiConditionAndWarning')}</div>}
+      {activeConditionCount >= 2 && <div className="full routing-condition-note" role="note">{t('multiConditionAndWarning')}</div>}
       {matchField('domains', 'example.com\ngeosite:cn')}
       {matchField('ips', '192.0.2.0/24\ngeoip:cn')}
       <details className="routing-advanced full" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>

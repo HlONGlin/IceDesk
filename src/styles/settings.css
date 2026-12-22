@@ -494,6 +494,20 @@ select.field-control option { background: var(--ice-surface); color: var(--ice-t
 .target-field-button:hover, .target-field-button[aria-expanded="true"] { background: var(--ice-dialog-hover); }
 .target-field-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .target-field-button svg, .target-option svg { flex: none; color: var(--ice-text-secondary); }
+.target-field-button.is-compact {
+  flex: 1;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: var(--ice-tiny);
+  background: var(--ice-fill);
+}
+.target-field-button.is-compact.has-target {
+  background: var(--ice-primary-soft);
+  color: var(--ice-primary-text);
+  font-weight: 600;
+}
+.target-field-button.is-compact.has-target svg { color: var(--ice-primary-text); }
 .modal-overlay:has(+ .target-picker) { z-index: 21; }
 .modal-content.target-picker { z-index: 22; width: min(590px, calc(100vw - 32px)); background: var(--ice-dialog-bg); }
 .target-picker .modal-body { gap: 9px; }
@@ -528,14 +542,13 @@ input[type="checkbox"]::after {
   width: 8px;
   height: 4px;
   margin-top: -1.5px;
-  border-left: 1.8px solid #FFFFFF;
-  border-bottom: 1.8px solid #FFFFFF;
+  border-left: 1.8px solid var(--ice-button-text);
+  border-bottom: 1.8px solid var(--ice-button-text);
   transform: rotate(-45deg) scale(0);
   transition: transform var(--ice-duration-fast) var(--ice-ease);
 }
 input[type="checkbox"]:checked { background: var(--ice-button); border-color: var(--ice-button); }
 input[type="checkbox"]:checked::after { transform: rotate(-45deg) scale(1); }
-:root[data-theme="obsidian-black"] input[type="checkbox"]::after { border-color: #000000; }
 input[type="checkbox"]:disabled { opacity: .45; }
 
 progress {
@@ -911,6 +924,13 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
 }
 .option-group-body .field-control { min-height: 30px; background: var(--ice-dialog-bg); }
 .option-group-body .field-control:focus { border-color: var(--ice-primary); }
+.toolbar-shortcuts-hint { margin: 0; padding: 10px 0 5px; font-size: var(--ice-small); }
+.toolbar-shortcuts-list { padding: 0 0 6px; }
+.toolbar-shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; border-top: 1px solid var(--ice-dialog-line); }
+.toolbar-shortcut-label { display: flex; align-items: center; gap: 9px; min-width: 0; color: var(--ice-text-primary); cursor: pointer; }
+.toolbar-shortcut-label input { accent-color: var(--ice-primary); }
+.toolbar-shortcut-actions { display: flex; gap: 2px; }
+.toolbar-shortcut-actions .button { min-width: 28px; min-height: 28px; padding: 4px; }
 .option-status { display: flex; justify-content: space-between; gap: 8px; font-size: var(--ice-small); }
 .option-status > span + span { color: var(--ice-text-secondary); font-family: var(--ice-mono); font-size: var(--ice-tiny); }
 .option-settings .modal-footer { flex-shrink: 0; padding: 11px 22px; background: var(--ice-dialog-bg); }
@@ -970,6 +990,15 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
 .routing-detail-heading h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .routing-detail-fields { padding: 10px 12px; border-top: 1px solid var(--ice-dialog-line); }
 .routing-detail-fields header p { margin-top: 3px; }
+.routing-condition-note {
+  padding: 8px 10px;
+  border-radius: var(--ice-radius-chip);
+  background: color-mix(in srgb, var(--ice-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ice-warning) 35%, transparent);
+  color: var(--ice-warning-text);
+  font-size: var(--ice-tiny);
+  line-height: 1.5;
+}
 .routing-advanced { border: 1px solid var(--ice-dialog-line); border-radius: var(--ice-radius-control); }
 .routing-advanced summary { padding: 8px; font-size: var(--ice-small); font-weight: 620; cursor: pointer; }
 .routing-advanced .field-grid { padding: 8px; border-top: 1px solid var(--ice-dialog-line); }
@@ -1039,12 +1068,15 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
   border: 1px solid var(--ice-dialog-line);
   flex-shrink: 0;
 }
-.app-lock-banner.is-full_tun {
+.app-lock-banner.is-full_tun,
+.app-lock-banner.is-standalone_transparent,
+.app-lock-banner.is-transparent_bypass {
   background: color-mix(in srgb, var(--ice-success) 10%, var(--ice-dialog-group));
   border-color: color-mix(in srgb, var(--ice-success) 32%, transparent);
 }
 .app-lock-banner.is-system_proxy_only,
-.app-lock-banner.is-manual_proxy_only {
+.app-lock-banner.is-manual_proxy_only,
+.app-lock-banner.is-needs_elevation {
   background: color-mix(in srgb, var(--ice-warning) 10%, var(--ice-dialog-group));
   border-color: color-mix(in srgb, var(--ice-warning) 35%, transparent);
 }
@@ -1055,9 +1087,12 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
   min-width: 0;
 }
 .app-lock-banner-main svg { flex-shrink: 0; }
-.app-lock-banner.is-full_tun .app-lock-banner-main svg { color: var(--ice-success); }
+.app-lock-banner.is-full_tun .app-lock-banner-main svg,
+.app-lock-banner.is-standalone_transparent .app-lock-banner-main svg,
+.app-lock-banner.is-transparent_bypass .app-lock-banner-main svg { color: var(--ice-success); }
 .app-lock-banner.is-system_proxy_only .app-lock-banner-main svg,
-.app-lock-banner.is-manual_proxy_only .app-lock-banner-main svg { color: var(--ice-warning-text); }
+.app-lock-banner.is-manual_proxy_only .app-lock-banner-main svg,
+.app-lock-banner.is-needs_elevation .app-lock-banner-main svg { color: var(--ice-warning-text); }
 .app-lock-banner-main strong { display: block; font-size: var(--ice-small); font-weight: 620; color: var(--ice-text-primary); }
 .app-lock-banner-main small { display: block; margin-top: 2px; font-size: var(--ice-tiny); color: var(--ice-text-secondary); }
 .app-lock-blocked { color: var(--ice-error-text); font-weight: 600; }
@@ -1252,13 +1287,38 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
 }
 .app-lock-action-switch button.is-proxy[aria-pressed="true"] {
   background: var(--ice-primary);
-  color: #fff;
+  color: var(--ice-button-text);
   font-weight: 600;
 }
 .app-lock-action-switch button.is-direct[aria-pressed="true"] {
   background: var(--ice-success);
   color: #fff;
   font-weight: 600;
+}
+.app-lock-action-switch button.is-block[aria-pressed="true"] {
+  background: var(--ice-error);
+  color: #fff;
+  font-weight: 600;
+}
+
+.app-lock-card-target,
+.app-lock-default-target {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.app-lock-card-target {
+  padding: 5px 8px 7px 43px;
+  border-top: 1px solid color-mix(in srgb, var(--ice-dialog-line) 65%, transparent);
+}
+.app-lock-target-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: var(--ice-tiny);
+  font-weight: 500;
+  color: var(--ice-text-secondary);
 }
 
 .app-lock-card-detail {
@@ -1324,7 +1384,14 @@ progress::-webkit-progress-value { background: var(--ice-primary); border-radius
 .app-lock-pick-btn.is-direct.is-active {
   background: color-mix(in srgb, var(--ice-success) 16%, transparent);
   border-color: var(--ice-success);
-  color: var(--ice-success);
+  color: var(--ice-success-text);
+  font-weight: 600;
+}
+.app-lock-pick-btn.is-block:hover,
+.app-lock-pick-btn.is-block.is-active {
+  background: color-mix(in srgb, var(--ice-error) 16%, transparent);
+  border-color: var(--ice-error);
+  color: var(--ice-error-text);
   font-weight: 600;
 }
 

@@ -3,7 +3,7 @@ pub(super) mod dns;
 pub(super) mod peers;
 use super::ip_stack as stack;
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -40,6 +40,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WireGuard {
     dns: Option<Arc<DnsResolver>>,
+    remote_dns_resolve: bool,
+    tunnel_dns: Vec<IpAddr>,
     private: StaticSecret,
     peers: Vec<Peer>,
     routes: Arc<Routes>,
@@ -67,6 +69,8 @@ impl WireGuard {
             keepalive_secs,
             amnezia,
             peers,
+            remote_dns_resolve,
+            dns: wg_dns,
             ..
         } = config
         else {
@@ -131,8 +135,14 @@ impl WireGuard {
                 "invalid WireGuard MTU {mtu}"
             )));
         }
+        let tunnel_dns: Vec<IpAddr> = wg_dns
+            .iter()
+            .filter_map(|entry| entry.trim().parse::<IpAddr>().ok())
+            .collect();
         Ok(Self {
             dns,
+            remote_dns_resolve: *remote_dns_resolve,
+            tunnel_dns,
             private,
             peers,
             routes: Arc::new(routes),
@@ -177,12 +187,15 @@ impl WireGuard {
         {
             return Ok(session.clone());
         }
-        let stack = Arc::new(Stack::new(
-            &self.addresses,
-            self.mtu,
-            self.dns.clone(),
-            Some(self.routes.clone()),
-        ));
+        let stack = Arc::new(
+            Stack::new(
+                &self.addresses,
+                self.mtu,
+                self.dns.clone(),
+                Some(self.routes.clone()),
+            )
+            .with_remote_dns(self.remote_dns_resolve, self.tunnel_dns.clone()),
+        );
         let stop = CancellationToken::new();
         let session = Arc::new(Session {
             stack: stack.clone(),

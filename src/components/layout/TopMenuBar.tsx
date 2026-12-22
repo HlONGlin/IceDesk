@@ -1,6 +1,7 @@
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
-import { Bell, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Lock, Moon, Palette, Power, RefreshCcw, Rows2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
-import { memo } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { Bell, Check, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Keyboard, Layers3, Lock, Moon, Network, Palette, PictureInPicture2, Power, RefreshCcw, Rows2, Route, Settings2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
+import { memo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { save } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -17,6 +18,9 @@ import WindowControls, { customTitleBar } from './WindowControls';
 const layoutNames: Record<LayoutMode, string> = { HORIZONTAL: 'horizontal', VERTICAL: 'vertical', LIST_ONLY: 'listOnly' };
 const layoutIcons: Record<LayoutMode, LucideIcon> = { HORIZONTAL: Columns2, VERTICAL: Rows2, LIST_ONLY: TableProperties };
 const divider = { label: '', divider: true };
+const navShortcutIds = ['reload', 'appLock', 'floatingBall', 'routing', 'dns', 'groups', 'options', 'hotkeys'] as const;
+type NavShortcutId = typeof navShortcutIds[number];
+const isNavShortcutId = (value: string): value is NavShortcutId => (navShortcutIds as readonly string[]).includes(value);
 
 export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
@@ -45,6 +49,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
     : 0;
   const settings = (): MenuAction[] => [
     { label: t('options'), run: open('options'), shortcut: 'Ctrl+,' }, { label: t('routing'), run: open('routing') },
+    { label: t('floatingBall'), run: run(() => invoke('floating_ball_toggle_visible')) },
     { label: t('appLockTitle'), run: open('appLock') },
     { label: t('dns'), run: open('dns') }, { label: t('template'), run: open('options', 'resources') }, { label: t('hotkeys'), run: open('hotkeys') }, divider,
     { label: t('restartAdmin'), disabled: data.platform !== 'windows' || data.isAdmin, run: run(() => desktop.restartElevated()) },
@@ -53,6 +58,17 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
     { label: t('regions'), children: ([['cn','china'],['ru','russia'],['ir','iran']] as const).map(([id, name]) => ({ label: t(name), run: run(async () => set.setSnapshot(await desktop.applyPreset(id))) })) },
     { label: t('backup'), run: open('backup') }, { label: t('openConfig'), run: run(desktop.openConfig) },
   ];
+  const navShortcuts = (data.desktopSettings.navShortcuts ?? ['reload']).filter(isNavShortcutId);
+  const shortcutButtons: Record<NavShortcutId, ReactNode> = {
+    reload: <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || missingExternalCore} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>,
+    appLock: <Button variant="ghost" className={'applock-nav-button' + (activeAppLockCount > 0 ? ' is-active' : '')} onClick={open('appLock')} title={t('appLockDesc')}><Lock size={14} />{t('appLockTitle')}{activeAppLockCount > 0 && <span className="nav-badge">{activeAppLockCount}</span>}</Button>,
+    floatingBall: <Button variant="ghost" onClick={run(() => invoke('floating_ball_toggle_visible'))} title={t('floatingBall')}><PictureInPicture2 size={14} />{t('floatingBall')}</Button>,
+    routing: <Button variant="ghost" onClick={open('routing')} title={t('routing')}><Route size={14} />{t('routing')}</Button>,
+    dns: <Button variant="ghost" onClick={open('dns')} title={t('dns')}><Network size={14} />{t('dns')}</Button>,
+    groups: <Button variant="ghost" onClick={open('groups')} title={t('manageGroups')}><Layers3 size={14} />{t('manageGroups')}</Button>,
+    options: <Button variant="ghost" onClick={open('options')} title={t('options')}><Settings2 size={14} />{t('options')}</Button>,
+    hotkeys: <Button variant="ghost" onClick={open('hotkeys')} title={t('hotkeys')}><Keyboard size={14} />{t('hotkeys')}</Button>,
+  };
   const help = () => [
     { label: t('checkUpdates'), run: open('about'), icon: <Bell size={14} /> },
     { label: t('diagnostics'), run: run(async () => { const path = await save({ defaultPath: 'icedesk-diagnostics.json' }); if (path) await desktop.diagnostics(path); }) },
@@ -68,8 +84,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
         <Menu label={t('settings')} actions={settings} />
         <Menu label={t('help')} actions={help} />
         <span className="nav-rule" aria-hidden="true" />
-        <Button variant="ghost" className={'applock-nav-button' + (activeAppLockCount > 0 ? ' is-active' : '')} onClick={open('appLock')} title={t('appLockDesc')}><Lock size={14} />{t('appLockTitle')}{activeAppLockCount > 0 && <span className="nav-badge">{activeAppLockCount}</span>}</Button>
-        <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || missingExternalCore} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>
+        {navShortcuts.map(id => <span key={id} className="nav-shortcut">{shortcutButtons[id]}</span>)}
       </nav>
       <div className="header-drag" data-tauri-drag-region />
       <div className="header-tools">
@@ -88,7 +103,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
             <ThemeCards value={data.appSettings.theme} onChange={theme => void attempt(() => changeAppearance({ theme }))} />
           </Dropdown.Content></Dropdown.Portal>
         </Dropdown.Root>
-        <Menu label={t('nightMode')} className="mode-menu compact-menu" arrow={false} icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={() => Object.entries(nightModes).map(([mode, label]) => ({ label: (mode === data.appSettings.nightMode ? '✓ ' : '') + t(label), run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
+        <Menu label={t('nightMode')} className="mode-menu compact-menu" arrow={false} icon={data.appSettings.nightMode === 'DISABLED' ? <Sun size={15} /> : <Moon size={15} />} actions={() => Object.entries(nightModes).map(([mode, label]) => ({ label: t(label), icon: mode === data.appSettings.nightMode ? <Check size={14} /> : <span className="menu-check-spacer" aria-hidden="true" />, run: run(() => changeAppearance({ nightMode: mode as NightMode })) }))} align="end" />
         <Button className="exit-button" variant="ghost" title={t('exit')} aria-label={t('exit')} onClick={run(desktop.exit)}><Power size={15} /></Button>
       </div>
       <WindowControls />
@@ -102,6 +117,8 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   && prev.data.desktopSettings.coreEngineMode === next.data.desktopSettings.coreEngineMode
   && prev.data.desktopSettings.appLocksEnabled === next.data.desktopSettings.appLocksEnabled
   && prev.data.desktopSettings.appLocks === next.data.desktopSettings.appLocks
+  && prev.data.desktopSettings.floatingBallEnabled === next.data.desktopSettings.floatingBallEnabled
+  && prev.data.desktopSettings.navShortcuts === next.data.desktopSettings.navShortcuts
   && prev.data.store.selectedId === next.data.store.selectedId
   && prev.data.store.subscriptions === next.data.store.subscriptions
   && prev.data.runtimeStatus === next.data.runtimeStatus

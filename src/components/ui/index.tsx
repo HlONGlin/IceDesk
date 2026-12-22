@@ -2,7 +2,7 @@ import * as Context from '@radix-ui/react-context-menu';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
 import * as Switch from '@radix-ui/react-switch';
-import { ChevronDown, ChevronRight, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Check, X } from 'lucide-react';
 import { useRef, type ButtonHTMLAttributes, type ComponentProps, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { themeIds, themeNames } from '../../lib/theme';
@@ -20,14 +20,14 @@ export function IceSwitch({ label, checked, onChange, disabled }: { label: strin
   return <Switch.Root className="switch" checked={checked} onCheckedChange={onChange} aria-label={label} disabled={disabled}><Switch.Thumb className="switch-thumb" /></Switch.Root>;
 }
 
-export interface MenuAction { label: string; run?: () => void; shortcut?: string; icon?: ReactNode; disabled?: boolean; children?: MenuAction[]; divider?: boolean }
+export interface MenuAction { label: string; run?: () => void; shortcut?: string; icon?: ReactNode; checked?: boolean; disabled?: boolean; children?: MenuAction[]; divider?: boolean }
 type MenuActions = MenuAction[] | (() => MenuAction[]);
 
 function DropdownItems({ actions }: { actions: MenuActions }) {
   const items = typeof actions === 'function' ? actions() : actions;
   return items.map((item, index) => item.divider ? <Dropdown.Separator className="menu-rule" key={index} /> : item.children ?
     <Dropdown.Sub key={index}><Dropdown.SubTrigger className="menu-item" disabled={item.disabled}>{item.icon}{item.label}<ChevronRight className="menu-arrow" size={14} /></Dropdown.SubTrigger><Dropdown.Portal><Dropdown.SubContent className="ice-menu"><DropdownItems actions={item.children} /></Dropdown.SubContent></Dropdown.Portal></Dropdown.Sub> :
-    <Dropdown.Item key={index} className="menu-item" onSelect={item.run} disabled={item.disabled}>{item.icon}{item.label}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Dropdown.Item>);
+    <Dropdown.Item key={index} className="menu-item" onSelect={item.run} disabled={item.disabled}>{item.icon}{item.label}{item.checked && <Check className="menu-check" size={14} />}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Dropdown.Item>);
 }
 
 export function Menu({ label, icon, actions, align = 'start', className = '', contentClassName = '', arrow = true }: { label: string; icon?: ReactNode; actions: MenuActions; align?: 'start' | 'end' | 'center'; className?: string; contentClassName?: string; arrow?: boolean }) {
@@ -38,7 +38,7 @@ function ContextItems({ actions }: { actions: MenuActions }) {
   const items = typeof actions === 'function' ? actions() : actions;
   return items.map((item, index) => item.divider ? <Context.Separator key={index} className="menu-rule" /> : item.children ?
     <Context.Sub key={index}><Context.SubTrigger disabled={item.disabled} className="menu-item">{item.icon}{item.label}<ChevronRight className="menu-arrow" size={14} /></Context.SubTrigger><Context.Portal><Context.SubContent className="ice-menu"><ContextItems actions={item.children} /></Context.SubContent></Context.Portal></Context.Sub> :
-    <Context.Item key={index} onSelect={item.run} disabled={item.disabled} className="menu-item">{item.icon}{item.label}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Context.Item>);
+    <Context.Item key={index} onSelect={item.run} disabled={item.disabled} className="menu-item">{item.icon}{item.label}{item.checked && <Check className="menu-check" size={14} />}{item.shortcut && <kbd>{item.shortcut}</kbd>}</Context.Item>);
 }
 
 export function ContextMenu({ children, actions, onOpen }: { children: ReactNode; actions: MenuActions; onOpen?: () => void }) {

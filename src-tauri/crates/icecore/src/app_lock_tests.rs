@@ -600,3 +600,72 @@ async fn same_name_proxy_change_invalidates_only_dependent_locks() {
     drop(kept);
     engine.stop().await;
 }
+
+#[tokio::test]
+async fn block_action_rejects_and_invalidates_and_app_lock_only_tun_bypasses_unmatched() {
+    let mut cfg = config();
+    cfg.mode = RoutingMode::Global;
+    cfg.tun = Some(TunConfig {
+        enabled: true,
+        app_lock_only: true,
+        ..Default::default()
+    });
+    cfg.app_lock = Some(AppLockConfig {
+        enabled: true,
+        rules: vec![AppLockRule {
+            id: "block-app".into(),
+            enabled: true,
+            matcher: ProcessPath("c:/app/blocked.exe".into()),
+            action: crate::AppLockAction::Block,
+            include_children: false,
+        }],
+        close_connections: true,
+        strict_unknown_process: false,
+    });
+    let compiled = AppLockPolicy::compile(cfg.app_lock.clone()).unwrap();
+    let stats = crate::app_lock::Stats::default();
+    let matched = compiled.select(Some(&identity("c:/app/blocked.exe")));
+    let decision = compiled.decide(false, matched, &stats).unwrap();
+    assert_eq!(decision.target, "REJECT");
+    assert_eq!(decision.rule, "APP-LOCK-BLOCKED");
+    assert_eq!(decision.payload, "block-app");
+    assert_eq!(stats.blocked.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let (device, _peer) = crate::tun::InMemoryTunDevice::pair(1500);
+    let engine = IceCoreEngine::start_with_resolver_and_tun_device(
+        cfg.clone(),
+        Arc::new(crate::inbound::tests::MockResolver),
+        Some(Box::new(device)),
+    )
+    .await
+    .unwrap();
+    let meta = session("unmatched", Network::Tcp);
+    // Unmatched TUN traffic bypasses Global mode and goes DIRECT under app_lock_only=true.
+    let (_, (tun_decision, _, _)) = engine.runtime.route_async(meta.clone(), None, true).await;
+    assert_eq!(tun_decision.target, "DIRECT");
+    assert_eq!(tun_decision.rule, "APP-LOCK-BYPASS");
+    // Unmatched explicit proxy traffic still follows Global mode (PROXY).
+    let (_, (proxy_decision, _, _)) = engine.runtime.route_async(meta, None, false).await;
+    assert_eq!(proxy_decision.target, "PROXY");
+
+    // Existing connection of an app transitions to cancelled when a Block rule targets it.
+    let active = engine.telemetry().register_routed(
+        &session("existing", Network::Tcp),
+        RouteDecision {
+            target: "DIRECT".into(),
+            rule: "APP-LOCK-BYPASS".into(),
+            payload: String::new(),
+        },
+        Context {
+            identity: Some(identity("c:/app/blocked.exe")),
+            lock_id: None,
+            generation: engine.telemetry().policy_generation(),
+            ..Default::default()
+        },
+    );
+    let update = engine.update_app_locks(cfg.app_lock.clone()).await.unwrap();
+    assert!(active.cancellation().is_cancelled());
+    assert!(update.closed.cancelled >= 1);
+    drop(active);
+    engine.stop().await;
+}

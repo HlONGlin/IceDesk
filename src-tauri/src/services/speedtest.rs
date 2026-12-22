@@ -519,6 +519,30 @@ fn failed_probe(report: &Report<'_>, kind: Kind, id: &str) {
 
 const NATIVE_PROBE_OUTBOUND: &str = "probe";
 
+fn expand_native_chain<'a>(
+    snapshot: &'a Snapshot,
+    node: &'a ServerProfile,
+    visiting: &mut HashSet<&'a str>,
+    hops: &mut Vec<&'a ServerProfile>,
+) -> Option<()> {
+    if !visiting.insert(node.id.as_str()) {
+        return None;
+    }
+    if let Some(comp) = &node.composition {
+        if comp.kind != crate::models::ProxyCompositionKind::Chain || comp.server_ids.is_empty() {
+            return None;
+        }
+        for id in &comp.server_ids {
+            let member = snapshot.store.servers.iter().find(|entry| entry.id == *id)?;
+            expand_native_chain(snapshot, member, visiting, hops)?;
+        }
+    } else {
+        hops.push(node);
+    }
+    visiting.remove(node.id.as_str());
+    Some(())
+}
+
 fn native_outbounds(snapshot: &Snapshot, node: &ServerProfile) -> Option<Vec<OutboundConfig>> {
     let hops = snapshot
         .store
@@ -547,20 +571,28 @@ fn native_outbounds(snapshot: &Snapshot, node: &ServerProfile) -> Option<Vec<Out
     let (front, landing) = hops.unwrap_or_default();
     let front = front.filter(|id| *id != node.id);
     let landing = landing.filter(|id| *id != node.id && Some(*id) != front);
-    let mut outbounds = Vec::with_capacity(3);
-    let mut dialer = None;
-    for (index, id) in front
+    let mut chain_profiles = Vec::with_capacity(4);
+    let mut visiting = HashSet::new();
+    for id in front
         .into_iter()
         .chain(std::iter::once(node.id.as_str()))
         .chain(landing)
-        .enumerate()
     {
         let profile = if id == node.id {
             node
         } else {
             snapshot.store.servers.iter().find(|entry| entry.id == id)?
         };
-        let name = if landing.unwrap_or(&node.id) == id {
+        expand_native_chain(snapshot, profile, &mut visiting, &mut chain_profiles)?;
+    }
+    if chain_profiles.is_empty() {
+        return None;
+    }
+    let last = chain_profiles.len() - 1;
+    let mut outbounds = Vec::with_capacity(chain_profiles.len());
+    let mut dialer = None;
+    for (index, profile) in chain_profiles.into_iter().enumerate() {
+        let name = if index == last {
             NATIVE_PROBE_OUTBOUND.to_owned()
         } else {
             format!("probe-{index}")

@@ -1,5 +1,6 @@
 pub mod app_lock;
 pub mod core;
+pub mod floating_ball;
 pub mod import_export;
 pub mod monitor;
 pub mod routing;

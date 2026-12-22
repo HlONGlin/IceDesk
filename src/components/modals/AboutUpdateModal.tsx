@@ -12,6 +12,16 @@ import { FormModal } from './fields';
 const geoNames = ['geoip.dat', 'geosite.dat', 'country.mmdb'];
 export const projectPage = 'https://github.com/HlONGlin/IceDesk';
 
+export function safeReleasePage(value?: string) {
+  const fallback = projectPage + '/releases';
+  try {
+    const url = new URL(value ?? '');
+    if (url.origin === 'https://github.com' && !url.username && !url.password &&
+        url.pathname.toLowerCase().startsWith('/hlonglin/icedesk/releases/')) return url.href;
+  } catch { /* Missing or malformed release metadata. */ }
+  return fallback;
+}
+
 const FLOW_STEPS = [
   { id: 'check', labelKey: 'updateStepCheck', icon: Search },
   { id: 'download', labelKey: 'updateStepDownload', icon: Download },
@@ -263,7 +273,7 @@ export default function AboutUpdateModal({ data, onClose }: { data: Bootstrap; o
                   {busy === 'app' ? t('working') : t('updateAppNow')}
                 </Button>
               )}
-              <Button variant="ghost" onClick={() => void attempt(() => openUrl(release.releasePage || (projectPage + '/releases')))}>
+              <Button variant="ghost" onClick={() => void attempt(() => openUrl(safeReleasePage(release.releasePage)))}>
                 <ExternalLink size={14} />
                 {t('releasePage')}
               </Button>

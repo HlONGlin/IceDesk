@@ -79,12 +79,32 @@ impl Entry {
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TrayNode {
+    pub(super) id: String,
+    name: String,
+    protocol: String,
+    latency_ms: Option<i32>,
+    group_id: String,
+    selected: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TrayMenu {
     groups: Vec<Vec<Entry>>,
+    pub(super) nodes: Vec<TrayNode>,
+    pub(super) core_ready: bool,
     language: Language,
     theme: crate::models::Theme,
     night_mode: crate::models::NightMode,
     text_size: crate::models::TextSize,
+    running: bool,
+    engine_name: String,
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+    is_admin: bool,
+    active_node_name: Option<String>,
+    active_latency_ms: Option<i32>,
 }
 
 fn labels(language: Language) -> &'static HashMap<String, String> {
@@ -130,6 +150,39 @@ fn route_label<'a>(route: &'a RoutingProfile, dictionary: &'a HashMap<String, St
 
 fn group_of(node: &ServerProfile) -> Option<&str> {
     node.subscription_id.as_deref().or(node.group_id.as_deref())
+}
+
+fn node_protocol_label(node: &ServerProfile) -> &'static str {
+    if node.custom_raw_yaml.is_some() {
+        return "YAML";
+    }
+    if let Some(comp) = &node.composition {
+        return match comp.kind {
+            crate::models::ProxyCompositionKind::Chain => "CHAIN",
+            crate::models::ProxyCompositionKind::Balance => "BALANCE",
+        };
+    }
+    use crate::models::Protocol;
+    match node.protocol {
+        Protocol::Vmess => "VMESS",
+        Protocol::Vless => "VLESS",
+        Protocol::Trojan => "TROJAN",
+        Protocol::Shadowsocks => "SS",
+        Protocol::Shadowsocksr => "SSR",
+        Protocol::Hysteria => "HY",
+        Protocol::Hysteria2 => "HY2",
+        Protocol::Tuic => "TUIC",
+        Protocol::Anytls => "ANYTLS",
+        Protocol::Wireguard => "WG",
+        Protocol::Socks => "SOCKS",
+        Protocol::Http => "HTTP",
+        Protocol::Mieru => "MIERU",
+        Protocol::Sudoku => "SUDOKU",
+        Protocol::Shadowtls => "STLS",
+        Protocol::Snell => "SNELL",
+        Protocol::Ssh => "SSH",
+        Protocol::Masque => "MASQUE",
+    }
 }
 
 fn profile_groups(store: &ServerStore) -> impl Iterator<Item = (&str, &str)> {
@@ -436,6 +489,7 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
             Entry::item("terminal:bash", "Bash", true),
         ]),
         item("settings", "settings", true).children(vec![
+            item("floating-ball", "floatingBall", true).check(desk.floating_ball_enabled),
             item("pin", "alwaysOnTop", true).check(desk.always_on_top),
             item("autostart", "startOnBoot", cfg!(windows)).check(desk.start_on_boot),
             item(
@@ -446,6 +500,42 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
             item("stop", "stopCore", status.running),
         ]),
     ];
+    let engine_name = if status
+        .core_version
+        .as_deref()
+        .is_some_and(|v| v.starts_with("IceCore"))
+        || desk.core_engine_mode == crate::models::CoreEngineMode::Native
+    {
+        "IceCore"
+    } else {
+        "Mihomo"
+    }
+    .to_owned();
+    let system_proxy_enabled = matches!(
+        status.system_proxy_mode,
+        SystemProxyMode::Auto | SystemProxyMode::Pac
+    );
+    let active_node = store
+        .servers
+        .iter()
+        .find(|node| Some(&node.id) == selected);
+    let active_latency_ms = active_node.and_then(|node| node.latency_ms);
+    let active_node_name = status
+        .active_server_name
+        .clone()
+        .or_else(|| active_node.map(|node| node.name.clone()));
+    let nodes: Vec<TrayNode> = store
+        .servers
+        .iter()
+        .map(|node| TrayNode {
+            id: format!("node:{}", node.id),
+            name: node.name.clone(),
+            protocol: node_protocol_label(node).to_owned(),
+            latency_ms: node.latency_ms,
+            group_id: group_of(node).map_or_else(|| "group:".to_owned(), |gid| format!("group:{gid}")),
+            selected: Some(&node.id) == selected,
+        })
+        .collect();
     TrayMenu {
         groups: vec![
             proxy,
@@ -454,10 +544,19 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
             tools,
             vec![item("exit", "exit", true)],
         ],
+        nodes,
+        core_ready: status.core_ready,
         language,
         theme,
         night_mode,
         text_size,
+        running: status.running,
+        engine_name,
+        system_proxy_enabled,
+        tun_enabled: status.running && status.tun_enabled,
+        is_admin: false,
+        active_node_name,
+        active_latency_ms,
     }
 }
 
@@ -511,7 +610,8 @@ fn native_menu(app: &AppHandle, content: &TrayMenu) -> tauri::Result<Menu<tauri:
 
 pub fn install(app: &AppHandle, snapshot: &Snapshot) -> tauri::Result<()> {
     let status = RuntimeStatus::default();
-    let content = menu_content(snapshot, &status);
+    let mut content = menu_content(snapshot, &status);
+    content.is_admin = app.state::<AppState>().platform.is_elevated();
     #[cfg(windows)]
     popup::install(app, content)?;
     let builder = TrayIconBuilder::with_id(TRAY)
@@ -559,7 +659,10 @@ pub fn install(app: &AppHandle, snapshot: &Snapshot) -> tauri::Result<()> {
 pub fn schedule_refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {
     static LAST_ICON: std::sync::Mutex<Option<TrayIconKind>> = std::sync::Mutex::new(None);
     let always_on_top = snapshot.desktop_settings.always_on_top;
-    let content = menu_content(snapshot, status);
+    let mut content = menu_content(snapshot, status);
+    content.is_admin = app
+        .try_state::<AppState>()
+        .is_some_and(|state| state.platform.is_elevated());
     let next_kind = icon_kind(status);
     let icon_changed = LAST_ICON
         .lock()
@@ -620,7 +723,24 @@ fn dispatch(app: &AppHandle, id: String) {
 async fn action(app: &AppHandle, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     if let Some(node) = id.strip_prefix("node:") {
+        let target_group = state
+            .database
+            .base_snapshot()
+            .ok()
+            .and_then(|snapshot| {
+                let current_group = snapshot.store.selected_group_id.clone();
+                let node_group = snapshot
+                    .store
+                    .servers
+                    .iter()
+                    .find(|entry| entry.id == node)
+                    .and_then(|entry| group_of(entry).map(str::to_owned));
+                (current_group.is_some() && current_group != node_group).then_some(node_group)
+            });
         state.activate(app, node).await?;
+        if let Some(next_group) = target_group {
+            state.select_group(app, next_group.as_deref()).await?;
+        }
     } else if let Some(route) = id.strip_prefix("route:") {
         routing::set_route(app, &state, route).await?;
     } else if let Some(group) = id.strip_prefix("group:") {
@@ -644,11 +764,50 @@ async fn action(app: &AppHandle, id: &str) -> Result<()> {
 
 async fn handle_action(app: &AppHandle, state: State<'_, AppState>, id: &str) -> Result<()> {
     match id {
+        "open-main" => {
+            show_window(app);
+        }
+        "proxy-toggle" => {
+            let mode = state.database.desktop_settings()?.system_proxy_mode;
+            let next = if matches!(mode, SystemProxyMode::Auto | SystemProxyMode::Pac) {
+                SystemProxyMode::Clear
+            } else {
+                SystemProxyMode::Auto
+            };
+            core::set_proxy(app, &state, next).await?;
+        }
+        "tun-toggle" => {
+            let enabled = state.database.desktop_settings()?.tun_enabled;
+            let next = !enabled;
+            match state.set_tun(app, next).await {
+                Ok(_) => {}
+                Err(Error::TunNeedsElevation) if next => {
+                    match crate::commands::system::restart_as_admin(app.clone(), state, true).await
+                    {
+                        Ok(()) | Err(Error::Cancelled) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
         "reload" => {
             state.reload(app).await?;
         }
         "stop" => {
             state.stop(app).await?;
+        }
+        "floating-ball" => {
+            let next = state
+                .save(app, false, |snapshot| {
+                    let desktop = &mut snapshot.desktop_settings;
+                    desktop.floating_ball_enabled = !desktop.floating_ball_enabled;
+                    Ok(())
+                })
+                .await?
+                .desktop_settings
+                .floating_ball_enabled;
+            super::floating_ball::sync_from_settings(app, next);
         }
         "pin" => {
             state

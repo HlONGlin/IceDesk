@@ -137,7 +137,7 @@ export interface ServerStore {
 
 export type RouteAction = "PROXY" | "DIRECT" | "BLOCK";
 export type RoutingMode = "RULE" | "GLOBAL" | "DIRECT";
-export type AppLockAction = "PROXY" | "DIRECT";
+export type AppLockAction = "PROXY" | "DIRECT" | "BLOCK";
 export type AppLockMatchKind = "PROCESS_PATH" | "PROCESS_DIR" | "PROCESS_NAME";
 
 export interface AppLockRule {
@@ -305,4 +305,6 @@ export interface DesktopSettings {
   appLockCloseConnections?: boolean;
   appLockStrictUnknown?: boolean;
   appLocks?: AppLockRule[];
+  floatingBallEnabled?: boolean;
+  navShortcuts?: string[];
 }

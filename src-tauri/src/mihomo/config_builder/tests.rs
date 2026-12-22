@@ -548,3 +548,42 @@ fn blocklist_profile_under_global_mode_override_routes_to_proxy() {
         .collect();
     assert_eq!(rules, vec!["PROCESS-NAME,localapp.exe,DIRECT", "MATCH,PROXY"]);
 }
+
+#[test]
+fn app_lock_block_action_compiles_to_reject_and_passes_proxy_validation() {
+    let mut snapshot = snapshot();
+    snapshot.desktop_settings.app_locks_enabled = true;
+    snapshot.desktop_settings.app_locks = vec![
+        AppLockRule {
+            id: "lock-block".into(),
+            name: "Telemetry".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessName,
+            target: "telemetry.exe".into(),
+            process_name: "telemetry.exe".into(),
+            action: AppLockAction::Block,
+            outbound_target_id: None,
+            include_children: false,
+        },
+        AppLockRule {
+            id: "lock-proxy".into(),
+            name: "Chrome".into(),
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessName,
+            target: "chrome.exe".into(),
+            process_name: "chrome.exe".into(),
+            action: AppLockAction::Proxy,
+            outbound_target_id: None,
+            include_children: false,
+        },
+    ];
+    let cfg = build(&snapshot, 22022, "secret").unwrap();
+    let rules: Vec<&str> = cfg["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(rules[0], "PROCESS-NAME,telemetry.exe,REJECT");
+    assert_eq!(rules[1], "PROCESS-NAME,chrome.exe,PROXY");
+}

@@ -22,6 +22,7 @@ export default function SubscriptionSettingsModal({ data, id, onClose }: { data:
   const { t } = useTranslation();
   const groups = groupsInOrder(data.store);
   const group = groups.find(item => item.id === id);
+  const [showUrl, setShowUrl] = useState(false);
   const [draft, setDraft] = useState<LocalGroup | Subscription | undefined>(group);
   const [subscriptionDraft, setSubscriptionDraft] = useState<Subscription>();
   const beginEdit = (value: LocalGroup | Subscription | undefined) => {
@@ -90,7 +91,8 @@ export default function SubscriptionSettingsModal({ data, id, onClose }: { data:
         {converting && <p className="muted full">{t(subscription ? 'convertToSubscriptionHint' : 'convertToLocalHint')}</p>}
         <SelectField label={t('sort')} value={draft.sort} onChange={sort => edit({ sort })} options={sortChoices.map(([key, label]) => [key, t(label)])} />
         {subscription && <>
-          <TextField label={t('subscriptionUrl')} value={subscription.url} onChange={url => edit({ url })} wide />
+          <ToggleField label={t('showSubscriptionUrl')} checked={showUrl} onChange={setShowUrl} />
+          <TextField type={showUrl ? 'text' : 'password'} label={t('subscriptionUrl')} value={subscription.url} onChange={url => edit({ url })} wide />
           {subscription.url && !validUrl && <p className="form-error full">{t('invalidSubscriptionUrl')}</p>}
           <ToggleField label={t('enabled')} checked={subscription.enabled ?? true} onChange={enabled => edit({ enabled })} />
           <NumberField label={t('intervalHours')} value={subscription.updateIntervalHours} min={0} max={720} onChange={updateIntervalHours => edit({ updateIntervalHours })} />

@@ -29,8 +29,14 @@ pub struct SaveAppLocksResult {
 #[serde(rename_all = "camelCase")]
 pub struct AppLockStatus {
     pub running: bool,
+    pub proxy_running: bool,
     pub engine: String,
     pub tun_enabled: bool,
+    pub app_lock_active: bool,
+    pub app_lock_intercept_active: bool,
+    pub app_lock_standalone: bool,
+    pub is_admin: bool,
+    pub wintun_ready: bool,
     pub system_proxy_mode: SystemProxyMode,
     pub coverage: String,
     pub supports_strict_unknown: bool,
@@ -79,28 +85,39 @@ pub async fn get_app_lock_status(state: State<'_, AppState>) -> Result<AppLockSt
     let desktop = state.database.desktop_settings()?;
     let runtime = state.core.status(desktop.core_path.as_deref()).await;
     let is_native = state.core.is_native_active();
+    let is_admin = state.platform.is_elevated();
+    let wintun_ready = state.wintun_ready();
     let diagnostics = if is_native {
         state.core.native_app_lock_diagnostics().await
     } else {
         None
     };
-    let tun_live = diagnostics
-        .as_ref()
-        .map(|d| d.tun_running)
-        .unwrap_or(runtime.running && runtime.tun_enabled);
-    let coverage = if !runtime.running {
+    let has_locks = config_builder::has_active_app_locks(&desktop);
+    let intercept_live = runtime.app_lock_intercept_active;
+    let engine_running = runtime.running || runtime.app_lock_standalone;
+    let coverage = if !has_locks {
         "stopped"
-    } else if tun_live {
+    } else if runtime.app_lock_standalone && intercept_live {
+        "standalone_transparent"
+    } else if runtime.running && runtime.tun_enabled {
         "full_tun"
-    } else if matches!(
-        runtime.system_proxy_mode,
-        SystemProxyMode::Auto | SystemProxyMode::Pac
-    ) {
+    } else if runtime.running && intercept_live {
+        "transparent_bypass"
+    } else if runtime.running
+        && matches!(
+            runtime.system_proxy_mode,
+            SystemProxyMode::Auto | SystemProxyMode::Pac
+        )
+    {
         "system_proxy_only"
-    } else {
+    } else if runtime.running {
         "manual_proxy_only"
+    } else if !is_admin && desktop.core_engine_mode != crate::models::CoreEngineMode::Mihomo {
+        "needs_elevation"
+    } else {
+        "stopped"
     };
-    let engine = if !runtime.running {
+    let engine = if !engine_running {
         match desktop.core_engine_mode {
             crate::models::CoreEngineMode::Mihomo => "Mihomo",
             _ => "IceCore",
@@ -112,9 +129,15 @@ pub async fn get_app_lock_status(state: State<'_, AppState>) -> Result<AppLockSt
     };
     let supports_native_features = engine == "IceCore";
     Ok(AppLockStatus {
-        running: runtime.running,
+        running: engine_running,
+        proxy_running: runtime.running,
         engine: engine.into(),
-        tun_enabled: tun_live,
+        tun_enabled: runtime.running && runtime.tun_enabled,
+        app_lock_active: runtime.app_lock_active,
+        app_lock_intercept_active: intercept_live,
+        app_lock_standalone: runtime.app_lock_standalone,
+        is_admin,
+        wintun_ready,
         system_proxy_mode: runtime.system_proxy_mode,
         coverage: coverage.into(),
         supports_strict_unknown: supports_native_features,
@@ -186,7 +209,7 @@ fn normalize_app_lock_rule(mut rule: AppLockRule) -> Result<AppLockRule> {
     } else {
         rule.name = rule.name.trim().to_owned();
     }
-    if rule.action == AppLockAction::Direct {
+    if matches!(rule.action, AppLockAction::Direct | AppLockAction::Block) {
         rule.outbound_target_id = None;
     } else {
         rule.outbound_target_id = rule
@@ -238,7 +261,7 @@ pub(crate) fn validate_and_normalize_app_locks(rules: Vec<AppLockRule>) -> Resul
 /// backup never breaks core compilation — Proxy-Only rules safely fall back to the active `PROXY`.
 pub(crate) fn sanitize_app_lock_outbound_targets(snapshot: &mut Snapshot) {
     for rule in &mut snapshot.desktop_settings.app_locks {
-        if rule.action == AppLockAction::Direct {
+        if matches!(rule.action, AppLockAction::Direct | AppLockAction::Block) {
             rule.outbound_target_id = None;
             continue;
         }
@@ -282,22 +305,50 @@ pub async fn save_app_locks(
     config_builder::check_settings(&proposal.app_settings, &proposal.desktop_settings)?;
     if proposal.store.selected_id.is_some() {
         let _ = config_builder::build(&proposal, 0, "")?;
+    } else {
+        // Standalone mode without a global active server: verify every explicit node/group target exists.
+        for rule in &proposal.desktop_settings.app_locks {
+            if !rule.enabled || rule.action != AppLockAction::Proxy {
+                continue;
+            }
+            if let Some(target) = rule.outbound_target_id.as_deref() {
+                let valid = match target.split_once(':') {
+                    Some(("node", id)) => proposal.store.servers.iter().any(|n| n.id == id),
+                    Some(("group", id)) => {
+                        proposal.store.local_groups.iter().any(|g| g.id == id)
+                            || proposal.store.subscriptions.iter().any(|s| s.id == id)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Error::NotFound);
+                }
+            }
+        }
     }
 
     let before_status = state
         .core
         .status(before.desktop_settings.core_path.as_deref())
         .await;
+    let can_transparent = state.can_transparent_app_lock();
+    let has_next_locks = config_builder::has_active_app_locks(&proposal.desktop_settings);
 
     let mut hot_updated = false;
     let mut policy_generation = None;
     let mut closed_connections = 0usize;
     let mut remaining_connections = 0usize;
     let mut runtime_reloaded = false;
+    let mut standalone_changed = false;
 
     if before_status.running && proposal.store.selected_id.is_some() {
-        // Fast path: hot-update IceCore policy in-place without restarting Wintun.
-        if let Some(update) = state.core.apply_native_app_locks(&proposal).await? {
+        // Fast path: hot-update IceCore policy in-place when transparent Wintun state and
+        // outbounds don't need to change.
+        if let Some(update) = state
+            .core
+            .apply_native_app_locks(&proposal, can_transparent)
+            .await?
+        {
             hot_updated = true;
             policy_generation = Some(update.policy_generation);
             closed_connections = update.closed.cancelled;
@@ -305,6 +356,41 @@ pub async fn save_app_locks(
         } else {
             state.reload_for_app_locks(&proposal).await?;
             runtime_reloaded = true;
+        }
+    } else if !before_status.running {
+        // Global proxy is OFF: operate in decoupled Proxifier standalone mode whenever active
+        // rules exist and transparent Wintun interception is available.
+        let want_standalone = has_next_locks
+            && can_transparent
+            && proposal.desktop_settings.core_engine_mode != crate::models::CoreEngineMode::Mihomo;
+        if want_standalone {
+            if before_status.app_lock_standalone {
+                if let Some(update) = state
+                    .core
+                    .apply_native_app_locks(&proposal, true)
+                    .await?
+                {
+                    hot_updated = true;
+                    policy_generation = Some(update.policy_generation);
+                    closed_connections = update.closed.cancelled;
+                    remaining_connections = update.closed.remaining;
+                } else {
+                    state
+                        .core
+                        .start_app_lock_standalone(&proposal, &tokio_util::sync::CancellationToken::new())
+                        .await?;
+                    standalone_changed = true;
+                }
+            } else {
+                state
+                    .core
+                    .start_app_lock_standalone(&proposal, &tokio_util::sync::CancellationToken::new())
+                    .await?;
+                standalone_changed = true;
+            }
+        } else if before_status.app_lock_standalone {
+            state.stop_inner().await?;
+            standalone_changed = true;
         }
     }
 
@@ -316,7 +402,11 @@ pub async fn save_app_locks(
         Err(error) => {
             if before_status.running {
                 let rollback_ok = if hot_updated {
-                    match state.core.apply_native_app_locks(&before).await {
+                    match state
+                        .core
+                        .apply_native_app_locks(&before, can_transparent)
+                        .await
+                    {
                         Ok(Some(_)) => true,
                         Ok(None) | Err(_) => state.reload_for_app_locks(&before).await.is_ok(),
                     }
@@ -326,9 +416,19 @@ pub async fn save_app_locks(
                     true
                 };
                 if !rollback_ok {
-                    state
+                    state.core.log(
+                        "error",
+                        "Failed to restore previous app lock state after DB error".into(),
+                    );
+                    let _ = state.stop_inner().await;
+                }
+            } else if standalone_changed || hot_updated {
+                if before_status.app_lock_standalone {
+                    let _ = state
                         .core
-                        .log("error", "Failed to restore previous app lock state after DB error".into());
+                        .start_app_lock_standalone(&before, &tokio_util::sync::CancellationToken::new())
+                        .await;
+                } else {
                     let _ = state.stop_inner().await;
                 }
             }

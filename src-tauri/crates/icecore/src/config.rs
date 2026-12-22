@@ -488,6 +488,10 @@ pub enum OutboundConfig {
         amnezia: Option<AmneziaWgConfig>,
         #[serde(default)]
         peers: Vec<WireGuardPeer>,
+        #[serde(default)]
+        remote_dns_resolve: bool,
+        #[serde(default)]
+        dns: Vec<String>,
         dialer_proxy: Option<String>,
     },
     ShadowsocksR {
@@ -724,6 +728,12 @@ pub struct TunConfig {
     pub dns_hijack: bool,
     #[serde(default)]
     pub override_destination: bool,
+    /// When `true`, TUN packets that do not match an App Lock rule are sent `DIRECT` instead of
+    /// entering the global router. Local explicit proxy inbounds (`SOCKS5`/`HTTP`/`Mixed`) still
+    /// follow the global router as usual, decoupling App Lock transparent interception from global
+    /// TUN mode.
+    #[serde(default)]
+    pub app_lock_only: bool,
 }
 
 impl Default for TunConfig {
@@ -740,6 +750,7 @@ impl Default for TunConfig {
             auto_route: false,
             dns_hijack: false,
             override_destination: false,
+            app_lock_only: false,
         }
     }
 }
@@ -800,4 +811,5 @@ pub enum AppMatcher {
 pub enum AppLockAction {
     ProxyOnly { outbound: String },
     DirectOnly,
+    Block,
 }

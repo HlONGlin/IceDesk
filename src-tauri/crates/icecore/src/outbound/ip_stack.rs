@@ -50,6 +50,10 @@ pub(super) struct Stack {
     dns: Option<Arc<DnsResolver>>,
     #[cfg(feature = "proto-wireguard")]
     routes: Option<Arc<Routes>>,
+    #[cfg(feature = "proto-wireguard")]
+    remote_dns_resolve: bool,
+    #[cfg(feature = "proto-wireguard")]
+    tunnel_dns: Vec<IpAddr>,
     pub(super) changed: Notify,
 }
 
@@ -105,8 +109,42 @@ impl Stack {
             dns,
             #[cfg(feature = "proto-wireguard")]
             routes,
+            #[cfg(feature = "proto-wireguard")]
+            remote_dns_resolve: false,
+            #[cfg(feature = "proto-wireguard")]
+            tunnel_dns: Vec::new(),
             changed: Notify::new(),
         }
+    }
+
+    #[cfg(feature = "proto-wireguard")]
+    pub(super) fn with_remote_dns(
+        mut self,
+        remote_dns_resolve: bool,
+        tunnel_dns: Vec<IpAddr>,
+    ) -> Self {
+        self.remote_dns_resolve = remote_dns_resolve;
+        self.tunnel_dns = tunnel_dns;
+        self
+    }
+
+    #[cfg(feature = "proto-wireguard")]
+    async fn resolve_in_tunnel(
+        &self,
+        session: &Arc<Session>,
+        host: &str,
+        port: u16,
+    ) -> Result<Option<SocketAddr>> {
+        let (v4, v6) = {
+            let inner = self.inner.lock().unwrap();
+            let addresses = inner.interface.ip_addrs();
+            (
+                addresses.iter().any(|cidr| matches!(cidr, IpCidr::Ipv4(_))),
+                addresses.iter().any(|cidr| matches!(cidr, IpCidr::Ipv6(_))),
+            )
+        };
+        let addresses = dns::resolve(session, host, v4, v6, &self.tunnel_dns).await?;
+        Ok(self.usable_dns(addresses.into_iter().map(|ip| (ip, port).into())))
     }
 
     pub(super) async fn resolve_target(
@@ -122,6 +160,12 @@ impl Stack {
             }
             TargetAddr::Domain(host, port) => (host, *port),
         };
+        #[cfg(feature = "proto-wireguard")]
+        if self.remote_dns_resolve && self.routes.is_some() {
+            if let Ok(Some(address)) = self.resolve_in_tunnel(session, host, port).await {
+                return Ok(address);
+            }
+        }
         if let Some(dns) = &self.dns {
             if let Ok(Ok(ips)) = tokio::time::timeout(RESOLVER_TIMEOUT, dns.resolve_ip(host)).await
             {
@@ -139,19 +183,8 @@ impl Stack {
         }
 
         #[cfg(feature = "proto-wireguard")]
-        if self.routes.is_some() {
-            let (v4, v6) = {
-                let inner = self.inner.lock().unwrap();
-                let addresses = inner.interface.ip_addrs();
-                (
-                    addresses.iter().any(|cidr| matches!(cidr, IpCidr::Ipv4(_))),
-                    addresses.iter().any(|cidr| matches!(cidr, IpCidr::Ipv6(_))),
-                )
-            };
-            let addresses = dns::resolve(session, host, v4, v6).await?;
-            if let Some(address) =
-                self.usable_dns(addresses.into_iter().map(|ip| (ip, port).into()))
-            {
+        if !self.remote_dns_resolve && self.routes.is_some() {
+            if let Some(address) = self.resolve_in_tunnel(session, host, port).await? {
                 return Ok(address);
             }
         }
@@ -205,8 +238,10 @@ impl Stack {
         let mut inner = self.inner.lock().unwrap();
         let port = inner.port()?;
         let mtu = inner.device.mtu;
-        let mut socket =
-            udp::Socket::new(packet_buffer(UDP_RX_PACKETS, mtu), packet_buffer(1, mtu));
+        let mut socket = udp::Socket::new(
+            packet_buffer(UDP_RX_PACKETS, mtu),
+            packet_buffer(UDP_RX_PACKETS, mtu),
+        );
         socket.bind(port).expect("nonzero ephemeral port");
         let handle = inner.sockets.add(socket);
         inner.slots.insert(handle, Slot::new(port, false));

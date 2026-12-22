@@ -5,7 +5,15 @@ import i18n from '../../i18n';
 import { desktop } from '../../lib/tauri';
 import { useWorkspace } from '../../stores/workspace';
 import type { Bootstrap } from '../../types/ipc';
-import AboutUpdateModal from './AboutUpdateModal';
+import AboutUpdateModal, { safeReleasePage, projectPage } from './AboutUpdateModal';
+
+it('limits release links to this repository', () => {
+  const releases = projectPage + '/releases';
+  expect(safeReleasePage(releases + '/tag/v1')).toBe(releases + '/tag/v1');
+  for (const value of ['file:///example', 'https://github.com.example/', releases + '/../issues', undefined]) {
+    expect(safeReleasePage(value)).toBe(releases);
+  }
+});
 
 afterEach(() => {
   cleanup();

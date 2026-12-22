@@ -34,6 +34,9 @@ it('submits a conversion with the original ID only after a valid subscription UR
   fireEvent.change(type, { target: { value: 'subscription' } });
   expect(save.disabled).toBe(true);
   const url = screen.getByLabelText('Subscription URL');
+  expect(url.getAttribute('type')).toBe('password');
+  fireEvent.click(screen.getByLabelText('Show subscription URL'));
+  expect(url.getAttribute('type')).toBe('text');
   fireEvent.change(url, { target: { value: 'http://example.test/nodes' } });
   expect(save.disabled).toBe(true);
   fireEvent.change(url, { target: { value: subscription.url } });

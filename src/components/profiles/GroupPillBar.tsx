@@ -21,15 +21,26 @@ export default memo(function GroupPillBar({ store }: { store: Pick<ServerStore, 
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
 
+  const selection = useRef({ pending: 0, confirmed: null as string | null, tail: Promise.resolve() });
   const select = (id: string) => {
     const next = id || null;
     const previous = useWorkspace.getState().data?.store.selectedGroupId ?? null;
-    useWorkspace.getState().setGroup(next);
     if (previous === next) return;
-    void attempt(async () => {
-      try { await desktop.selectGroup(next); }
-      catch (error) { useWorkspace.getState().setGroup(previous); throw error; }
-    }, false);
+    const queue = selection.current;
+    if (!queue.pending) queue.confirmed = previous;
+    queue.pending++;
+    useWorkspace.getState().setGroup(next);
+    queue.tail = queue.tail.then(async () => {
+      await attempt(async () => {
+        await desktop.selectGroup(next);
+        queue.confirmed = next;
+      }, false);
+      queue.pending--;
+      const state = useWorkspace.getState();
+      if (!queue.pending && state.data?.store.selectedGroupId === next && queue.confirmed !== next) {
+        state.setGroup(queue.confirmed);
+      }
+    });
   };
   const open = useWorkspace(state => state.open);
   const groups = useMemo(() => groupsInOrder(store), [store]);
@@ -201,12 +212,13 @@ export default memo(function GroupPillBar({ store }: { store: Pick<ServerStore, 
       })}</div>
     </ContextMenu>
     <div className="group-actions">
-      {groups.length > 0 && <Menu label={t('allGroups')} icon={<List size={16} />} className="compact-menu" contentClassName="group-menu" align="end" arrow={false} actions={groups.map(group => ({
-        label: (current === group.id ? '✓ ' : '') + group.name,
+      {groups.length > 0 && <Menu label={t('allGroups')} icon={<List size={15} />} className="compact-menu" contentClassName="group-menu" align="end" arrow={false} actions={groups.map(group => ({
+        label: group.name,
         icon: group.subscription ? <Globe size={14} /> : <Folder size={14} />,
+        checked: current === group.id,
         run: () => select(group.id),
       }))} />}
-      <IconButton label={t('newGroup')} onClick={() => open({ name: 'groups', id: '' })}><FolderPlus size={16} /></IconButton>
+      <IconButton label={t('newGroup')} onClick={() => open({ name: 'groups', id: '' })}><FolderPlus size={15} /></IconButton>
       <IconButton label={t('manageGroups')} onClick={() => open({ name: 'groups', id: current })}><Pencil size={14} /></IconButton>
     </div>
   </div>;

@@ -6,7 +6,7 @@ import { bytes } from '../../lib/format';
 import { desktop } from '../../lib/tauri';
 import { changeCore, copy } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
-import type { Bootstrap, RuntimeStatus } from '../../types/ipc';
+import type { Bootstrap } from '../../types/ipc';
 import type { SystemProxyMode } from '../../types/models';
 import { IceSwitch, Menu } from '../ui';
 
@@ -40,7 +40,6 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   const hasPort = settings.socksEnabled || settings.httpEnabled;
   const ports = desktopSettings.mixedPortEnabled && hasPort ? t('mixedPort') + ' ' + settings.socksPort : [settings.socksEnabled && 'SOCKS ' + settings.socksPort, settings.httpEnabled && 'HTTP ' + settings.httpPort].filter(Boolean).join(' / ');
   const portDetails = [ports, runtime.controllerPort && 'Controller ' + runtime.controllerPort].filter(Boolean).join(' · ');
-  const run = (action: () => Promise<RuntimeStatus>) => void attempt(async () => useWorkspace.setState({ runtime: await action() }));
   const toggleTun = (enabled: boolean) => {
     void changeCore('tun', async () => {
       try {
@@ -97,10 +96,14 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
         }
       });
     }}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
-    {activeAppLocks > 0 && <button
+    {(activeAppLocks > 0 || runtime.appLockActive) && <button
       type="button"
-      className="status-chip status-applock is-on"
-      title={t('appLockStatusHint', { count: activeAppLocks })}
+      className={'status-chip status-applock' + (runtime.appLockInterceptActive || runtime.appLockActive ? ' is-on' : '')}
+      title={runtime.appLockStandalone
+        ? t('appLockStatusStandaloneHint', { count: activeAppLocks })
+        : runtime.appLockInterceptActive
+          ? t('appLockStatusInterceptHint', { count: activeAppLocks })
+          : t('appLockStatusHint', { count: activeAppLocks })}
       aria-label={t('appLockTitle')}
       onClick={() => useWorkspace.getState().open({ name: 'appLock' })}
     ><Lock size={13} aria-hidden="true" />{t('appLockShort', { count: activeAppLocks })}</button>}

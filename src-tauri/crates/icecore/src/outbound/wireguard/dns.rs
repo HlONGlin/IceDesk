@@ -31,14 +31,35 @@ pub(in crate::outbound) async fn resolve(
     host: &str,
     v4: bool,
     v6: bool,
+    configured: &[IpAddr],
 ) -> Result<Vec<IpAddr>> {
     use wire::RecordType::{Aaaa, A};
 
     let name = wire::normalize_domain(host)?;
+    let custom_v4: Vec<IpAddr> = configured
+        .iter()
+        .copied()
+        .filter(IpAddr::is_ipv4)
+        .collect();
+    let custom_v6: Vec<IpAddr> = configured
+        .iter()
+        .copied()
+        .filter(IpAddr::is_ipv6)
+        .collect();
+    let v4_resolvers: &[IpAddr] = if custom_v4.is_empty() {
+        &IPV4_RESOLVERS
+    } else {
+        &custom_v4
+    };
+    let v6_resolvers: &[IpAddr] = if custom_v6.is_empty() {
+        &IPV6_RESOLVERS
+    } else {
+        &custom_v6
+    };
     let mut queries = FuturesUnordered::new();
-    for (resolvers, kind, enabled) in [(IPV4_RESOLVERS, A, v4), (IPV6_RESOLVERS, Aaaa, v6)] {
+    for (resolvers, kind, enabled) in [(v4_resolvers, A, v4), (v6_resolvers, Aaaa, v6)] {
         if enabled {
-            for ip in resolvers {
+            for &ip in resolvers {
                 let socket = session.stack.udp(session.clone())?;
                 queries.push(query(socket, ip, name.clone(), kind));
             }

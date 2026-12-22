@@ -65,16 +65,36 @@ interface TargetFieldProps {
   catalog: ReturnType<typeof useTargetCatalog>;
   emptyLabel: string;
   missingLabel: string;
+  compact?: boolean;
 }
 
 export function TargetField(props: TargetFieldProps) {
-  const { label, value, catalog, emptyLabel, missingLabel } = props;
+  const { label, value, catalog, emptyLabel, missingLabel, compact } = props;
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const selected = catalog.entries.get(value);
   const text = selected?.name ?? (value ? missingLabel : emptyLabel);
   const display = selected?.scope === groupTargets ? selected.details + ' · ' + text : text;
+
+  if (compact) {
+    return <>
+      <button
+        ref={trigger}
+        type="button"
+        id={id}
+        className={'field-control target-field-button is-compact' + (value ? ' has-target' : '')}
+        aria-label={label + ': ' + display}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={selected ? text + ' · ' + selected.details : text}
+        onClick={() => setOpen(true)}
+      >
+        <span>{display}</span><ChevronDown size={13} aria-hidden="true" />
+      </button>
+      {open && <TargetPicker {...props} onClose={() => setOpen(false)} restoreFocus={() => trigger.current?.focus({ preventScroll: true })} />}
+    </>;
+  }
 
   return <div className="field">
     <label id={id + '-label'} htmlFor={id}>{label}</label>

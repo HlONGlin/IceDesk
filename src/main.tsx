@@ -13,6 +13,13 @@ if (location.hash === '#tray') {
   ]).then(([, { default: TrayMenu }]) => {
     root.render(<StrictMode><TrayMenu initialStatePromise={initialStatePromise as never} /></StrictMode>);
   });
+} else if (location.hash === '#floating') {
+  void Promise.all([
+    import('./styles/tokens.css'),
+    import('./components/layout/FloatingBall'),
+  ]).then(([, { default: FloatingBall }]) => {
+    root.render(<StrictMode><FloatingBall /></StrictMode>);
+  });
 } else {
   // Eagerly kick off IPC bootstrap in parallel with stylesheet, chunk evaluation & React mount
   void import('./lib/tauri').then(({ desktop, isTauri }) => {

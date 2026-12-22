@@ -462,6 +462,39 @@ pub async fn import_desktop_snapshot(
     snapshot.desktop_settings.system_proxy_mode = crate::models::SystemProxyMode::Unchanged;
     snapshot.desktop_settings.tun_enabled = false;
     snapshot.desktop_settings.core_path = None;
+    snapshot.desktop_settings.split_ratio = snapshot.desktop_settings.split_ratio.clamp(0.15, 0.85);
+    snapshot.desktop_settings.vertical_split_ratio = snapshot
+        .desktop_settings
+        .vertical_split_ratio
+        .clamp(0.15, 0.85);
+    if !snapshot.desktop_settings.split_ratio.is_finite() {
+        snapshot.desktop_settings.split_ratio = 0.5;
+    }
+    if !snapshot.desktop_settings.vertical_split_ratio.is_finite() {
+        snapshot.desktop_settings.vertical_split_ratio = 0.5;
+    }
+    if snapshot.desktop_settings.pac_port < 1024 {
+        snapshot.desktop_settings.pac_port = 10810;
+    }
+    snapshot.desktop_settings.speed_test_concurrency = snapshot
+        .desktop_settings
+        .speed_test_concurrency
+        .clamp(1, 32);
+    snapshot.desktop_settings.speed_test_timeout_ms = snapshot
+        .desktop_settings
+        .speed_test_timeout_ms
+        .clamp(200, 30_000);
+    snapshot.desktop_settings.geo_update_interval_hours = snapshot
+        .desktop_settings
+        .geo_update_interval_hours
+        .min(720);
+    snapshot.desktop_settings.floating_ball_opacity =
+        crate::services::floating_ball::clamp_opacity(
+            snapshot.desktop_settings.floating_ball_opacity,
+        );
+    snapshot.desktop_settings.nav_shortcuts = crate::models::sanitize_nav_shortcuts(std::mem::take(
+        &mut snapshot.desktop_settings.nav_shortcuts,
+    ));
     if snapshot.desktop_settings.routing_profiles.is_empty() {
         snapshot.desktop_settings.routing_profiles = crate::models::builtin_profiles();
     }
@@ -478,7 +511,7 @@ pub async fn import_desktop_snapshot(
         super::app_lock::validate_and_normalize_app_locks(snapshot.desktop_settings.app_locks)?;
     super::app_lock::sanitize_app_lock_outbound_targets(&mut snapshot);
     state.stop(&app).await?;
-    state
+    let saved = state
         .save_ui(&app, false, |current| {
             snapshot.desktop_settings.start_on_boot = current.desktop_settings.start_on_boot;
             snapshot.desktop_settings.start_on_boot_as_admin =
@@ -486,7 +519,12 @@ pub async fn import_desktop_snapshot(
             *current = snapshot;
             Ok(())
         })
-        .await
+        .await?;
+    crate::services::floating_ball::sync_from_settings(
+        &app,
+        saved.desktop_settings.floating_ball_enabled,
+    );
+    Ok(saved)
 }
 
 pub fn write_export(path: &Path, bytes: &[u8]) -> Result<()> {

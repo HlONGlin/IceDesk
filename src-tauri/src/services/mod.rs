@@ -1,3 +1,4 @@
+pub mod floating_ball;
 pub mod logs;
 pub mod pac_server;
 pub mod speedtest;

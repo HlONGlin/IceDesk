@@ -98,3 +98,16 @@ it('scrolls the group bar horizontally when using vertical mouse wheel', () => {
   fireEvent.wheel(list, { deltaY: 80, deltaX: 0 });
   expect(list.scrollLeft).toBe(80);
 });
+
+it.each([true, false])('handles rapid clicks after a failed selection (second succeeds %s)', async success => {
+  useWorkspace.setState({ data: { store: baseStore } as import('../../types/ipc').Bootstrap });
+  const select = vi.spyOn(desktop, 'selectGroup').mockRejectedValueOnce('failed');
+  if (success) select.mockResolvedValueOnce(undefined);
+  else select.mockRejectedValueOnce('failed again');
+  render(<GroupPillBar store={baseStore} />);
+  fireEvent.click(screen.getByRole('button', { name: /Alpha/ }));
+  fireEvent.click(screen.getByRole('button', { name: /Beta/ }));
+  await waitFor(() => expect(select).toHaveBeenCalledTimes(2));
+  expect(select.mock.calls).toEqual([['g1'], ['g2']]);
+  expect(useWorkspace.getState().data?.store.selectedGroupId).toBe(success ? 'g2' : null);
+});

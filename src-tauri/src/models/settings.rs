@@ -297,6 +297,36 @@ pub struct DesktopSettings {
     pub app_lock_close_connections: bool,
     pub app_lock_strict_unknown: bool,
     pub app_locks: Vec<AppLockRule>,
+    pub floating_ball_enabled: bool,
+    pub floating_ball_opacity: f64,
+    pub floating_ball_auto_hide: bool,
+    pub nav_shortcuts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating_ball_x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating_ball_y: Option<i32>,
+}
+
+pub const VALID_NAV_SHORTCUTS: &[&str] = &[
+    "reload",
+    "appLock",
+    "floatingBall",
+    "routing",
+    "dns",
+    "groups",
+    "options",
+    "hotkeys",
+];
+
+pub fn sanitize_nav_shortcuts(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(items.len().min(VALID_NAV_SHORTCUTS.len()));
+    for item in items {
+        if VALID_NAV_SHORTCUTS.contains(&item.as_str()) && seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -389,6 +419,12 @@ impl Default for DesktopSettings {
             app_lock_close_connections: true,
             app_lock_strict_unknown: false,
             app_locks: Vec::new(),
+            floating_ball_enabled: false,
+            floating_ball_opacity: 0.82,
+            floating_ball_auto_hide: true,
+            nav_shortcuts: vec!["reload".into()],
+            floating_ball_x: None,
+            floating_ball_y: None,
         }
     }
 }

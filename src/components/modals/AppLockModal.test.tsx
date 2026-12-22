@@ -219,3 +219,125 @@ it('flags conflicting proxy outbound targets on the same app and disables strict
     expect(strictSwitch.disabled).toBe(true);
   });
 });
+
+it('supports direct inline node selection, Block action, and decoupled standalone elevation without Global TUN', async () => {
+  await i18n.changeLanguage('en');
+  const data = {
+    store: {
+      servers: [
+        { id: 'jp-1', name: 'Japan 01', protocol: 'vless', address: 'jp.example', port: 443 },
+      ],
+      subscriptions: [],
+      localGroups: [],
+      groupOrder: [],
+    },
+    appSettings: {},
+    desktopSettings: {
+      coreEngineMode: 'AUTO',
+      appLocksEnabled: true,
+      appLockCloseConnections: true,
+      appLockStrictUnknown: false,
+      appLocks: [],
+    },
+    runtimeStatus: { running: false, tunEnabled: false, coreReady: true, systemProxyMode: 'UNCHANGED' },
+    isAdmin: false,
+    wintunReady: true,
+    platform: 'windows',
+  } as unknown as Bootstrap;
+  useWorkspace.getState().setData(data);
+
+  vi.spyOn(desktop, 'listLocalApps').mockResolvedValue([
+    {
+      name: 'Cursor',
+      processName: 'Cursor.exe',
+      path: 'C:\\Users\\demo\\AppData\\Local\\Programs\\cursor\\Cursor.exe',
+      dir: 'C:\\Users\\demo\\AppData\\Local\\Programs\\cursor',
+      source: 'installed',
+      running: true,
+      pid: 9001,
+      iconDataUrl: null,
+    },
+    {
+      name: 'Telemetry',
+      processName: 'telemetry.exe',
+      path: 'C:\\Apps\\Telemetry\\telemetry.exe',
+      dir: 'C:\\Apps\\Telemetry',
+      source: 'installed',
+      running: true,
+      pid: 9002,
+      iconDataUrl: null,
+    },
+  ]);
+  vi.spyOn(desktop, 'getAppLockStatus').mockResolvedValue({
+    running: false,
+    proxyRunning: false,
+    engine: 'IceCore',
+    tunEnabled: false,
+    appLockActive: false,
+    appLockInterceptActive: false,
+    appLockStandalone: false,
+    isAdmin: false,
+    wintunReady: true,
+    systemProxyMode: 'UNCHANGED',
+    coverage: 'needs_elevation',
+    diagnostics: null,
+  });
+  vi.spyOn(desktop, 'getAppIcons').mockResolvedValue({});
+  const restartElevated = vi.spyOn(desktop, 'restartElevated').mockResolvedValue(undefined);
+  const saveAppLocks = vi.spyOn(desktop, 'saveAppLocks').mockImplementation(async (enabled, closeConnections, strictUnknown, rules) => ({
+    snapshot: {
+      ...data,
+      desktopSettings: {
+        ...data.desktopSettings,
+        appLocksEnabled: enabled,
+        appLockCloseConnections: closeConnections,
+        appLockStrictUnknown: strictUnknown,
+        appLocks: rules,
+      },
+    },
+    hotUpdated: false,
+    policyGeneration: 1,
+    closedConnections: 0,
+  }));
+  const close = vi.fn();
+
+  render(<AppLockModal data={data} onClose={close} />);
+
+  await waitFor(() => expect(screen.getByText('Cursor')).toBeTruthy());
+  expect(screen.getByText(i18n.t('appLockCoverageNeedsElevation'))).toBeTruthy();
+
+  // Clicking Authorize Transparent Intercept requests Admin WITHOUT turning on Global TUN (false).
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('appLockEnableTransparent') }));
+  const confirmModal = useWorkspace.getState().modal;
+  expect(confirmModal?.name).toBe('confirm');
+  if (confirmModal?.name === 'confirm') {
+    await confirmModal.confirm?.();
+  }
+  expect(restartElevated).toHaveBeenCalledWith(false);
+
+  // Add Cursor via Proxy, then immediately pick dedicated node "Japan 01" right on the card (no expanding!).
+  const proxyButtons = screen.getAllByRole('button', { name: i18n.t('proxy') });
+  fireEvent.click(proxyButtons[0]!);
+  const inlinePicker = screen.getByRole('button', {
+    name: i18n.t('appLockProxyTarget') + ' · Cursor: ' + i18n.t('appLockFollowActiveNode'),
+  });
+  fireEvent.click(inlinePicker);
+  const searchBox = await screen.findByRole('combobox', { name: i18n.t('searchTargets') });
+  fireEvent.change(searchBox, { target: { value: 'Japan' } });
+  fireEvent.keyDown(searchBox, { key: 'Enter' });
+
+  // Add Telemetry directly as BLOCK.
+  const blockButtons = screen.getAllByRole('button', { name: i18n.t('block') });
+  fireEvent.click(blockButtons[blockButtons.length - 1]!);
+
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('saveApply') }));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  const [, , , savedRules] = saveAppLocks.mock.calls[0]!;
+  expect(savedRules).toHaveLength(2);
+  const cursorRule = savedRules.find(r => r.name === 'Cursor');
+  const telemetryRule = savedRules.find(r => r.name === 'Telemetry');
+  expect(cursorRule?.action).toBe('PROXY');
+  expect(cursorRule?.outboundTargetId).toBe('node:jp-1');
+  expect(telemetryRule?.action).toBe('BLOCK');
+  expect(telemetryRule?.outboundTargetId).toBeNull();
+});

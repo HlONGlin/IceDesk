@@ -90,7 +90,7 @@ impl Runtime {
             .iter()
             .filter_map(|rule| match &rule.action {
                 crate::AppLockAction::ProxyOnly { outbound } => Some(outbound.as_str()),
-                crate::AppLockAction::DirectOnly => None,
+                crate::AppLockAction::DirectOnly | crate::AppLockAction::Block => None,
             })
             .chain(std::iter::once("PROXY"))
             .filter(|name| {
@@ -134,6 +134,7 @@ impl Runtime {
                                 .is_some_and(|r| r.proxy_only(outbound))
                     }
                     crate::AppLockAction::DirectOnly => s.outbound != "DIRECT",
+                    crate::AppLockAction::Block => true,
                 })
         });
         // Recheck pre-existing flows once per process instance, outside the
