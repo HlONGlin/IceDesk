@@ -288,6 +288,7 @@ pub(super) async fn relay_udp(
                     continue;
                 }
                 let meta = SessionMeta {
+                    protocol: crate::inbound::sniff::protocol(payload, true),
                     id: uuid::Uuid::new_v4().to_string(),
                     network: Network::Udp,
                     inbound: InboundKind::Socks5,

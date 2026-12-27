@@ -12,15 +12,22 @@ void i18n.use(initReactI18next).init({
 });
 export default i18n;
 
+export function isElevationError(error: unknown) {
+  return error === 'NeedElevation' || error === 'TunNeedsElevation';
+}
+
 export function errorMessage(message: string, t: TFunction) {
+  if (message === 'NeedElevation') return t('permissionRequired');
   if (message === 'TunNeedsElevation') return t('tunPermissionRequired');
   if (message === 'TunApplyFailed') return t('tunApplyFailed');
+  if (message.startsWith('TunApplyFailed:')) return `${t('tunApplyFailed')} ${message.slice('TunApplyFailed:'.length).trim()}`;
+  if (message.startsWith('IceCore TUN:')) return `${t('iceCoreTunError')} ${message.slice('IceCore TUN:'.length).trim()}`;
+  if (message.startsWith('IceCore:')) return `${t('iceCoreError')} ${message.slice('IceCore:'.length).trim()}`;
   if (message === 'TunStartupTimeout') return t('tunStartupTimeout');
   if (message === 'Mihomo did not start successfully') return t('coreStartFailed');
   if (message === 'The operation was cancelled') return t('operationCancelled');
-  if (message === 'An architecture-matched Wintun DLL is required') return t('tundll');
+  if (message === 'An architecture-matched Wintun DLL is required' || message === 'WintunMissing') return t('tundll');
   if (message === 'No Mihomo executable was found') return t('mihomoMissing');
-  if (message === 'NeedElevation') return t('permissionRequired');
   if (message === 'AutostartCancelled') return t('autostartCancelled');
   if (message === 'AutostartAccountMismatch') return t('autostartAccountMismatch');
   if (message === 'AutostartFailed') return t('autostartFailed');

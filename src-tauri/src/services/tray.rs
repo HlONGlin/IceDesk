@@ -94,16 +94,25 @@ pub struct TrayMenu {
     groups: Vec<Vec<Entry>>,
     pub(super) nodes: Vec<TrayNode>,
     pub(super) core_ready: bool,
+    pub(super) mihomo_core_ready: bool,
     language: Language,
     theme: crate::models::Theme,
     night_mode: crate::models::NightMode,
     text_size: crate::models::TextSize,
     running: bool,
+    app_lock_standalone: bool,
+    app_lock_intercept_active: bool,
+    active_engine: String,
     engine_name: String,
+    engine_mode: crate::models::CoreEngineMode,
+    bridge_active: bool,
+    bridge_role: Option<String>,
+    bridge_reason: Option<String>,
     system_proxy_enabled: bool,
     tun_enabled: bool,
     is_admin: bool,
     active_node_name: Option<String>,
+    active_protocol: Option<String>,
     active_latency_ms: Option<i32>,
 }
 
@@ -500,17 +509,19 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
             item("stop", "stopCore", status.running),
         ]),
     ];
-    let engine_name = if status
+    let engine_name = if !status.active_engine.is_empty() {
+        status.active_engine.clone()
+    } else if status
         .core_version
         .as_deref()
         .is_some_and(|v| v.starts_with("IceCore"))
-        || desk.core_engine_mode == crate::models::CoreEngineMode::Native
     {
-        "IceCore"
+        "IceCore".to_owned()
     } else {
-        "Mihomo"
-    }
-    .to_owned();
+        crate::engine::EngineKind::from_mode(desk.core_engine_mode, false)
+            .as_str()
+            .to_owned()
+    };
     let system_proxy_enabled = matches!(
         status.system_proxy_mode,
         SystemProxyMode::Auto | SystemProxyMode::Pac
@@ -520,6 +531,7 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
         .iter()
         .find(|node| Some(&node.id) == selected);
     let active_latency_ms = active_node.and_then(|node| node.latency_ms);
+    let active_protocol = active_node.map(|node| node_protocol_label(node).to_owned());
     let active_node_name = status
         .active_server_name
         .clone()
@@ -546,16 +558,25 @@ fn menu_content(snapshot: &Snapshot, status: &RuntimeStatus) -> TrayMenu {
         ],
         nodes,
         core_ready: status.core_ready,
+        mihomo_core_ready: status.mihomo_core_ready,
         language,
         theme,
         night_mode,
         text_size,
         running: status.running,
+        app_lock_standalone: status.app_lock_standalone,
+        app_lock_intercept_active: status.app_lock_intercept_active,
+        active_engine: engine_name.clone(),
         engine_name,
+        engine_mode: desk.core_engine_mode,
+        bridge_active: status.bridge_active,
+        bridge_role: status.bridge_role.clone(),
+        bridge_reason: status.bridge_reason.clone(),
         system_proxy_enabled,
         tun_enabled: status.running && status.tun_enabled,
         is_admin: false,
         active_node_name,
+        active_protocol,
         active_latency_ms,
     }
 }
@@ -777,11 +798,9 @@ async fn handle_action(app: &AppHandle, state: State<'_, AppState>, id: &str) ->
             core::set_proxy(app, &state, next).await?;
         }
         "tun-toggle" => {
-            let enabled = state.database.desktop_settings()?.tun_enabled;
-            let next = !enabled;
-            match state.set_tun(app, next).await {
+            match state.toggle_tun(app).await {
                 Ok(_) => {}
-                Err(Error::TunNeedsElevation) if next => {
+                Err(Error::NeedElevation) => {
                     match crate::commands::system::restart_as_admin(app.clone(), state, true).await
                     {
                         Ok(()) | Err(Error::Cancelled) => {}
@@ -793,6 +812,23 @@ async fn handle_action(app: &AppHandle, state: State<'_, AppState>, id: &str) ->
         }
         "reload" => {
             state.reload(app).await?;
+        }
+        "core-toggle" => {
+            if state.runtime().await?.running {
+                state.stop(app).await?;
+            } else {
+                let snapshot = state.database.base_snapshot()?;
+                if let Some(selected_id) = snapshot
+                    .store
+                    .selected_id
+                    .clone()
+                    .or_else(|| snapshot.store.servers.first().map(|node| node.id.clone()))
+                {
+                    state.activate(app, &selected_id).await?;
+                } else {
+                    show_window(app);
+                }
+            }
         }
         "stop" => {
             state.stop(app).await?;

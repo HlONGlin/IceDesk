@@ -1,6 +1,7 @@
+import { enginePresentation, runtimePresentation } from '../../lib/runtimePresentation';
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
 import { invoke } from '@tauri-apps/api/core';
-import { Bell, Check, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, Keyboard, Layers3, Lock, Moon, Network, Palette, PictureInPicture2, Power, RefreshCcw, Rows2, Route, Settings2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
+import { Bell, Check, ChevronDown, CircleHelp, ClipboardPaste, Columns2, ExternalLink, GitMerge, Keyboard, Layers3, Lock, Moon, Network, Palette, PictureInPicture2, Power, RefreshCcw, Rows2, Route, Settings2, Sun, TableProperties, Terminal, Upload, type LucideIcon } from 'lucide-react';
 import { memo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -28,7 +29,10 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   const release = useWorkspace(state => state.release);
   const coreOperation = useWorkspace(state => state.coreOperation);
   const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
-  const missingExternalCore = data.desktopSettings.coreEngineMode === 'MIHOMO' && !runtime.coreReady;
+  const presentation = runtimePresentation(runtime);
+  const engine = enginePresentation(t, runtime, data.desktopSettings.coreEngineMode);
+  const runtimeDetail = [engine.detail, t(presentation.modeKey), presentation.mode === 'running' && runtime.activeServerName].filter(Boolean).join(' · ');
+  const missingExternalCore = engine.mode === 'MIHOMO' && (runtime.mihomoCoreReady === false || (runtime.mihomoCoreReady === undefined && !runtime.coreReady));
   const set = useWorkspace.getState();
   const open = (name: ModalName, tab?: string) => () => set.open({ name, tab });
   const run = (operation: () => Promise<unknown>) => () => { void attempt(operation); };
@@ -61,7 +65,7 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
   const navShortcuts = (data.desktopSettings.navShortcuts ?? ['reload']).filter(isNavShortcutId);
   const shortcutButtons: Record<NavShortcutId, ReactNode> = {
     reload: <Button variant="ghost" className="reload-button" onClick={() => void changeCore('reload', desktop.reload)} disabled={Boolean(coreOperation) || !data.store.selectedId || missingExternalCore} title={t('reload') + ' (F5)'}><RefreshCcw size={14} className={coreOperation === 'reload' ? 'spinning' : undefined} />{t('reload')}</Button>,
-    appLock: <Button variant="ghost" className={'applock-nav-button' + (activeAppLockCount > 0 ? ' is-active' : '')} onClick={open('appLock')} title={t('appLockDesc')}><Lock size={14} />{t('appLockTitle')}{activeAppLockCount > 0 && <span className="nav-badge">{activeAppLockCount}</span>}</Button>,
+    appLock: <Button variant="ghost" className="applock-nav-button" data-coverage={presentation.coverage} onClick={open('appLock')} title={t('appLockTitle') + ' · ' + t(presentation.coverageKey)}><Lock size={14} />{t('appLockTitle')}{activeAppLockCount > 0 && <span className="nav-badge">{activeAppLockCount}</span>}</Button>,
     floatingBall: <Button variant="ghost" onClick={run(() => invoke('floating_ball_toggle_visible'))} title={t('floatingBall')}><PictureInPicture2 size={14} />{t('floatingBall')}</Button>,
     routing: <Button variant="ghost" onClick={open('routing')} title={t('routing')}><Route size={14} />{t('routing')}</Button>,
     dns: <Button variant="ghost" onClick={open('dns')} title={t('dns')}><Network size={14} />{t('dns')}</Button>,
@@ -89,7 +93,10 @@ export default memo(function TopMenuBar({ data }: { data: Bootstrap }) {
       <div className="header-drag" data-tauri-drag-region />
       <div className="header-tools">
         {release && <Button className="update-badge" variant="ghost" onClick={open('about')}><Bell size={14} />{t('available', { version: release.version })}</Button>}
-        <span className={'core-pill' + (runtime.running ? ' is-on' : '')} title={runtime.activeServerName ?? t(runtime.running ? 'running' : 'stopped')}><i />{t(runtime.running ? 'running' : 'stopped')}</span>
+        <span className={'core-pill' + (presentation.active ? ' is-on' : presentation.standaloneDegraded ? ' is-degraded' : '')} tabIndex={0} aria-label={runtimeDetail} title={runtimeDetail}>
+          <i aria-hidden="true" />{engine.label}<span className="core-pill-state">{t(presentation.modeKey)}</span>
+          {engine.bridge && <GitMerge className="engine-bridge-icon" size={12} role="img" aria-label={engine.bridge.label} />}
+        </span>
         <div className="layout-switch" role="group" aria-label={t('layout')}>
           {(Object.keys(layoutNames) as LayoutMode[]).map(mode => {
             const Icon = layoutIcons[mode];

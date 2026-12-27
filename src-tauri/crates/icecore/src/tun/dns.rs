@@ -14,7 +14,55 @@ const RECURSION_AVAILABLE: u16 = 0x0080;
 const SERVER_FAILURE: u16 = 2;
 const NOT_IMPLEMENTED: u16 = 4;
 
-pub(super) async fn respond(resolver: &DnsResolver, query: &[u8]) -> Option<Vec<u8>> {
+pub(super) async fn respond(resolver: &DnsResolver, query: &[u8], ipv6: bool) -> Option<Vec<u8>> {
+    answer(resolver, query, ipv6, LEGACY_UDP_LIMIT).await
+}
+
+// A TCP segment can contain partial frames or several DNS messages. Keep at most
+// one unfinished frame between reads and use the current resolver for each query.
+pub(super) async fn serve_tcp(
+    resolver: std::sync::Arc<dyn Fn() -> std::sync::Arc<DnsResolver> + Send + Sync>,
+    ipv6: bool,
+    mut upload: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    download: tokio::sync::mpsc::Sender<Vec<u8>>,
+    wake: &tokio::sync::Notify,
+) {
+    let mut pending = Vec::new();
+    while let Ok(Some(bytes)) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), upload.recv()).await
+    {
+        wake.notify_one();
+        pending.extend_from_slice(&bytes);
+        let mut offset = 0;
+        while let Some(len) = read_u16(&pending, offset) {
+            let end = offset + 2 + usize::from(len);
+            if end > pending.len() {
+                break;
+            }
+            let Some(reply) = answer(
+                &resolver(),
+                &pending[offset + 2..end],
+                ipv6,
+                u16::MAX as usize,
+            )
+            .await
+            else {
+                return;
+            };
+            let mut frame = Vec::with_capacity(reply.len() + 2);
+            frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&reply);
+            if download.send(frame).await.is_err() {
+                return;
+            }
+            wake.notify_one();
+            offset = end;
+        }
+        pending.drain(..offset);
+    }
+}
+
+async fn answer(resolver: &DnsResolver, query: &[u8], ipv6: bool, limit: usize) -> Option<Vec<u8>> {
     let id = read_u16(query, 0)?;
     let flags = read_u16(query, 2)?;
     if flags & 0xf800 != 0 || read_u16(query, 4)? != 1 {
@@ -38,6 +86,8 @@ pub(super) async fn respond(resolver: &DnsResolver, query: &[u8]) -> Option<Vec<
     let mut answers = 0u16;
     if class != IN {
         response_flags |= NOT_IMPLEMENTED;
+    } else if kind == AAAA && !ipv6 {
+        // NOERROR/NODATA, including hosts entries and fake IPs.
     } else if let Some(fake) = match kind {
         A => resolver.allocate_fake_ip(&name).map(IpAddr::V4),
         AAAA => resolver.allocate_fake_ipv6(&name).map(IpAddr::V6),
@@ -67,7 +117,7 @@ pub(super) async fn respond(resolver: &DnsResolver, query: &[u8]) -> Option<Vec<
                         }
                         _ => continue,
                     };
-                    if reply.len() + 12 + data.len() > LEGACY_UDP_LIMIT {
+                    if reply.len() + 12 + data.len() > limit {
                         response_flags |= TRUNCATED;
                         break;
                     }
@@ -140,6 +190,72 @@ fn decode_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
 }
 
 #[tokio::test]
+async fn truncated_udp_answer_retries_over_fragmented_tcp_without_truncation() {
+    use crate::dns::wire::{encode_query, RecordType};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, Notify};
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = Arc::new(
+        DnsResolver::from_config(Some(&crate::DnsConfig {
+            nameservers: vec![server.local_addr().unwrap().to_string()],
+            ..Default::default()
+        }))
+        .unwrap(),
+    );
+    let upstream = tokio::spawn(async move {
+        let mut buf = [0; 512];
+        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+        let mut reply = buf[..n].to_vec();
+        reply[2..4].copy_from_slice(&[0x81, 0x80]);
+        reply[7] = 40;
+        for i in 1..=40 {
+            append_answer(&mut reply, A, 60, &[192, 0, 2, i]);
+        }
+        server.send_to(&reply, peer).await.unwrap();
+    });
+    let query = encode_query(42, "long.example", RecordType::A);
+    let udp = respond(&resolver, &query, false).await.unwrap();
+    upstream.await.unwrap();
+    assert_ne!(read_u16(&udp, 2).unwrap() & TRUNCATED, 0);
+    assert!(udp.len() <= LEGACY_UDP_LIMIT);
+    let (tx, rx) = mpsc::channel(3);
+    let (out, mut answers) = mpsc::channel(1);
+    tx.send(vec![0]).await.unwrap();
+    tx.send(vec![query.len() as u8, query[0]]).await.unwrap();
+    tx.send(query[1..].to_vec()).await.unwrap();
+    drop(tx);
+    serve_tcp(
+        Arc::new(move || resolver.clone()),
+        false,
+        rx,
+        out,
+        &Notify::new(),
+    )
+    .await;
+    let frame = answers.recv().await.unwrap();
+    assert_eq!(usize::from(read_u16(&frame, 0).unwrap()), frame.len() - 2);
+    assert!(frame.len() > LEGACY_UDP_LIMIT + 2);
+    assert_eq!(read_u16(&frame, 4).unwrap() & TRUNCATED, 0);
+    assert_eq!(read_u16(&frame, 8), Some(40));
+}
+
+#[tokio::test]
+async fn disabled_ipv6_returns_nodata_even_for_hosts() {
+    use crate::dns::wire::{encode_query, RecordType};
+    let resolver = DnsResolver::from_config(Some(&crate::DnsConfig {
+        hosts: [("v6.example".into(), "2001:db8::1".parse().unwrap())].into(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let query = encode_query(8, "v6.example", RecordType::Aaaa);
+    for (ipv6, count) in [(false, 0), (true, 1)] {
+        let reply = respond(&resolver, &query, ipv6).await.unwrap();
+        assert_eq!(read_u16(&reply, 2).unwrap() & 15, 0);
+        assert_eq!(read_u16(&reply, 6), Some(count));
+    }
+}
+
+#[tokio::test]
 async fn exhausted_pool_replies_servfail_without_reassigning() {
     use crate::dns::wire::{encode_query, RecordType};
     let resolver = DnsResolver::from_config(Some(&crate::config::DnsConfig {
@@ -150,7 +266,7 @@ async fn exhausted_pool_replies_servfail_without_reassigning() {
     .unwrap();
     let ip = resolver.allocate_fake_ip("first.test").unwrap();
     let query = encode_query(27, "second.test", RecordType::A);
-    let reply = respond(&resolver, &query).await.unwrap();
+    let reply = respond(&resolver, &query, true).await.unwrap();
     assert_eq!(read_u16(&reply, 2).unwrap() & 15, SERVER_FAILURE);
     assert_eq!(read_u16(&reply, 6), Some(0));
     assert_eq!(resolver.lookup_fake_ip(ip).as_deref(), Some("first.test"));

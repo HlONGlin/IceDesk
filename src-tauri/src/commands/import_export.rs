@@ -399,7 +399,7 @@ pub async fn import_iceflow_backup(
         .desktop_settings()?
         .allow_insecure_subscriptions;
     let document = BackupDocument::decode(&bytes, allow_http)?;
-    state.stop(&app).await?;
+    state.stop_all(&app).await?;
     let snapshot = state
         .save_ui(&app, false, |snapshot| {
             snapshot.store = document.store;
@@ -510,7 +510,7 @@ pub async fn import_desktop_snapshot(
     snapshot.desktop_settings.app_locks =
         super::app_lock::validate_and_normalize_app_locks(snapshot.desktop_settings.app_locks)?;
     super::app_lock::sanitize_app_lock_outbound_targets(&mut snapshot);
-    state.stop(&app).await?;
+    state.stop_all(&app).await?;
     let saved = state
         .save_ui(&app, false, |current| {
             snapshot.desktop_settings.start_on_boot = current.desktop_settings.start_on_boot;

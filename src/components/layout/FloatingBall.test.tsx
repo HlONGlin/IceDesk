@@ -46,6 +46,7 @@ const listeners = new Map<string, (event: { payload: unknown }) => void>();
 
 beforeEach(() => {
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   startDragging.mockResolvedValue(undefined);
   listen.mockImplementation(async (name, callback) => {
     listeners.set(name, callback);
@@ -57,6 +58,7 @@ afterEach(async () => {
   cleanup();
   await Promise.resolve();
   listeners.clear();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -89,7 +91,7 @@ it('morphs IDLE_BALL -> HOVER_CAPSULE with 60ms enter / 140ms leave debounce', a
   vi.useFakeTimers();
   expect(root.dataset.state).toBe('IDLE_BALL');
 
-  fireEvent.pointerOver(hitZone);
+  fireEvent.pointerOver(ball);
   await act(() => vi.advanceTimersByTimeAsync(59));
   expect(root.dataset.state).toBe('IDLE_BALL');
   await act(() => vi.advanceTimersByTimeAsync(1));
@@ -97,7 +99,7 @@ it('morphs IDLE_BALL -> HOVER_CAPSULE with 60ms enter / 140ms leave debounce', a
   // Pure local GPU morph: ZERO OS window resize/move IPC calls on hover!
   expect(invoke).not.toHaveBeenCalledWith('floating_ball_set_mode', { mode: 'HOVER_CAPSULE' });
 
-  fireEvent.pointerOut(hitZone);
+  fireEvent.pointerOut(ball);
   await act(() => vi.advanceTimersByTimeAsync(139));
   expect(root.dataset.state).toBe('HOVER_CAPSULE');
   await act(() => vi.advanceTimersByTimeAsync(1));
@@ -130,12 +132,19 @@ it('opens the 256px Bento panel and applies mode, ping, proxy, TUN, node, and Es
   fireEvent.click(ball);
 
   const globalBtn = await screen.findByRole('button', { name: 'Global' });
+  expect(screen.getByText('IceCore')).toBeTruthy();
+  act(() => listeners.get('floating://state')?.({ payload: {
+    ...state, engineMode: 'HYBRID', activeEngine: 'Hybrid', bridgeActive: true,
+    bridgeRole: 'hybrid-compat-pool', bridgeReason: 'Clash overrides',
+  } }));
+  expect(screen.getByText('Hybrid').parentElement?.title).toContain('Clash overrides');
+  expect(screen.getByRole('img', { name: 'Hybrid compatibility pool' })).toBeTruthy();
   fireEvent.click(globalBtn);
   await waitFor(() => expect(globalBtn.getAttribute('aria-pressed')).toBe('true'));
   expect(invoke).toHaveBeenCalledWith('floating_ball_set_routing_mode', { mode: 'GLOBAL' });
 
   fireEvent.click(screen.getByRole('button', { name: 'Test latency' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('floating_ball_ping_nodes', undefined));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('floating_ball_ping_nodes', { groupId: null }));
 
   const proxy = screen.getByRole('button', { name: 'System proxy' });
   fireEvent.click(proxy);
@@ -173,6 +182,10 @@ it('starts native Rust drag loop only after crossing 4px threshold and suppresse
   pointer('pointerup', 110);
   fireEvent.click(ball, { detail: 1 });
   expect(invoke).not.toHaveBeenCalledWith('floating_ball_set_mode', { mode: 'PANEL_OPEN' });
+  invoke.mockResolvedValue({ ...initialState, expanded: true });
+  fireEvent.click(ball, { detail: 0 });
+  expect(invoke).toHaveBeenCalledWith('floating_ball_set_mode', { mode: 'PANEL_OPEN' });
+  await screen.findByRole('button', { name: 'Collapse floating ball' });
 });
 
 it('renders the flush ice-crystal crescent when edge docked', async () => {
@@ -184,4 +197,48 @@ it('renders the flush ice-crystal crescent when edge docked', async () => {
     expect(crescent.parentElement?.dataset.state).toBe('EDGE_DOCKED');
     expect(crescent.parentElement?.dataset.docked).toBe('left');
   });
+});
+
+it('shows standalone protection in the collapsed and expanded views when global proxy is off', async () => {
+  invoke.mockImplementation(async (command, args) => ({
+    ...initialState, running: false, appLockStandalone: true,
+    expanded: command === 'floating_ball_set_mode' && args?.mode === 'PANEL_OPEN',
+  }));
+  render(<FloatingBall />);
+  const ball = await screen.findByRole('button', { name: 'Expand floating ball' });
+  expect(ball.getAttribute('aria-description')).toBe('App Lock only');
+  expect(screen.queryByText('OFF')).toBeNull();
+  fireEvent.click(ball);
+  expect(await screen.findByText('App Lock only')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'System proxy' }).getAttribute('aria-pressed')).toBe('false');
+});
+
+it('looks up exit IP from the Hero card and fetches full group nodes with fallback', async () => {
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'floating_ball_set_mode') {
+      return { ...initialState, expanded: args?.mode === 'PANEL_OPEN', exitIpInfo: '1.1.1.1 · US' };
+    }
+    if (command === 'floating_ball_lookup_exit_ip') {
+      return { ...initialState, expanded: true, exitIpInfo: '8.8.8.8 · JP' };
+    }
+    if (command === 'floating_ball_group_nodes') {
+      return [{ id: 'osaka-2', name: 'Osaka 02', protocol: 'VLESS', latencyMs: 31, groupId: 'jp' }];
+    }
+    return { ...initialState, exitIpInfo: '1.1.1.1 · US' };
+  });
+
+  render(<FloatingBall />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Expand floating ball' }));
+
+  const ipChip = await screen.findByRole('button', { name: '1.1.1.1 · US' });
+  fireEvent.click(ipChip);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('floating_ball_lookup_exit_ip', undefined));
+  expect(await screen.findByRole('button', { name: '8.8.8.8 · JP' })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Look up exit IP' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('floating_ball_lookup_exit_ip', undefined));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Japan' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('floating_ball_group_nodes', { groupId: 'jp' }));
+  expect(await screen.findByRole('button', { name: /Osaka 02/ })).toBeTruthy();
 });

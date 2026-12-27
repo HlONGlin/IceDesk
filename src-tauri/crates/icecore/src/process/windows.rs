@@ -1,4 +1,4 @@
-use super::{FlowTuple, Identity, Lookup, Network, Row};
+use super::{normalize_path, FlowTuple, Identity, Lookup, Network, Row};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -242,38 +242,136 @@ fn scan_parents() -> HashMap<u32, u32> {
     map
 }
 
-fn ancestors(
+const MAX_ANCESTORS: usize = 8;
+const LINEAGE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_LINEAGE_ENTRIES: usize = 2048;
+
+#[derive(Clone)]
+struct LineageEntry {
+    created: u64,
+    at: Instant,
+    path: String,
+    ancestors: Vec<String>,
+}
+
+type LineageByPid = HashMap<u32, LineageEntry>;
+
+fn prune_lineage_cache(cache: &mut LineageByPid) {
+    cache.retain(|_, entry| entry.at.elapsed() < LINEAGE_TTL);
+}
+
+fn ancestors_with_cache(
     mut pid: u32,
     mut created: u64,
     parents: &HashMap<u32, u32>,
-    mut resolve: impl FnMut(u32) -> Option<(u64, String)>,
+    lineage: &LineageByPid,
+    mut resolve: impl FnMut(u32, u64) -> Option<(u64, String)>,
 ) -> Vec<String> {
     let mut paths = Vec::new();
     let mut seen = vec![pid];
-    for _ in 0..8 {
+    for _ in 0..MAX_ANCESTORS {
+        if paths.len() >= MAX_ANCESTORS {
+            break;
+        }
         let Some(&parent) = parents.get(&pid) else {
             break;
         };
         if parent == 0 || seen.contains(&parent) {
             break;
         }
-        let Some((time, path)) = resolve(parent) else {
+        if let Some((time, path)) = resolve(parent, created) {
+            if time >= created {
+                break;
+            }
+            seen.push(parent);
+            paths.push(normalize_path(&path));
+            if let Some(cached) = lineage.get(&parent).filter(|e| e.created == time) {
+                if !parents.contains_key(&parent) {
+                    for ancestor in &cached.ancestors {
+                        if paths.len() >= MAX_ANCESTORS {
+                            break;
+                        }
+                        if !paths.contains(ancestor) {
+                            paths.push(ancestor.clone());
+                        }
+                    }
+                    break;
+                }
+            }
+            created = time;
+            pid = parent;
+        } else if let Some(cached) = lineage
+            .get(&parent)
+            .filter(|e| e.created < created && e.at.elapsed() < LINEAGE_TTL)
+        {
+            // Parent exited after being observed; preserve its root lineage if creation time precedes child.
+            if !paths.contains(&cached.path) {
+                paths.push(cached.path.clone());
+            }
+            for ancestor in &cached.ancestors {
+                if paths.len() >= MAX_ANCESTORS {
+                    break;
+                }
+                if !paths.contains(ancestor) {
+                    paths.push(ancestor.clone());
+                }
+            }
             break;
-        };
-        if time >= created {
+        } else {
             break;
         }
-        seen.push(parent);
-        paths.push(path);
-        created = time;
-        pid = parent;
     }
+    paths.truncate(MAX_ANCESTORS);
     paths
 }
 
+#[cfg(test)]
+fn ancestors(
+    pid: u32,
+    created: u64,
+    parents: &HashMap<u32, u32>,
+    mut resolve: impl FnMut(u32) -> Option<(u64, String)>,
+) -> Vec<String> {
+    ancestors_with_cache(pid, created, parents, &HashMap::new(), |parent, _| {
+        resolve(parent)
+    })
+}
+
+fn lineage_cache() -> &'static Mutex<LineageByPid> {
+    static LINEAGE: std::sync::LazyLock<Mutex<LineageByPid>> =
+        std::sync::LazyLock::new(Default::default);
+    &LINEAGE
+}
+
+fn remember_lineage(pid: u32, created: u64, path: &str, ancestors: &[String]) {
+    let mut cache = lineage_cache().lock().unwrap_or_else(|e| e.into_inner());
+    prune_lineage_cache(&mut cache);
+    if cache.len() >= MAX_LINEAGE_ENTRIES {
+        return;
+    }
+    let entry = LineageEntry {
+        created,
+        at: Instant::now(),
+        path: normalize_path(path),
+        ancestors: ancestors.iter().map(|path| normalize_path(path)).collect(),
+    };
+    match cache.get(&pid) {
+        Some(prev) if prev.created == created && prev.ancestors.len() > ancestors.len() => {}
+        _ => {
+            cache.insert(pid, entry);
+        }
+    }
+}
+
 fn resolve_ancestors(pid: u32, created: u64) -> Vec<String> {
-    ancestors(pid, created, &parents(), |parent| {
-        image(parent, created).ok().map(|(t, p, _)| (t, p))
+    let parent_map = parents();
+    let snapshot = {
+        let mut cache = lineage_cache().lock().unwrap_or_else(|e| e.into_inner());
+        prune_lineage_cache(&mut cache);
+        cache.clone()
+    };
+    ancestors_with_cache(pid, created, &parent_map, &snapshot, |parent, stamp| {
+        image(parent, stamp).ok().map(|(t, p, _)| (t, p))
     })
 }
 
@@ -332,10 +430,15 @@ fn image(pid: u32, stamp: u64) -> Result<(u64, String, bool), Lookup> {
 // A previously registered flow may predate the first child rule. Revalidate
 // its process instance before consulting the parent table on a policy change.
 pub(crate) fn live_ancestors(pid: u32, created: u64) -> Vec<String> {
-    if !matches!(image(pid,created),Ok((actual,_,_)) if actual==created) {
+    let Ok((actual, path, _)) = image(pid, created) else {
+        return vec![];
+    };
+    if actual != created {
         return vec![];
     }
-    resolve_ancestors(pid, created)
+    let result = resolve_ancestors(pid, created);
+    remember_lineage(pid, created, &path, &result);
+    result
 }
 
 pub(super) fn lookup(flow: FlowTuple, children: bool) -> (Lookup, bool) {
@@ -347,7 +450,9 @@ pub(super) fn lookup(flow: FlowTuple, children: bool) -> (Lookup, bool) {
         match image(pid, stamp) {
             Ok((created, path, hit)) => {
                 let ancestors = if children {
-                    resolve_ancestors(pid, created)
+                    let result = resolve_ancestors(pid, created);
+                    remember_lineage(pid, created, &path, &result);
+                    result
                 } else {
                     vec![]
                 };
@@ -428,5 +533,97 @@ mod tests {
         let (created, _, _) = image(pid, u64::MAX).unwrap();
         assert_eq!(image(pid, created - 1), Err(Lookup::NotFound));
         assert!(live_ancestors(pid, created - 1).is_empty());
+    }
+
+    #[test]
+    fn lineage_cache_preserves_exited_parent_and_rejects_reused_pid() {
+        let parents = HashMap::from([(300, 200), (200, 100)]);
+        let mut lineage = LineageByPid::new();
+        lineage.insert(
+            200,
+            LineageEntry {
+                created: 20,
+                at: Instant::now(),
+                path: r"c:\app\helper.exe".into(),
+                ancestors: vec![r"c:\app\launcher.exe".into()],
+            },
+        );
+        // Helper (200) already exited, so resolve returns None.
+        let found = ancestors_with_cache(300, 30, &parents, &lineage, |_, _| None);
+        assert_eq!(
+            found,
+            vec![
+                r"c:\app\helper.exe".to_string(),
+                r"c:\app\launcher.exe".to_string(),
+            ]
+        );
+        // Child created BEFORE cached parent timestamp -> rejected as PID reuse.
+        assert!(ancestors_with_cache(300, 15, &parents, &lineage, |_, _| None).is_empty());
+        // Live parent (200) whose root (100) exited -> inherits cached root once without duplicates.
+        let partial = HashMap::from([(300, 200)]);
+        let via_live = ancestors_with_cache(300, 30, &partial, &lineage, |pid, _| {
+            (pid == 200).then(|| (20, r"c:\app\helper.exe".to_string()))
+        });
+        assert_eq!(
+            via_live,
+            vec![
+                r"c:\app\helper.exe".to_string(),
+                r"c:\app\launcher.exe".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lineage_cache_normalizes_paths_and_prunes_expired_entries() {
+        let pid = u32::MAX - 10;
+        remember_lineage(
+            pid,
+            1,
+            r"\\?\C:/Apps/IceDesk/Helper.EXE",
+            &[r"C:/Apps/IceDesk/Launcher.EXE".into()],
+        );
+        {
+            let cache = lineage_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.get(&pid).unwrap();
+            assert_eq!(entry.path, r"c:\apps\icedesk\helper.exe");
+            assert_eq!(entry.ancestors, [r"c:\apps\icedesk\launcher.exe"]);
+        }
+
+        let mut cache = LineageByPid::from([(
+            99,
+            LineageEntry {
+                created: 1,
+                at: Instant::now() - LINEAGE_TTL - Duration::from_secs(1),
+                path: "expired".into(),
+                ancestors: Vec::new(),
+            },
+        )]);
+        prune_lineage_cache(&mut cache);
+        assert!(cache.is_empty());
+
+        lineage_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+
+    #[test]
+    fn lineage_cache_updates_are_safe_under_concurrent_writes() {
+        std::thread::scope(|scope| {
+            for worker in 0..8u32 {
+                scope.spawn(move || {
+                    for offset in 0..64u32 {
+                        remember_lineage(
+                            10_000 + worker * 64 + offset,
+                            1,
+                            r"C:/Apps/IceDesk/worker.exe",
+                            &[],
+                        );
+                    }
+                });
+            }
+        });
+        let cache = lineage_cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(cache.len() <= MAX_LINEAGE_ENTRIES);
     }
 }

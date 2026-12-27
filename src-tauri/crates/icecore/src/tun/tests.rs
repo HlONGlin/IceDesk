@@ -380,7 +380,7 @@ async fn tun_dns_filter_returns_a_from_upstream_and_leaves_aaaa_on_upstream() {
         .await
         .unwrap();
         let (_, _, query) = dns_query("example.test", 65);
-        let reply = super::dns::respond(&crate::DnsResolver::from_config(None).unwrap(), &query)
+        let reply = super::dns::respond(&crate::DnsResolver::from_config(None).unwrap(), &query, true)
             .await
             .unwrap();
         assert_eq!(reply[3] & 0x0f, 0);

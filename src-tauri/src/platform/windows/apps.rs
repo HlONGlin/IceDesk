@@ -39,7 +39,7 @@ use winreg::{
 
 use crate::{
     error::{Error, Result},
-    platform::LocalApp,
+    platform::{LocalApp, RelatedProcess},
 };
 
 const MAX_ICON_CACHE_ENTRIES: usize = 512;
@@ -80,6 +80,11 @@ const NOISE_EXECUTABLES: &[&str] = &[
     "widgetservice.exe",
     "applicationframehost.exe",
     "backgroundtaskhost.exe",
+    "rundll32.exe",
+    "werfault.exe",
+    "wermgr.exe",
+    "taskhost.exe",
+    "sppsvc.exe",
     "smartscreen.exe",
     "securityhealthsystray.exe",
     "securityhealthservice.exe",
@@ -710,9 +715,353 @@ pub fn inspect_local_app(path: &Path) -> Result<LocalApp> {
     })
 }
 
+fn is_tracking_noise(proc_name: &str, path: &str) -> bool {
+    let lower = proc_name.to_ascii_lowercase();
+    lower == "explorer.exe" || is_noise_process(proc_name, path)
+}
+
+fn relation_rank(relation: &str) -> u8 {
+    match relation {
+        "child" => 0,
+        "ipc" => 1,
+        _ => 2,
+    }
+}
+
+fn collect_loopback_ipc_peers(seed_and_children: &HashSet<u32>) -> HashSet<u32> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut peers = HashSet::new();
+
+    // IPv4 loopback established TCP pairs
+    let mut v4_size: u32 = 0;
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut v4_size,
+            FALSE,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if v4_size > 0 {
+        let mut buf = vec![0u8; v4_size as usize + 1024];
+        let mut actual = buf.len() as u32;
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                FALSE,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret == 0 {
+            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+            let rows = unsafe {
+                std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+            };
+            let mut endpoints: HashMap<(u32, u16), u32> = HashMap::new();
+            let mut pairs: Vec<(u32, (u32, u16))> = Vec::new();
+            for row in rows {
+                if row.dwState != MIB_TCP_STATE_ESTAB as u32 {
+                    continue;
+                }
+                let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                let remote_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                if !local_ip.is_loopback() || !remote_ip.is_loopback() {
+                    continue;
+                }
+                let local_port = u16::from_be(row.dwLocalPort as u16);
+                let remote_port = u16::from_be(row.dwRemotePort as u16);
+                let pid = row.dwOwningPid;
+                endpoints.insert((row.dwLocalAddr, local_port), pid);
+                pairs.push((pid, (row.dwRemoteAddr, remote_port)));
+            }
+            for (pid, remote_ep) in pairs {
+                if let Some(&peer_pid) = endpoints.get(&remote_ep) {
+                    if peer_pid != pid && seed_and_children.contains(&pid) {
+                        peers.insert(peer_pid);
+                    }
+                }
+            }
+        }
+    }
+
+    // IPv6 loopback established TCP pairs
+    let mut v6_size: u32 = 0;
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut v6_size,
+            FALSE,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if v6_size > 0 {
+        let mut buf = vec![0u8; v6_size as usize + 1024];
+        let mut actual = buf.len() as u32;
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                FALSE,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret == 0 {
+            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
+            let rows = unsafe {
+                std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+            };
+            let mut endpoints: HashMap<([u8; 16], u16), u32> = HashMap::new();
+            let mut pairs: Vec<(u32, ([u8; 16], u16))> = Vec::new();
+            for row in rows {
+                if row.dwState != MIB_TCP_STATE_ESTAB as u32 {
+                    continue;
+                }
+                let local_ip = Ipv6Addr::from(row.ucLocalAddr);
+                let remote_ip = Ipv6Addr::from(row.ucRemoteAddr);
+                if !local_ip.is_loopback() || !remote_ip.is_loopback() {
+                    continue;
+                }
+                let local_port = u16::from_be(row.dwLocalPort as u16);
+                let remote_port = u16::from_be(row.dwRemotePort as u16);
+                let pid = row.dwOwningPid;
+                endpoints.insert((row.ucLocalAddr, local_port), pid);
+                pairs.push((pid, (row.ucRemoteAddr, remote_port)));
+            }
+            for (pid, remote_ep) in pairs {
+                if let Some(&peer_pid) = endpoints.get(&remote_ep) {
+                    if peer_pid != pid && seed_and_children.contains(&pid) {
+                        peers.insert(peer_pid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Silence unused import warnings on type aliases used for size clarity
+    let _ = (size_of::<MIB_TCPROW_OWNER_PID>(), size_of::<MIB_TCP6ROW_OWNER_PID>());
+    peers
+}
+
+pub fn list_related_processes(target: &str, match_kind: &str) -> Result<Vec<RelatedProcess>> {
+    if !matches!(match_kind, "PROCESS_PATH" | "PROCESS_DIR" | "PROCESS_NAME") {
+        return Err(Error::InvalidData);
+    }
+    let normalized_target = normalize_windows_path(target);
+    if normalized_target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_lower = normalized_target.to_lowercase();
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return Ok(Vec::new());
+    }
+    struct SnapGuard(HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _guard = SnapGuard(snapshot);
+
+    let self_pid = std::process::id();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut image_by_pid: HashMap<u32, String> = HashMap::new();
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        let pid = entry.th32ProcessID;
+        if pid > 4 {
+            children_by_parent
+                .entry(entry.th32ParentProcessID)
+                .or_default()
+                .push(pid);
+            if let Some(path) = query_process_image(pid) {
+                image_by_pid.insert(pid, path);
+            }
+        }
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+
+    let mut seed_pids = HashSet::new();
+    let mut seed_dirs = HashSet::new();
+    match match_kind {
+        "PROCESS_DIR" => {
+            let dir = target_lower.trim_end_matches('\\').to_owned();
+            if !dir.is_empty() {
+                seed_dirs.insert(dir.clone());
+                let prefix = format!("{dir}\\");
+                for (&pid, path) in &image_by_pid {
+                    if path.to_lowercase().starts_with(&prefix) {
+                        seed_pids.insert(pid);
+                    }
+                }
+            }
+        }
+        "PROCESS_NAME" => {
+            for (&pid, path) in &image_by_pid {
+                if file_name_of(path).eq_ignore_ascii_case(&target_lower) {
+                    seed_pids.insert(pid);
+                    let dir = dir_of(path).to_lowercase();
+                    if !dir.is_empty() {
+                        seed_dirs.insert(dir);
+                    }
+                }
+            }
+        }
+        _ => {
+            // PROCESS_PATH
+            let dir = dir_of(&normalized_target).to_lowercase();
+            if !dir.is_empty() {
+                seed_dirs.insert(dir);
+            }
+            for (&pid, path) in &image_by_pid {
+                if path_key(path) == path_key(&normalized_target) {
+                    seed_pids.insert(pid);
+                }
+            }
+        }
+    }
+
+    // 1. BFS downward for child/descendant processes (up to 8 levels).
+    let mut child_pids = HashSet::new();
+    let mut queue: VecDeque<(u32, u8)> = seed_pids.iter().map(|&pid| (pid, 0u8)).collect();
+    let mut visited = seed_pids.clone();
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth >= 8 {
+            continue;
+        }
+        if let Some(children) = children_by_parent.get(&pid) {
+            for &child in children {
+                if visited.insert(child) {
+                    child_pids.insert(child);
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+    }
+
+    // 2. Local loopback IPC peers connected to seed or descendant processes.
+    let mut seed_and_children = seed_pids.clone();
+    seed_and_children.extend(child_pids.iter().copied());
+    let ipc_pids = if seed_and_children.is_empty() {
+        HashSet::new()
+    } else {
+        collect_loopback_ipc_peers(&seed_and_children)
+    };
+    let ipc_pids = ipc_pids
+        .into_iter()
+        .filter(|pid| {
+            let Some(snapshot_path) = image_by_pid.get(pid) else {
+                return false;
+            };
+            query_process_image(*pid)
+                .is_some_and(|current_path| path_key(&current_path) == path_key(snapshot_path))
+        })
+        .collect::<HashSet<_>>();
+
+    // 3. Same-directory companion processes.
+    let mut candidates: HashMap<String, RelatedProcess> = HashMap::new();
+    let mut consider = |pid: u32, relation: &str| {
+        if pid <= 4 || pid == self_pid || seed_pids.contains(&pid) {
+            return;
+        }
+        let Some(path) = image_by_pid.get(&pid) else {
+            return;
+        };
+        let proc_name = file_name_of(path);
+        if proc_name.is_empty() || is_tracking_noise(&proc_name, path) {
+            return;
+        }
+        let key = path_key(path);
+        if match_kind == "PROCESS_PATH" && key == path_key(&normalized_target) {
+            return;
+        }
+        if match_kind == "PROCESS_NAME" && proc_name.eq_ignore_ascii_case(&target_lower) {
+            return;
+        }
+        if let Some(existing) = candidates.get_mut(&key) {
+            if relation_rank(relation) < relation_rank(&existing.relation) {
+                existing.relation = relation.to_owned();
+                existing.pid = pid;
+            }
+            return;
+        }
+        candidates.insert(
+            key,
+            RelatedProcess {
+                name: default_display_name(&proc_name),
+                dir: dir_of(path),
+                icon_data_url: extract_icon_data_url(path),
+                process_name: proc_name,
+                path: path.clone(),
+                pid,
+                relation: relation.to_owned(),
+            },
+        );
+    };
+
+    for &pid in &child_pids {
+        consider(pid, "child");
+    }
+    for &pid in &ipc_pids {
+        consider(pid, "ipc");
+    }
+    for dir in &seed_dirs {
+        let prefix = format!("{}\\", dir.trim_end_matches('\\'));
+        for (&pid, path) in &image_by_pid {
+            if path.to_lowercase().starts_with(&prefix) {
+                consider(pid, "same_dir");
+            }
+        }
+    }
+
+    let mut results: Vec<RelatedProcess> = candidates.into_values().collect();
+    results.sort_by(|a, b| {
+        relation_rank(&a.relation)
+            .cmp(&relation_rank(&b.relation))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    results.truncate(100);
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_processes_reject_unknown_match_kind() {
+        assert!(matches!(
+            list_related_processes("C:\\Apps\\IceDesk\\IceDesk.exe", "UNKNOWN"),
+            Err(Error::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn tracking_noise_includes_system_hosts_and_icedesk_components() {
+        assert!(is_tracking_noise("svchost.exe", r"C:\Windows\System32\svchost.exe"));
+        assert!(is_tracking_noise("IceDesk.exe", r"C:\Apps\IceDesk\IceDesk.exe"));
+        assert!(is_tracking_noise("mihomo.exe", r"C:\Apps\IceDesk\mihomo.exe"));
+        assert!(!is_tracking_noise("game.exe", r"C:\Games\game.exe"));
+    }
 
     #[test]
     fn normalizes_windows_extended_paths_and_separators() {

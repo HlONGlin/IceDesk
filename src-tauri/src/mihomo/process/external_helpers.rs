@@ -156,10 +156,13 @@ pub(super) async fn new_active(
         live_selection: None,
         logical_mode: RoutingMode::Rule,
         app_lock_active: false,
+        companion: None,
     })));
     state.status.running = true;
     state.status.core_ready = true;
+    state.status.mihomo_core_ready = true;
     state.status.core_version = Some(version);
+    state.status.bridge_version = None;
     state.status.controller_port = Some(port);
     Ok(())
 }
@@ -341,7 +344,7 @@ pub(super) struct Job(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl Job {
-    fn attach(child: &Child) -> Result<Self> {
+    pub(super) fn attach(child: &Child) -> Result<Self> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

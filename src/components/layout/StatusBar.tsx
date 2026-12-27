@@ -1,7 +1,8 @@
-import { ArrowDown, ArrowUp, Cable, ChevronDown, Cpu, Globe, LoaderCircle, Lock, Route, ShieldCheck } from 'lucide-react';
+import { enginePresentation, runtimePresentation } from '../../lib/runtimePresentation';
+import { ArrowDown, ArrowUp, Cable, ChevronDown, Cpu, GitMerge, Globe, LoaderCircle, Lock, Route, ShieldCheck } from 'lucide-react';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { errorMessage, routeName } from '../../i18n';
+import { errorMessage, isElevationError, routeName } from '../../i18n';
 import { bytes } from '../../lib/format';
 import { desktop } from '../../lib/tauri';
 import { changeCore, copy } from '../../lib/workspaceActions';
@@ -24,19 +25,20 @@ function TrafficRates() {
 export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   const { t } = useTranslation();
   const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
+  const presentation = runtimePresentation(runtime);
   const activatingId = useWorkspace(state => state.activatingId);
   const measuredIp = useWorkspace(state => runtime.activeServerId ? state.testMeasurements.get(runtime.activeServerId) : undefined);
   const coreOperation = useWorkspace(state => state.coreOperation);
   const { appSettings: settings, desktopSettings } = data;
   const tunEnabled = runtime.running && runtime.tunEnabled;
-  const tunSwitchDisabled = Boolean(coreOperation) || (!tunEnabled && (!runtime.coreReady || !data.store.selectedId));
+  const tunReason = coreOperation ? t('tunBusy') : tunEnabled ? undefined
+    : !runtime.coreReady ? t('tunNoCore') : !data.store.selectedId ? t('tunNoNode') : undefined;
   const applyingTun = coreOperation === 'tun';
   const savedTunInactive = desktopSettings.tunEnabled && !tunEnabled;
   const activeAppLocks = (desktopSettings.appLocksEnabled ?? true)
     ? (desktopSettings.appLocks ?? []).filter(rule => rule.enabled).length
     : 0;
-  const nativeCore = runtime.coreVersion?.startsWith('IceCore');
-  const engine = nativeCore ? 'IceCore' : 'Mihomo';
+  const engine = enginePresentation(t, runtime, desktopSettings.coreEngineMode);
   const hasPort = settings.socksEnabled || settings.httpEnabled;
   const ports = desktopSettings.mixedPortEnabled && hasPort ? t('mixedPort') + ' ' + settings.socksPort : [settings.socksEnabled && 'SOCKS ' + settings.socksPort, settings.httpEnabled && 'HTTP ' + settings.httpPort].filter(Boolean).join(' / ');
   const portDetails = [ports, runtime.controllerPort && 'Controller ' + runtime.controllerPort].filter(Boolean).join(' · ');
@@ -48,7 +50,7 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
         if (state.data) state.setDesktop({ ...state.data.desktopSettings, tunEnabled: status.tunEnabled });
         return status;
       } catch (error) {
-        if (!enabled || error !== 'TunNeedsElevation') throw error;
+        if (!enabled || !isElevationError(error)) throw error;
         useWorkspace.getState().open({
           name: 'confirm', text: t('tunelevate'),
           confirm: async () => {
@@ -62,17 +64,17 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
   };
   const displayId = activatingId ?? runtime.activeServerId;
   const node = data.store.servers.find(node => node.id === displayId);
-  const activeName = activatingId ? (node?.name ?? runtime.activeServerName) : runtime.activeServerName;
-  const exitIp = !activatingId && (measuredIp && 'exitIpInfo' in measuredIp ? measuredIp.exitIpInfo : node?.exitIpInfo);
+  const activeName = presentation.mode === 'standalone' ? t(presentation.modeKey) : activatingId ? (node?.name ?? runtime.activeServerName) : runtime.activeServerName;
+  const exitIp = presentation.mode !== 'standalone' && !activatingId && (measuredIp && 'exitIpInfo' in measuredIp ? measuredIp.exitIpInfo : node?.exitIpInfo);
   return <footer className="status-bar" aria-label={t('status')}>
     <div className="status-chip status-port" title={portDetails}><Menu label={ports || '—'} icon={<Cable size={14} />} actions={() => hasPort ? ([['PowerShell', 'powershell'], ['CMD', 'cmd'], ['Bash', 'bash']] as const).map(([label, shell]) => ({ label, run: () => void attempt(async () => {
       await desktop.copyTerminalProxy(shell);
       useWorkspace.getState().toast({ level: 'success', title: 'copied' });
     }) })) : []} /><span className="lan-label" title={settings.allowLan ? t('lanOn') : t('lanOff')}>LAN <i className={'status-dot' + (settings.allowLan ? ' active' : '')} /></span></div>
-    <div className={'status-chip status-tun' + (tunEnabled ? ' is-on' : '')} aria-busy={applyingTun}>
+    <div className={'status-chip status-tun' + (tunEnabled ? ' is-on' : '')} title={tunReason} aria-busy={applyingTun}>
       {applyingTun ? <LoaderCircle size={14} className="spinning" aria-label={t('tunApplying')} /> : <ShieldCheck size={14} />}
       {savedTunInactive ? <Menu label="TUN" actions={[{ label: t('clearSavedTun'), run: () => toggleTun(false), disabled: Boolean(coreOperation) }]} /> : <span>TUN</span>}
-      <IceSwitch label="TUN" checked={tunEnabled} onChange={toggleTun} disabled={tunSwitchDisabled} />
+      <IceSwitch label="TUN" checked={tunEnabled} onChange={toggleTun} disabled={Boolean(tunReason)} />
     </div>
     <label className={'status-chip status-select' + (runtime.systemProxyMode === 'AUTO' || runtime.systemProxyMode === 'PAC' ? ' is-on' : '')} title={t('systemProxy')}><Globe size={14} /><select aria-label={t('systemProxy')} value={runtime.systemProxyMode} onChange={event => {
       const nextMode = event.target.value as SystemProxyMode;
@@ -96,29 +98,27 @@ export default memo(function StatusBar({ data }: { data: Bootstrap }) {
         }
       });
     }}>{desktopSettings.routingProfiles.map(profile => <option key={profile.id} value={profile.id}>{routeName(profile, t)}</option>)}</select><ChevronDown size={12} /></label>
-    {(activeAppLocks > 0 || runtime.appLockActive) && <button
+    {(activeAppLocks > 0 || presentation.coverage !== 'inactive' || presentation.mode === 'standalone') && <button
       type="button"
-      className={'status-chip status-applock' + (runtime.appLockInterceptActive || runtime.appLockActive ? ' is-on' : '')}
-      title={runtime.appLockStandalone
-        ? t('appLockStatusStandaloneHint', { count: activeAppLocks })
-        : runtime.appLockInterceptActive
-          ? t('appLockStatusInterceptHint', { count: activeAppLocks })
-          : t('appLockStatusHint', { count: activeAppLocks })}
-      aria-label={t('appLockTitle')}
+      data-coverage={presentation.coverage}
+      className={'status-chip status-applock' + (presentation.coverage === 'full' || presentation.coverage === 'standalone' ? ' is-on' : '')}
+      title={t('appLockShort', { count: activeAppLocks }) + ' · ' + t(presentation.coverageKey)}
+      aria-label={t('appLockTitle') + ' · ' + t(presentation.coverageKey)}
       onClick={() => useWorkspace.getState().open({ name: 'appLock' })}
     ><Lock size={13} aria-hidden="true" />{t('appLockShort', { count: activeAppLocks })}</button>}
-    <div className={'status-active' + (runtime.running ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : activeName ?? t('noActive')}><i className={'status-dot pulse' + (runtime.running ? ' active' : '')} /><span>{activeName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className="exit-ip" type="button" onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
-    {runtime.running && <button
+    <div className={'status-active' + (presentation.active ? ' is-on' : '')} title={runtime.lastError ? errorMessage(runtime.lastError, t) : activeName ?? t('noActive')}><i className={'status-dot pulse' + (presentation.active ? ' active' : '')} /><span>{activeName ?? t('noActive')}</span>{settings.showPublicIp && exitIp && <button className={'exit-ip' + (presentation.mode !== 'running' ? ' is-cached' : '')} type="button" title={presentation.mode !== 'running' ? `${t('cachedValue')} · ${exitIp}` : exitIp} onClick={() => void attempt(() => copy(exitIp))}>{exitIp}</button>}</div>
+    {(presentation.active || presentation.mode === 'standalone') && <button
       type="button"
-      className={'status-engine' + (nativeCore ? ' status-engine-native' : '')}
-      title={runtime.coreVersion ?? engine}
-      aria-label={t('openCoreEngineSettings', { engine })}
+      className={'status-engine' + (engine.label === 'IceCore' ? ' status-engine-native' : '') + (presentation.standaloneDegraded ? ' is-degraded' : '')}
+      title={engine.detail}
+      aria-label={[t('openCoreEngineSettings', { engine: engine.label }), engine.bridge?.label, engine.bridge?.version, presentation.standaloneDegraded ? t('lockInactive') : undefined].filter(Boolean).join(' · ')}
       onClick={() => useWorkspace.getState().open({ name: 'options', tab: 'resources' })}
-    ><Cpu size={13} aria-hidden="true" />{engine}</button>}
+    ><Cpu size={13} aria-hidden="true" />{engine.label}{engine.bridge && <GitMerge size={12} className="engine-bridge-icon" aria-hidden="true" />}</button>}
     {settings.showTrafficStats && <TrafficRates />}
   </footer>;
 }, (prev, next) =>
   prev.data.appSettings === next.data.appSettings
+  && prev.data.desktopSettings.coreEngineMode === next.data.desktopSettings.coreEngineMode
   && prev.data.desktopSettings.mixedPortEnabled === next.data.desktopSettings.mixedPortEnabled
   && prev.data.desktopSettings.tunEnabled === next.data.desktopSettings.tunEnabled
   && prev.data.desktopSettings.activeRoutingProfileId === next.data.desktopSettings.activeRoutingProfileId

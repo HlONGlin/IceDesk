@@ -3,7 +3,21 @@ use super::*;
 pub(super) fn native_error(error: CoreError) -> Error {
     match error {
         CoreError::Io(error) => Error::Io(error),
-        CoreError::Tun(_) => Error::TunApplyFailed,
+        CoreError::Tun(message)
+            if message == "Wintun auto_route requires a nonzero physical outbound_interface_index" =>
+        {
+            Error::NativeTun(
+                "TUN 自动路由无法启动：未找到有效的物理出站网卡索引。请检查网络连接后重试。"
+                    .into(),
+            )
+        }
+        CoreError::Tun(message) if message.starts_with("Wintun permission denied:") => {
+            Error::NeedElevation
+        }
+        CoreError::Tun(message) if message.starts_with("Wintun library unavailable:") => {
+            Error::WintunMissing
+        }
+        CoreError::Tun(message) => Error::NativeTun(message),
         _ => Error::Mapping("IceCore rejected the runtime configuration"),
     }
 }
@@ -116,22 +130,12 @@ pub(super) fn native_ports(engine: &IceCoreEngine) -> HashSet<u16> {
         .collect()
 }
 
-pub(super) struct NativeActiveGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for NativeActiveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_native_telemetry(
     engine: Arc<IceCoreEngine>,
     mut logs: broadcast::Receiver<icecore::CoreLog>,
     mut mode: watch::Receiver<StreamMode>,
     events: broadcast::Sender<StreamEvent>,
     tun_active: Arc<std::sync::atomic::AtomicBool>,
-    native_active: Arc<std::sync::atomic::AtomicBool>,
     mut last_ifindex: Option<u32>,
     cancel: CancellationToken,
 ) {
@@ -142,9 +146,6 @@ pub(super) async fn pump_native_telemetry(
     const NET_DEBOUNCE: Duration = Duration::from_millis(300);
     const FALLBACK_NET_POLL: Duration = Duration::from_secs(15);
     const MAX_ROAM_RETRIES: u32 = 5;
-
-    native_active.store(true, std::sync::atomic::Ordering::Release);
-    let _active_guard = NativeActiveGuard(native_active);
 
     let telemetry = engine.telemetry().clone();
     let net_notify = Arc::new(tokio::sync::Notify::new());
@@ -158,12 +159,11 @@ pub(super) async fn pump_native_telemetry(
     let mut roam_retry_attempts: u32 = 0;
     let mut next_fallback_poll =
         (!has_os_watcher).then(|| tokio::time::Instant::now() + FALLBACK_NET_POLL);
-    let mut last_fingerprint = tokio::task::spawn_blocking(
-        crate::platform::direct_outbound_network_fingerprint,
-    )
-    .await
-    .ok()
-    .flatten();
+    let mut last_fingerprint =
+        tokio::task::spawn_blocking(crate::platform::direct_outbound_network_fingerprint)
+            .await
+            .ok()
+            .flatten();
     let mut last_totals: Option<(u64, u64, usize)> = None;
     let mut idle_since: Option<tokio::time::Instant> = None;
     let mut eco_armed = false;

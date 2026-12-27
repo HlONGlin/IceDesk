@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub const LABEL: &str = "tray-menu";
-const WIDTH: f64 = 304.0;
+const WIDTH: f64 = 312.0;
 const MIN_HEIGHT: f64 = 240.0;
 const MAX_HEIGHT: f64 = 760.0;
 
@@ -49,39 +49,122 @@ struct MenuState {
 }
 
 fn estimated_height(menu: &TrayMenu) -> f64 {
-    let (row_h, picker_h) = match menu.text_size {
-        TextSize::Small => (28.0, 44.0),
-        TextSize::Medium => (30.0, 46.0),
-        TextSize::Large => (33.0, 50.0),
+    let base: f64 = match menu.text_size {
+        TextSize::Small => 392.0,
+        TextSize::Medium => 408.0,
+        TextSize::Large => 432.0,
     };
-    let mut total: f64 = 12.0; // .tray-menu top + bottom padding
-    for (index, group) in menu.groups.iter().enumerate() {
-        if index > 0 {
-            total += 11.0; // border-top + margin-top + padding-top
-        }
-        let has_picker = group.iter().any(|entry| entry.current.is_some());
-        let gap = if has_picker { 4.0 } else { 2.0 };
-        for (item_idx, entry) in group.iter().enumerate() {
-            if item_idx > 0 {
-                total += gap;
-            }
-            total += if entry.current.is_some() {
-                picker_h
-            } else {
-                row_h
-            };
-        }
-    }
-    (total + 4.0).clamp(MIN_HEIGHT, MAX_HEIGHT)
+    base.clamp(MIN_HEIGHT, MAX_HEIGHT)
 }
 
-fn backdrop_color(menu: &TrayMenu) -> Color {
+#[cfg(windows)]
+fn system_prefers_dark() -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|light| light == 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn system_prefers_dark() -> bool {
+    false
+}
+
+fn prefers_dark_backdrop(menu: &TrayMenu) -> bool {
     if menu.theme == Theme::ObsidianBlack {
-        Color(0x22, 0x22, 0x25, 0xFF)
-    } else if menu.night_mode == NightMode::Enabled {
-        Color(0x2C, 0x2C, 0x2E, 0xFF)
-    } else {
-        Color(0xFF, 0xFF, 0xFF, 0xFF)
+        return true;
+    }
+    match menu.night_mode {
+        NightMode::Enabled => true,
+        NightMode::Disabled => false,
+        NightMode::FollowSystem => system_prefers_dark(),
+        NightMode::Auto => {
+            use chrono::Timelike;
+            let hour = chrono::Local::now().hour();
+            !(7..19).contains(&hour)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_glass_backdrop(window: &WebviewWindow, dark: bool) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *const std::ffi::c_void,
+        cb_data: usize,
+    }
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(isize, *const WindowCompositionAttribData) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(module_name: *const u8) -> isize;
+        fn GetProcAddress(module: isize, proc_name: *const u8) -> *const std::ffi::c_void;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
+    if let Ok(hwnd) = window.hwnd() {
+        let raw_hwnd = hwnd.0 as isize;
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let corner_val: u32 = DWMWCP_ROUND;
+        // ABGR format: pure neutral frosted tint without blue color cast.
+        let accent = AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: 2,
+            gradient_color: if dark { 0x4C_1E_1C_1A } else { 0x26_FF_FF_FF },
+            animation_id: 0,
+        };
+        let data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: (&accent as *const AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if user32 != 0 {
+                let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+                if !proc.is_null() {
+                    let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+                    let _ = set_wca(raw_hwnd, &data);
+                }
+            }
+        }
     }
 }
 
@@ -96,7 +179,7 @@ fn target_height(app: &AppHandle) -> f64 {
         .menu
         .lock()
         .map(|menu| estimated_height(&menu))
-        .unwrap_or(492.0)
+        .unwrap_or(408.0)
 }
 
 fn ensure_window(app: &AppHandle) -> tauri::Result<(WebviewWindow, bool)> {
@@ -104,18 +187,19 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<(WebviewWindow, bool)> {
         return Ok((window, false));
     }
     POPUP_READY.store(false, Ordering::Release);
-    let (height, bg) = app
+    let (height, dark) = app
         .state::<MenuState>()
         .menu
         .lock()
-        .map(|menu| (estimated_height(&menu), backdrop_color(&menu)))
-        .unwrap_or((492.0, Color(0xFF, 0xFF, 0xFF, 0xFF)));
+        .map(|menu| (estimated_height(&menu), prefers_dark_backdrop(&menu)))
+        .unwrap_or((408.0, false));
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#tray".into()))
         .title("IceDesk")
         .inner_size(WIDTH, height)
-        .background_color(bg)
+        .transparent(true)
+        .background_color(Color(0, 0, 0, 0))
         .decorations(false)
-        .shadow(true)
+        .shadow(false)
         .resizable(false)
         .skip_taskbar(true)
         .always_on_top(true)
@@ -124,6 +208,8 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<(WebviewWindow, bool)> {
         .disable_drag_drop_handler()
         .additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS)
         .build()?;
+    #[cfg(windows)]
+    apply_glass_backdrop(&window, dark);
     crate::platform::apply_webview_memory_target(&window);
     if let Ok(mut layout) = app.state::<MenuState>().layout.lock() {
         layout.last_size = None;
@@ -140,14 +226,15 @@ fn position_window(
     if let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y)? {
         let area = monitor.work_area();
         let scale = monitor.scale_factor();
-        let width = ((WIDTH * scale).round() as u32).min(area.size.width);
+        let width = ((WIDTH * scale).round() as u32).min(area.size.width.max(1));
         let max_h = area.size.height.saturating_sub((12.0 * scale).round() as u32);
-        let height = ((logical_height * scale).round() as u32).min(max_h.max(120));
+        let height = ((logical_height * scale).round() as u32)
+            .min(max_h.max(120).min(area.size.height.max(1)));
         let gap = (6.0 * scale).round() as i32;
         let left = area.position.x;
         let top = area.position.y;
-        let right = left + area.size.width as i32 - width as i32;
-        let bottom = top + area.size.height as i32 - height as i32;
+        let right = (left + area.size.width as i32 - width as i32).max(left);
+        let bottom = (top + area.size.height as i32 - height as i32).max(top);
         let x = cursor.x.round() as i32;
         let y = cursor.y.round() as i32;
         let next_x = (x - width as i32 + gap).clamp(left, right);
@@ -161,14 +248,13 @@ fn position_window(
             .state::<MenuState>()
             .layout
             .lock()
-            .map(|mut layout| {
-                let changed = layout.last_size != Some(next_size);
-                layout.last_size = Some(next_size);
-                changed
-            })
+            .map(|layout| layout.last_size != Some(next_size))
             .unwrap_or(true);
         if size_changed {
             window.set_size(next_size)?;
+            if let Ok(mut layout) = app.state::<MenuState>().layout.lock() {
+                layout.last_size = Some(next_size);
+            }
         }
         window.set_position(PhysicalPosition::new(next_x, next_y.clamp(top, bottom)))?;
     }
@@ -178,7 +264,7 @@ fn position_window(
 fn reveal_now(window: &WebviewWindow) -> tauri::Result<()> {
     crate::platform::set_webview_background(window, false);
     window.show()?;
-    window.set_focus()?;
+    let _ = window.set_focus();
     Ok(())
 }
 
@@ -208,7 +294,10 @@ pub(super) fn update(app: &AppHandle, content: TrayMenu) {
             layout.measured_height = None;
         }
     }
-    if app.get_webview_window(LABEL).is_some() {
+    let dark = prefers_dark_backdrop(&content);
+    if let Some(window) = app.get_webview_window(LABEL) {
+        #[cfg(windows)]
+        apply_glass_backdrop(&window, dark);
         let _ = app.emit_to(LABEL, "tray://menu", content);
     }
 }
@@ -222,12 +311,37 @@ pub(super) fn show(app: &AppHandle, cursor: PhysicalPosition<f64>) -> tauri::Res
     if let Ok(mut layout) = app.state::<MenuState>().layout.lock() {
         layout.last_cursor = Some(cursor);
     }
-    let (window, created) = ensure_window(app)?;
+    let (window, created) = match ensure_window(app) {
+        Ok(pair) => pair,
+        Err(err) => {
+            POPUP_WANTS_SHOW.store(false, Ordering::Release);
+            if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+                app_state.core.set_tray_popup_visible(false);
+            }
+            return Err(err);
+        }
+    };
+    #[cfg(windows)]
+    if let Ok(menu) = app.state::<MenuState>().menu.lock() {
+        apply_glass_backdrop(&window, prefers_dark_backdrop(&menu));
+    }
     let logical_height = target_height(app);
-    position_window(app, &window, cursor, logical_height)?;
+    if let Err(err) = position_window(app, &window, cursor, logical_height) {
+        POPUP_WANTS_SHOW.store(false, Ordering::Release);
+        if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+            app_state.core.set_tray_popup_visible(false);
+        }
+        return Err(err);
+    }
 
     if !created && POPUP_READY.load(Ordering::Acquire) {
-        reveal_now(&window)?;
+        if let Err(err) = reveal_now(&window) {
+            POPUP_WANTS_SHOW.store(false, Ordering::Release);
+            if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+                app_state.core.set_tray_popup_visible(false);
+            }
+            return Err(err);
+        }
         return Ok(());
     }
 
@@ -349,8 +463,10 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
     let content = tray_menu_state(window.clone())?;
     let app = window.app_handle();
     if let Some(id) = id {
-        let allowed = matches!(id.as_str(), "proxy-toggle" | "tun-toggle" | "open-main")
-            || (content.core_ready && content.nodes.iter().any(|node| node.id == id))
+        let allowed = matches!(
+            id.as_str(),
+            "proxy-toggle" | "tun-toggle" | "core-toggle" | "open-main"
+        ) || (content.core_ready && content.nodes.iter().any(|node| node.id == id))
             || content
                 .groups
                 .iter()
@@ -366,6 +482,8 @@ pub fn tray_menu_action(window: WebviewWindow, id: Option<String>) -> Result<()>
         if id.starts_with("group:")
             || id == "proxy-toggle"
             || id == "tun-toggle"
+            || id == "core-toggle"
+            || id == "floating-ball"
             || id.starts_with("route:")
             || id.starts_with("node:")
         {

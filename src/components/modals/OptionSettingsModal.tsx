@@ -1,12 +1,13 @@
-import { ArrowDown, ArrowUp } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Cpu, GitMerge, Layers3, Terminal } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { enginePresentation } from '../../lib/runtimePresentation';
 import { desktop } from '../../lib/tauri';
 import { nightModes } from '../../lib/theme';
 import { chooseCore } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
 import type { Bootstrap, GeoVersion } from '../../types/ipc';
-import type { AppSettings, CoreEngineMode, DesktopSettings, NightMode } from '../../types/models';
+import { normalizeEngineMode, type AppSettings, type DesktopSettings, type NightMode } from '../../types/models';
 import { Button, ThemeCards } from '../ui';
 import { FormModal, NumberField, SelectField, Tabs, TextArea, TextField, ToggleField, YamlField, literals, type Choice } from './fields';
 import { GeoList, UpdateProgressCard } from './AboutUpdateModal';
@@ -14,11 +15,11 @@ import { GeoList, UpdateProgressCard } from './AboutUpdateModal';
 const tabs = ['inbound', 'appearance', 'testingSettings', 'systemProxy', 'tunSettings', 'resources'];
 const autostartChoices = [['off', 'off'], ['standard', 'startOnBootStandard'], ['administrator', 'startOnBootAdmin']] as const;
 
-const engineChoices: readonly Choice<CoreEngineMode>[] = [
-  ['AUTO', 'coreEngineAuto'],
-  ['NATIVE', 'coreEngineNative'],
-  ['MIHOMO', 'coreEngineMihomo'],
-];
+const engineChoices = [
+  { mode: 'RUST', title: 'engineRustTitle', description: 'engineRustDescription', tags: ['engineRecommended', 'engineInProcess'], Icon: Cpu },
+  { mode: 'HYBRID', title: 'engineHybrid', description: 'engineHybridDescription', tags: ['engineNativeIngress', 'engineWarmPool'], Icon: Layers3 },
+  { mode: 'MIHOMO', title: 'engineMihomoTitle', description: 'engineMihomoDescription', tags: ['engineClashCompatibility', 'engineAppLockGuard'], Icon: Terminal },
+] as const;
 
 const toolbarShortcutIds = ['reload', 'appLock', 'floatingBall', 'routing', 'dns', 'groups', 'options', 'hotkeys'] as const;
 type ToolbarShortcutId = typeof toolbarShortcutIds[number];
@@ -57,7 +58,8 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   const autostartMode = d.startOnBoot ? (d.startOnBootAsAdmin ? 'administrator' : 'standard') : 'off';
   const hadAdminAutostart = data.desktopSettings.startOnBoot && data.desktopSettings.startOnBootAsAdmin;
   const runtime = useWorkspace(state => state.runtime) ?? data.runtimeStatus;
-  const nativeCore = runtime?.coreVersion?.startsWith('IceCore');
+  const engine = enginePresentation(t, runtime, data.desktopSettings.coreEngineMode);
+  const selectedEngine = normalizeEngineMode(d.coreEngineMode);
   const updateProgress = useWorkspace(state => state.updateProgress);
   const changeApp = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setApp(old => ({ ...old, [key]: value }));
   const changeDesk = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) => setDesk(old => ({ ...old, [key]: value }));
@@ -89,7 +91,11 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
   };
   const apply = async () => {
     const state = useWorkspace.getState();
-    if (Object.keys(desk).length) state.setSnapshot(await desktop.saveDesktop({ ...(state.data ?? data).desktopSettings, ...desk }));
+    if (Object.keys(desk).length) {
+      const next = { ...(state.data ?? data).desktopSettings, ...desk };
+      if (next.coreEngineMode !== undefined) next.coreEngineMode = normalizeEngineMode(next.coreEngineMode);
+      state.setSnapshot(await desktop.saveDesktop(next));
+    }
     if (Object.keys(app).length) state.setSnapshot(await desktop.saveSettings({ ...(useWorkspace.getState().data ?? data).appSettings, ...app }));
   };
   return <FormModal className="option-settings" title={t('options')} onClose={onClose} onSave={apply} disabled={assetBusy}>
@@ -190,8 +196,39 @@ export default function OptionSettingsModal({ data, initialTab, onClose }: { dat
         <div className="full inline-actions"><Button disabled={data.isAdmin || data.platform !== 'windows'} onClick={() => void attempt(() => desktop.restartElevated())}>{t('restartAdmin')}</Button></div>
       </SettingsGroup>}
       {tab === 'resources' && <SettingsGroup>
-        <SelectField label={t('coreEngineMode')} value={d.coreEngineMode ?? 'AUTO'} options={localized(engineChoices)} onChange={value => changeDesk('coreEngineMode', value)} />
-        <p className="full"><strong>Mihomo</strong>{runtime?.running && !nativeCore && runtime.coreVersion && ' ' + runtime.coreVersion}{d.corePath && <><br /><span className="muted">{d.corePath}</span></>}</p>
+        <fieldset className="engine-picker">
+          <legend>{t('coreEngineMode')}</legend>
+          <div className="engine-grid">
+            {engineChoices.map(({ mode, title, description, tags, Icon }) => (
+              <label className="engine-card" key={mode}>
+                <input className="sr-only" type="radio" name="core-engine" value={mode} checked={selectedEngine === mode}
+                  aria-label={t(title)} aria-describedby={'engine-desc-' + mode}
+                  onChange={() => changeDesk('coreEngineMode', mode)} />
+                <span className="engine-card-heading"><Icon size={17} /><strong>{t(title)}</strong>{selectedEngine === mode && <Check size={15} className="engine-check" aria-hidden="true" />}</span>
+                <span className="engine-card-description" id={'engine-desc-' + mode}>{t(description)}</span>
+                <span className="engine-capabilities">{tags.map(tag => <span key={tag}>{t(tag)}</span>)}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <div className="engine-architecture" role="status">
+          <div className="engine-architecture-main"><Cpu size={16} aria-hidden="true" /><span>{t('engineArchitecture')}</span><strong>{engine.label}</strong>
+            {engine.version && <span className="engine-version">{engine.version}</span>}
+            <span className="engine-run-state">{t(runtime?.appLockStandalone && runtime.appLockInterceptActive !== false ? 'standaloneRunning' : runtime?.running ? 'running' : 'stopped')}</span>
+          </div>
+          {engine.bridge && <div className="engine-architecture-bridge">
+            <span className="engine-bridge-badge"><GitMerge size={13} aria-hidden="true" />{engine.bridge.label}</span>
+            {engine.bridge.version && <span className="engine-version">{engine.bridge.version}</span>}
+            {engine.bridge.reason && <span>{engine.bridge.reason}</span>}
+          </div>}
+          {selectedEngine === 'MIHOMO' && (runtime?.mihomoCoreReady === false || (runtime?.mihomoCoreReady === undefined && !runtime?.coreReady)) && <p className="engine-install-hint">
+            {t('engineMihomoInstallHint')}
+          </p>}
+          {selectedEngine === 'HYBRID' && runtime?.mihomoCoreReady === false && <p className="engine-install-hint">
+            {t('engineHybridBridgeHint')}
+          </p>}
+        </div>
+        {d.corePath && <p className="engine-path muted">{d.corePath}</p>}
         <div className="inline-actions full"><Button onClick={() => asset(chooseCore)} disabled={assetBusy}>{t('chooseCore')}</Button><Button onClick={() => asset(async () => useWorkspace.getState().setSnapshot(await desktop.installCore()))} disabled={assetBusy}>{t('downloadCore')}</Button><Button disabled={assetBusy} onClick={() => asset(() => desktop.updateGeo())}>{t('updateGeo')}</Button><Button disabled={assetBusy} onClick={() => asset()}>{t('geoStatus')}</Button></div>
         {updateProgress && updateProgress.target !== 'check' && <div className="full"><UpdateProgressCard progress={updateProgress} /></div>}
         {geo.length > 0 && <GeoList versions={geo} />}

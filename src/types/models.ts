@@ -244,7 +244,16 @@ export interface AppSettings {
   logRetentionDays: number;
 }
 
-export type CoreEngineMode = 'AUTO' | 'NATIVE' | 'MIHOMO';
+export type CoreEngineMode = 'RUST' | 'HYBRID' | 'MIHOMO';
+
+export function normalizeEngineMode(mode?: string | null): CoreEngineMode {
+  switch (mode) {
+    case 'AUTO':
+    case 'HYBRID': return 'HYBRID';
+    case 'MIHOMO': return 'MIHOMO';
+    default: return 'RUST';
+  }
+}
 
 export interface DesktopSettings {
   coreEngineMode?: CoreEngineMode;

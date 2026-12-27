@@ -79,6 +79,9 @@ pub fn core_inputs_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
     desk_a.nav_shortcuts.clone_from(&desk_b.nav_shortcuts);
     desk_a.floating_ball_x = desk_b.floating_ball_x;
     desk_a.floating_ball_y = desk_b.floating_ball_y;
+    desk_a
+        .floating_ball_docked_edge
+        .clone_from(&desk_b.floating_ball_docked_edge);
     &desk_a == desk_b
 }
 
@@ -394,6 +397,7 @@ mod tests {
         after.desktop_settings.nav_shortcuts = vec!["routing".into(), "reload".into()];
         after.desktop_settings.floating_ball_x = Some(120);
         after.desktop_settings.floating_ball_y = Some(240);
+        after.desktop_settings.floating_ball_docked_edge = Some("left".into());
         after.desktop_settings.window_bounds.x = Some(300);
         assert!(core_inputs_unchanged(&before, &after));
     }

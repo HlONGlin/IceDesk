@@ -8,3 +8,5 @@ pub mod traffic;
 pub mod tray;
 pub(crate) mod udp_probe;
 pub mod updater;
+
+pub mod rule_sets;

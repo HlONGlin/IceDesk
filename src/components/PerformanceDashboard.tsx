@@ -70,45 +70,47 @@ export default function PerformanceDashboard() {
           position: fixed;
           bottom: 20px;
           right: 20px;
-          background: rgba(0, 0, 0, 0.85);
-          border: 1px solid rgba(255, 255, 255, 0.2);
-          border-radius: 8px;
+          background: var(--ice-material);
+          border: 1px solid var(--ice-line);
+          border-radius: var(--ice-radius-card);
           padding: 0;
-          font-family: 'Monaco', 'Menlo', monospace;
-          font-size: 12px;
-          color: #0f0;
+          font-family: var(--ice-mono);
+          font-size: var(--ice-tiny);
+          color: var(--ice-text-primary);
           z-index: 10000;
-          backdrop-filter: blur(10px);
-          box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+          backdrop-filter: var(--ice-glass-filter);
+          box-shadow: var(--ice-glass-shadow);
           max-width: 320px;
         }
 
         .dashboard-header {
           padding: 10px 12px;
-          border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+          border-bottom: 1px solid var(--ice-line);
           cursor: pointer;
         }
 
         .dashboard-header button {
           background: none;
           border: none;
-          color: #0f0;
+          color: var(--ice-text-primary);
           display: flex;
           align-items: center;
           gap: 6px;
-          font-size: 12px;
+          font-size: var(--ice-tiny);
           font-family: inherit;
           cursor: pointer;
           width: 100%;
+          border-radius: var(--ice-radius-control);
+          transition: color var(--ice-duration-fast) var(--ice-ease);
         }
 
         .dashboard-header button:hover {
-          color: #0ff;
+          color: var(--ice-primary-text);
         }
 
         .dashboard-header svg {
           flex-shrink: 0;
-          transition: transform 0.2s;
+          transition: transform var(--ice-duration-fast) var(--ice-ease);
         }
 
         .dashboard-content {
@@ -126,7 +128,7 @@ export default function PerformanceDashboard() {
           align-items: center;
           gap: 12px;
           padding: 4px 0;
-          border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+          border-bottom: 1px solid var(--ice-line);
         }
 
         .metric-row:last-child {
@@ -135,23 +137,23 @@ export default function PerformanceDashboard() {
 
         .metric-label {
           flex-shrink: 0;
-          color: rgba(0, 255, 0, 0.7);
+          color: var(--ice-text-secondary);
           min-width: 80px;
         }
 
         .metric-value {
           flex-grow: 1;
           text-align: right;
-          color: #0f0;
+          color: var(--ice-text-primary);
           font-weight: bold;
         }
 
         .metric-value.warning {
-          color: #ff0;
+          color: var(--ice-warning-text);
         }
 
         .metric-value.critical {
-          color: #f00;
+          color: var(--ice-error-text);
         }
       `}</style>
     </div>

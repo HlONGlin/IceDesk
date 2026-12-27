@@ -1,6 +1,16 @@
-import type { AppSettings, DesktopSettings, LocalGroup, ServerStore, Subscription, SystemProxyMode } from './models';
+import type { AppSettings, CoreEngineMode, DesktopSettings, LocalGroup, ServerStore, Subscription, SystemProxyMode } from './models';
 
-export interface RuntimeStatus {
+export interface EngineBridgeStatus {
+  engineMode?: CoreEngineMode;
+  mihomoCoreReady?: boolean;
+  bridgeActive?: boolean;
+  bridgeRole?: string | null;
+  bridgeReason?: string | null;
+  bridgeVersion?: string | null;
+}
+
+export interface RuntimeStatus extends EngineBridgeStatus {
+  activeEngine?: string;
   running: boolean;
   coreReady: boolean;
   coreVersion: string | null;
@@ -69,6 +79,15 @@ export interface LocalApp {
   pid: number | null;
   iconDataUrl: string | null;
 }
+export interface RelatedProcess {
+  name: string;
+  processName: string;
+  path: string;
+  dir: string;
+  pid: number;
+  relation: 'child' | 'same_dir' | 'ipc' | string;
+  iconDataUrl: string | null;
+}
 export interface AppLockDiagnostics {
   policyGeneration: number;
   enabled: boolean;
@@ -84,7 +103,7 @@ export interface AppLockDiagnostics {
   lockedDirectHits: number;
   lockedProxyBlocked: number;
 }
-export interface AppLockStatus {
+export interface AppLockStatus extends EngineBridgeStatus {
   running: boolean;
   proxyRunning?: boolean;
   engine: string;

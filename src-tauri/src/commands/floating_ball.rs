@@ -18,6 +18,14 @@ pub async fn floating_ball_state(app: AppHandle) -> Result<FloatingBallState> {
 }
 
 #[tauri::command]
+pub fn floating_ball_group_nodes(
+    app: AppHandle,
+    group_id: Option<String>,
+) -> Result<Vec<floating_ball::FloatingBallNode>> {
+    floating_ball::group_nodes(&app, group_id)
+}
+
+#[tauri::command]
 pub fn floating_ball_set_expanded(app: AppHandle, expanded: bool) -> Result<FloatingBallState> {
     floating_ball::set_expanded(&app, expanded)
 }
@@ -48,17 +56,29 @@ pub async fn floating_ball_toggle_visible(
     state: State<'_, AppState>,
     enabled: Option<bool>,
 ) -> Result<bool> {
-    let next = match enabled {
-        Some(value) => value,
-        None => !state.database.desktop_settings()?.floating_ball_enabled,
-    };
-    state
+    let saved = state
         .save(&app, false, |snapshot| {
-            snapshot.desktop_settings.floating_ball_enabled = next;
+            let current = &mut snapshot.desktop_settings.floating_ball_enabled;
+            *current = enabled.unwrap_or(!*current);
             Ok(())
         })
         .await?;
-    floating_ball::sync_from_settings(&app, next);
+    let next = saved.desktop_settings.floating_ball_enabled;
+    if next {
+        if let Err(err) = floating_ball::show(&app).await {
+            if !matches!(err, Error::Cancelled) && !floating_ball::is_visible(&app) {
+                state
+                    .save(&app, false, |snapshot| {
+                        snapshot.desktop_settings.floating_ball_enabled = false;
+                        Ok(())
+                    })
+                    .await?;
+            }
+            return Err(err);
+        }
+    } else {
+        floating_ball::hide(&app);
+    }
     Ok(next)
 }
 
@@ -106,8 +126,7 @@ pub async fn floating_ball_toggle_tun(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FloatingBallState> {
-    let enabled = state.database.desktop_settings()?.tun_enabled;
-    state.set_tun(&app, !enabled).await?;
+    state.toggle_tun(&app).await?;
     floating_ball::current_state(&app)
 }
 
@@ -153,9 +172,9 @@ pub async fn floating_ball_lookup_exit_ip(
             let info = results
                 .remove(&active_id)
                 .and_then(|items| {
-                    items
-                        .into_iter()
-                        .find_map(|(kind, res)| matches!(kind, Kind::ExitIp).then_some(res.exit_ip_info))
+                    items.into_iter().find_map(|(kind, res)| {
+                        matches!(kind, Kind::ExitIp).then_some(res.exit_ip_info)
+                    })
                 })
                 .flatten();
             if let Some(ref ip_info) = info {
@@ -225,16 +244,14 @@ pub async fn floating_ball_set_routing_mode(
         .any(|p| p.id == target_profile);
     if has_profile {
         crate::commands::routing::set_route(&app, &state, target_profile).await?;
-    } else if !state.core.is_native_active()
-        && crate::mihomo::config_builder::has_active_app_locks(&state.database.desktop_settings()?)
-    {
-        let snapshot = state.database.base_snapshot()?;
-        state.core.set_mihomo_logical_mode(&snapshot, mode).await?;
     } else {
-        state.core.set_routing_mode(mode).await?;
+        core::set_clash_mode(state.clone(), mode).await?;
     }
-    let payload = floating_ball::current_state(&app)?;
-    floating_ball::emit_current(&app);
+    let mut payload = floating_ball::current_state(&app)?;
+    if !has_profile {
+        payload.routing_mode = crate::commands::monitor::get_clash_mode(state).await?;
+    }
+    let _ = tauri::Emitter::emit_to(&app, floating_ball::LABEL, "floating://state", &payload);
     Ok(payload)
 }
 
@@ -242,24 +259,10 @@ pub async fn floating_ball_set_routing_mode(
 pub async fn floating_ball_ping_nodes(
     app: AppHandle,
     state: State<'_, AppState>,
+    group_id: Option<String>,
 ) -> Result<FloatingBallState> {
     let snapshot = state.database.base_snapshot()?;
-    let selected_group = snapshot.store.selected_group_id.as_deref();
-    let ids: Vec<String> = snapshot
-        .store
-        .servers
-        .iter()
-        .filter(|node| {
-            selected_group.is_none_or(|gid| {
-                node.subscription_id
-                    .as_deref()
-                    .or(node.group_id.as_deref())
-                    == Some(gid)
-            })
-        })
-        .take(24)
-        .map(|node| node.id.clone())
-        .collect();
+    let ids = ping_ids(&snapshot.store.servers, group_id.as_deref());
     if ids.is_empty() {
         return floating_ball::current_state(&app);
     }
@@ -302,4 +305,36 @@ pub async fn floating_ball_hide(app: AppHandle, state: State<'_, AppState>) -> R
         .await?;
     floating_ball::hide(&app);
     Ok(())
+}
+
+fn ping_ids(servers: &[crate::models::ServerProfile], group_id: Option<&str>) -> Vec<String> {
+    // Null or omitted means all groups, independent of the desktop selection.
+    let selected_group = group_id.filter(|id| !id.is_empty() && *id != "ALL");
+    servers
+        .iter()
+        .filter(|node| {
+            selected_group.is_none_or(|gid| {
+                node.subscription_id.as_deref().or(node.group_id.as_deref()) == Some(gid)
+            })
+        })
+        .take(24)
+        .map(|node| node.id.clone())
+        .collect()
+}
+
+#[test]
+fn ping_filter_precedes_limit_and_null_means_all() {
+    let servers: Vec<_> = (0..26)
+        .map(|i| crate::models::ServerProfile {
+            id: i.to_string(),
+            subscription_id: (i == 24).then(|| "sub".into()),
+            group_id: (i == 25).then(|| "local".into()),
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(ping_ids(&servers, None).len(), 24);
+    assert_eq!(ping_ids(&servers, Some("ALL")), ping_ids(&servers, None));
+    assert_eq!(ping_ids(&servers, Some("sub")), ["24"]);
+    assert_eq!(ping_ids(&servers, Some("local")), ["25"]);
+    assert!(ping_ids(&servers, Some("missing")).is_empty());
 }

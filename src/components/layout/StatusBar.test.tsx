@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import '../../i18n';
+import i18n from '../../i18n';
 import { desktop } from '../../lib/tauri';
 import { useWorkspace } from '../../stores/workspace';
 import type { Bootstrap, RuntimeStatus } from '../../types/ipc';
@@ -62,8 +62,8 @@ it('uses the backend result to enable TUN even when bootstrap reports no elevati
   expect(restart).not.toHaveBeenCalled();
 });
 
-it('requests Windows elevation when the backend reports it is needed', async () => {
-  vi.spyOn(desktop, 'setTun').mockRejectedValue('TunNeedsElevation');
+it.each(['NeedElevation', 'TunNeedsElevation'])('requests Windows elevation when the backend reports %s', async error => {
+  vi.spyOn(desktop, 'setTun').mockRejectedValue(error);
   const restart = vi.spyOn(desktop, 'restartElevated').mockResolvedValue(undefined);
   const toggle = renderStatus(running, false, true);
   fireEvent.click(toggle);
@@ -82,12 +82,50 @@ it.each([
   renderStatus({ ...running, coreVersion: version }, false, false);
   const badge = screen.getByRole('button', { name: new RegExp(engine) });
   expect(badge.textContent).toBe(engine);
-  expect(badge.title).toBe(version);
+  expect(badge.title).toContain(version);
   fireEvent.click(badge);
   expect(useWorkspace.getState().modal).toEqual({ name: 'options', tab: 'resources' });
+});
+
+it('shows the active Hybrid bridge and its reason', () => {
+  renderStatus({ ...running, engineMode: 'HYBRID', activeEngine: 'Hybrid', bridgeActive: true, bridgeRole: 'hybrid-compat-pool', bridgeReason: 'Clash overrides' }, false, false);
+  const badge = screen.getByRole('button', { name: new RegExp(i18n.t('bridgeHybridPool')) });
+  expect(badge.textContent).toBe(i18n.t('engineHybrid'));
+  expect(badge.title).toContain('Clash overrides');
 });
 
 it('hides the engine badge while the core is stopped, even with a cached version', () => {
   renderStatus({ ...stopped, coreVersion: 'IceCore 0.1.0 (Rust)' }, false, false);
   expect(screen.queryByRole('button', { name: /IceCore/ })).toBeNull();
+});
+
+it('shows standalone IceCore and explains why TUN needs a node', () => {
+  const toggle = renderStatus({ ...stopped, coreReady: true, appLockStandalone: true, appLockInterceptActive: true }, false, true);
+  expect(screen.getByText(i18n.t('standaloneRunning'))).toBeTruthy();
+  expect(screen.getByText('IceCore')).toBeTruthy();
+  expect(screen.getByRole('button', { name: i18n.t('appLockTitle') + ' · ' + i18n.t('lockStandalone') })).toBeTruthy();
+  expect(toggle.disabled).toBe(true);
+  expect(toggle.closest('[title]')?.getAttribute('title')).toBe(i18n.t('tunNoNode'));
+});
+
+it('marks exit IP as cached when stopped and surfaces degraded standalone App Lock', () => {
+  const base = {
+    store: { servers: [{ id: 'one', name: 'Node 1', exitIpInfo: '1.2.3.4 · JP' }], subscriptions: [], localGroups: [], groupOrder: [], localSort: 'ORIGINAL', selectedId: 'one' },
+    appSettings: { socksPort: 10808, socksEnabled: true, showPublicIp: true },
+    desktopSettings: { tunEnabled: false, routingProfiles: [] },
+    isAdmin: true, wintunReady: true, platform: 'windows', version: 'test',
+  };
+  const stoppedData = { ...base, runtimeStatus: { ...stopped, coreReady: true, activeServerId: 'one' } } as unknown as Bootstrap;
+  useWorkspace.getState().setData(stoppedData);
+  const { unmount } = render(<StatusBar data={stoppedData} />);
+  expect(screen.getByRole('button', { name: '1.2.3.4 · JP' }).classList.contains('is-cached')).toBe(true);
+  unmount();
+
+  const degradedData = {
+    ...base,
+    runtimeStatus: { ...stopped, coreReady: true, activeServerId: 'one', appLockStandalone: true, appLockInterceptActive: false },
+  } as unknown as Bootstrap;
+  useWorkspace.getState().setData(degradedData);
+  render(<StatusBar data={degradedData} />);
+  expect(screen.getByRole('button', { name: /IceCore.*Inactive|IceCore.*未生效/i }).classList.contains('is-degraded')).toBe(true);
 });

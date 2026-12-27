@@ -54,7 +54,13 @@ export function FormModal({ title, description, children, onClose, onSave, saveL
     if (!onSave || lock.current) return;
     lock.current = true;
     setSaving(true);
-    try { await attempt(async () => { await onSave(); onClose(); }); }
+    try {
+      const saved = await attempt(async () => {
+        await onSave();
+        return true;
+      });
+      if (saved) onClose();
+    }
     finally { lock.current = false; setSaving(false); }
   };
   const close = () => { if (!lock.current) onClose(); };

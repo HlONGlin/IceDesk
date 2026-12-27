@@ -80,10 +80,6 @@ pub async fn set_tun_enabled(
     state.set_tun_ui(&app, enabled).await
 }
 
-pub async fn set_tun(app: &AppHandle, state: &AppState, enabled: bool) -> Result<RuntimeStatus> {
-    state.set_tun(app, enabled).await
-}
-
 #[tauri::command]
 pub async fn set_clash_mode(state: State<'_, AppState>, mode: RoutingMode) -> Result<()> {
     let _guard = state.changes.lock().await;

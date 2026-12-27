@@ -40,6 +40,18 @@ pub struct LocalApp {
     pub icon_data_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedProcess {
+    pub name: String,
+    pub process_name: String,
+    pub path: String,
+    pub dir: String,
+    pub pid: u32,
+    pub relation: String,
+    pub icon_data_url: Option<String>,
+}
+
 pub trait PlatformService: Send + Sync {
     fn recover_proxy(&self) -> Result<bool>;
     fn set_system_proxy(&self, config: &ProxyApply) -> Result<()>;
@@ -207,5 +219,17 @@ pub fn app_icon_data_url(path: &str) -> Option<String> {
     {
         let _ = path;
         None
+    }
+}
+
+pub fn list_related_processes(target: &str, match_kind: &str) -> Result<Vec<RelatedProcess>> {
+    #[cfg(windows)]
+    {
+        windows::list_related_processes(target, match_kind)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, match_kind);
+        Ok(Vec::new())
     }
 }

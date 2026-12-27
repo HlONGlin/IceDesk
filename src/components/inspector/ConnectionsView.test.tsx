@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import i18n from '../../i18n';
 import { desktop } from '../../lib/tauri';
@@ -56,3 +56,36 @@ it('keeps one fixed-height row group and resolves the correct connection after v
   expect(body.style.height).toBe('32px');
 });
 
+
+it('queues quick locks against the latest saved rules and warns for name matching', async () => {
+  await i18n.changeLanguage('en');
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(192);
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(192);
+  vi.spyOn(desktop, 'showConnections').mockResolvedValue(undefined);
+  const data = { store: { servers: [] }, desktopSettings: { appLocks: [] } } as unknown as Bootstrap;
+  const connections = ['first', 'second'].map((id, index): ClashConnection => ({
+    id, metadata: { host: id, network: 'tcp', type: 'Mixed', process: id + '.exe',
+      processPath: index ? 'C:/second.exe' : '' },
+    upload: 0, download: 0, start: '2026-01-01T00:00:00Z', chains: [], rule: 'MATCH', rulePayload: '',
+  }));
+  useWorkspace.setState({ data, connections: { connections, uploadTotal: 0, downloadTotal: 0 } });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const save = vi.spyOn(desktop, 'saveAppLocks').mockImplementation(async (_enabled, _close, _strict, rules) => {
+    await pending;
+    return { snapshot: { ...data, desktopSettings: { ...data.desktopSettings, appLocks: rules } },
+      hotUpdated: true, policyGeneration: 1, closedConnections: 0 };
+  });
+  render(<ConnectionsView data={data} running />);
+  for (const name of ['first', 'second']) {
+    fireEvent.contextMenu(await screen.findByRole('button', { name }));
+    const menu = await screen.findByRole('menuitem', { name: i18n.t('appLockThisApp') });
+    fireEvent.keyDown(menu, { key: 'ArrowRight' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: i18n.t('appLockDirectOnly') }));
+  }
+  expect(save).toHaveBeenCalledOnce();
+  release();
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(save.mock.calls[1]![3].map(rule => rule.target)).toEqual(['C:/second.exe', 'first.exe']);
+  expect(useWorkspace.getState().toasts[0]?.detail).toContain(i18n.t('lockNameWarning'));
+});

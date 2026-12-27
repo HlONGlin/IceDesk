@@ -4,8 +4,10 @@ use serde::Serialize;
 pub enum Error {
     #[error("NeedElevation")]
     NeedElevation,
-    #[error("TunNeedsElevation")]
-    TunNeedsElevation,
+    #[error("IceCore TUN: {0}")]
+    NativeTun(String),
+    #[error("IceCore: {0}")]
+    NativeConfig(String),
     #[error("TunApplyFailed")]
     TunApplyFailed,
     #[error("TunStartupTimeout")]
@@ -69,7 +71,8 @@ impl Error {
     pub fn is_tun_setup_failure(&self) -> bool {
         matches!(
             self,
-            Self::TunNeedsElevation
+            Self::NeedElevation
+                | Self::NativeTun(_)
                 | Self::WintunMissing
                 | Self::TunApplyFailed
                 | Self::TunStartupTimeout

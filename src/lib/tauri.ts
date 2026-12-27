@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { AppLockRule, AppSettings, DesktopSettings, LocalGroup, RemoteRoutingRuleSet, RoutingMode, RoutingProfile, RoutingRule, ServerProfile, ServerStore, Subscription, SystemProxyMode } from '../types/models';
-import type { AppLockStatus, Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, LocalApp, NodeTraffic, RuntimeStatus, SaveAppLocksResult, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
+import type { AppLockStatus, Bootstrap, ClashProxy, Events, GeoVersion, GroupConversion, ImportKind, ImportPreview, ImportRequest, LocalApp, NodeTraffic, RelatedProcess, RuntimeStatus, SaveAppLocksResult, Snapshot, UpdateInfo, UwpApp, V2raynPreview, WorkspaceSettings } from '../types/ipc';
 import { ipcMerger } from './ipcMerger';
 
 export { isTauri };
@@ -9,7 +9,9 @@ export const onEvent = <K extends keyof Events>(event: K, callback: (data: Event
 
 export const desktop = {
   // 高频请求 - 使用 IPC 合并器
-  bootstrap: () => ipcMerger.merge('bootstrap', () => invoke<Bootstrap>('bootstrap_state')),
+  bootstrap: (fresh = false) => fresh
+    ? invoke<Bootstrap>('bootstrap_state')
+    : ipcMerger.merge('bootstrap', () => invoke<Bootstrap>('bootstrap_state')),
   trafficTotals: () => ipcMerger.merge('trafficTotals', () => invoke<NodeTraffic>('get_node_traffic_totals')),
 
   // 普通请求 - 直接调用
@@ -58,6 +60,8 @@ export const desktop = {
   exportRules: (rules: RoutingRule[]) => invoke<string>('export_routing_rules', { rules }),
   listLocalApps: () => invoke<LocalApp[]>('list_local_apps'),
   inspectLocalApp: (path: string) => invoke<LocalApp>('inspect_local_app', { path }),
+  listRelatedProcesses: (target: string, matchKind: string) =>
+    invoke<RelatedProcess[]>('list_related_processes', { target, matchKind }),
   getAppIcons: (paths: string[]) => invoke<Record<string, string>>('get_app_icons', { paths }),
   saveAppLocks: (enabled: boolean, closeConnections: boolean, strictUnknown: boolean, rules: AppLockRule[]) =>
     invoke<SaveAppLocksResult>('save_app_locks', { enabled, closeConnections, strictUnknown, rules }),

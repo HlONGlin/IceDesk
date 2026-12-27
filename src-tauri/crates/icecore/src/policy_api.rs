@@ -222,6 +222,11 @@ impl IceCoreEngine {
             });
         self.runtime.telemetry.wait_closed(closing).await
     }
+    pub fn set_find_process(&self, enabled: bool) {
+        self.runtime
+            .update_routing(|routing| routing.find_process = enabled);
+    }
+
     pub fn app_lock_diagnostics(&self) -> AppLockDiagnostics {
         let routing = self.runtime.routing.load();
         let s = &self.runtime.telemetry.stats;

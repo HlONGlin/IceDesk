@@ -155,7 +155,7 @@ async fn socks5_udp_authenticates_associates_and_ends_with_tcp_control() {
         let (finish, finished) = tokio::sync::oneshot::channel();
         let server = async {
             let mut control = tcp.accept().await.unwrap().0;
-            wire_equals(&mut control, b"\x05\x01\x02").await;
+            wire_equals(&mut control, b"\x05\x02\x00\x02").await;
             control.write_all(b"\x05\x02").await.unwrap();
             wire_equals(&mut control, b"\x01\x04user\x04pass").await;
             control.write_all(b"\x01\x00").await.unwrap();
@@ -378,7 +378,7 @@ async fn socks5_authenticates_and_encodes_each_address_kind() {
             let server = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 if auth {
-                    wire_equals(&mut stream, b"\x05\x01\x02").await;
+                    wire_equals(&mut stream, b"\x05\x02\x00\x02").await;
                     stream.write_all(b"\x05\x02").await.unwrap();
                     wire_equals(&mut stream, b"\x01\x04user\x04pass").await;
                     stream.write_all(b"\x01\x00").await.unwrap();
@@ -413,7 +413,7 @@ async fn socks5_reports_failed_authentication() {
         );
         let server = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            wire_equals(&mut stream, b"\x05\x01\x02").await;
+            wire_equals(&mut stream, b"\x05\x02\x00\x02").await;
             stream.write_all(b"\x05\x02").await.unwrap();
             wire_equals(&mut stream, b"\x01\x04user\x04pass").await;
             stream.write_all(b"\x01\x01").await.unwrap();

@@ -75,6 +75,7 @@ pub enum InboundKind {
 /// Metadata attached to every accepted connection for routing & telemetry.
 #[derive(Clone, Debug)]
 pub struct SessionMeta {
+    pub protocol: Option<String>,
     pub id: String,
     pub network: Network,
     pub inbound: InboundKind,

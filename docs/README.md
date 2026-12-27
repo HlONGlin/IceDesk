@@ -18,6 +18,8 @@
 | 2 | [UI_DESIGN_SYSTEM.md](./UI_DESIGN_SYSTEM.md) | **UI 设计系统与 v2rayN 布局融合规范**：IceFlow 5 主题色板、CSS 变量、圆角/字号/动效、桌面主窗口与各弹窗线框图、快捷键表 | 前端 UI 实现 |
 | 3 | [DATA_AND_MIHOMO_SPEC.md](./DATA_AND_MIHOMO_SPEC.md) | **数据模型与 Mihomo 映射规范**：TS/Rust 共享数据结构、IceFlow Backup v1 双向互通、14 协议解析器、Mihomo 配置生成器与 Controller API 契约 | 后端核心 & 协议层 |
 | 4 | [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) | **技术架构与分阶段实现方案**：Tauri v2 工程目录蓝图、Rust 模块划分、IPC Command/Event 清单、Windows 平台原生实现、Milestone 0~6 交付计划与测试方案 | 工程落地 & CI |
+| 5 | [OPTIMIZATION_SHOWCASE.md](./OPTIMIZATION_SHOWCASE.md) | **当前版本优化展示**：工作台截图、双内核与网络能力概览、悬浮球动效示意 | 界面演示 |
+| 6 | [ICEDESK_SHELL_SHOWCASE.md](./ICEDESK_SHELL_SHOWCASE.md) | **隔离式 UI 外壳动效**：不接触本地内核的悬浮球、控制面板和工作台动画演示 | 方案评审 & 录屏素材 |
 
 ---
 

@@ -27,7 +27,7 @@ use crate::{
     inbound,
     outbound::{GroupState, OutboundRegistry},
     router::{RouteLookup, Router},
-    telemetry::{error_kind, CoreLog, Telemetry},
+    telemetry::{CoreLog, Telemetry},
     traits::OutboundResolver,
     tun::{TunHandle, TunPacketDevice},
     types::{InboundKind, SessionMeta, TargetAddr},
@@ -124,12 +124,13 @@ impl Runtime {
 
     fn should_sniff(&self, target: &TargetAddr, tun: bool) -> bool {
         let routing = self.routing.load();
-        target.ip().is_some_and(|ip| {
-            routing.dns.lookup_fake_ip_addr(ip).is_none()
-                && (routing.dns.is_fake_ip(ip)
-                    || Self::overrides_destination(&routing, tun)
-                    || (routing.mode == RoutingMode::Rule && routing.router.has_domain_rules()))
-        })
+        (routing.mode == RoutingMode::Rule && routing.router.has_protocol_rules)
+            || target.ip().is_some_and(|ip| {
+                routing.dns.lookup_fake_ip_addr(ip).is_none()
+                    && (routing.dns.is_fake_ip(ip)
+                        || Self::overrides_destination(&routing, tun)
+                        || (routing.mode == RoutingMode::Rule && routing.router.has_domain_rules()))
+            })
     }
 
     #[cfg(any(feature = "tun", test))]
@@ -453,7 +454,6 @@ impl IceCoreEngine {
 
     /// Checks the compiled configuration without binding sockets or starting tasks.
     pub fn validate_config(config: &CoreConfig) -> Result<()> {
-        #[cfg(all(windows, feature = "tun"))]
         validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
         endpoints(&config.inbound)?;
         compile(config, None, None, &Telemetry::new().logs)?;
@@ -482,9 +482,9 @@ impl IceCoreEngine {
         geo: Option<Arc<GeoMatcher>>,
     ) -> Result<Self> {
         let external_tun = !cfg!(windows) || tun_device.is_some();
-        if !external_tun {
-            validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
-        }
+        // Validate before compiling, binding listeners, or touching either an injected device
+        // or Wintun. Every startup entry point must reject an invalid split-route config here.
+        validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
         let telemetry = Arc::new(Telemetry::new());
         let mut routing = compile(&config, resolver, None, &telemetry.logs)?;
         if let Some(geo) = geo {
@@ -700,14 +700,7 @@ impl IceCoreEngine {
             return Err(CoreError::Closed);
         }
         let mut routing = (**self.runtime.routing.load()).clone();
-        #[cfg(windows)]
-        if !self
-            .runtime
-            .injected_device
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            validate_auto_routes(routing.tun.as_ref(), outbound_interface_index)?;
-        }
+        validate_auto_routes(routing.tun.as_ref(), outbound_interface_index)?;
         rebind_network(&self.runtime, &mut routing, outbound_interface_index)?;
         self.runtime.routing.store(Arc::new(routing));
         self.runtime
@@ -765,7 +758,7 @@ impl IceCoreEngine {
                 .log("info", format_args!("[Core] configuration reloaded")),
             Err(error) => self.runtime.telemetry.log(
                 "warning",
-                format_args!("[Core] configuration reload failed: {}", error_kind(error),),
+                format_args!("[Core] configuration reload failed: {error}"),
             ),
         }
         result
@@ -790,9 +783,9 @@ impl IceCoreEngine {
             if runtime.stop.is_cancelled() {
                 return Err(CoreError::Closed);
             }
-            if !lifecycle.external_tun {
-                validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
-            }
+            // This must run before compile or apply_tun_reload so a rejected reload cannot
+            // create, start, stop, or reconfigure a TUN device.
+            validate_auto_routes(config.tun.as_ref(), config.outbound_interface_index)?;
             let previous_dns = runtime.routing.load().dns.clone();
             let mut routing = compile(
                 &config,
@@ -1147,9 +1140,7 @@ async fn apply_reload(
             != network_generation
         {
             let interface = current.network_interface;
-            if !external_tun {
-                validate_auto_routes(routing.tun.as_ref(), interface)?;
-            }
+            validate_auto_routes(routing.tun.as_ref(), interface)?;
             rebind_network(runtime, &mut routing, interface)?;
         }
         routing.bindings.extend(reused.iter().copied());
@@ -1307,7 +1298,32 @@ fn same_tun_config(left: Option<&TunConfig>, right: Option<&TunConfig>) -> bool 
 mod tun_lifecycle_tests {
     use super::*;
     use crate::inbound::tests::{config, MockResolver};
-    use crate::tun::InMemoryTunDevice;
+    use crate::tun::{InMemoryTunDevice, TunFuture, TunPacketDevice};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct TouchTrackingTunDevice {
+        touches: Arc<AtomicUsize>,
+    }
+
+    impl TunPacketDevice for TouchTrackingTunDevice {
+        fn recv_packet<'a>(&'a mut self, _buffer: &'a mut [u8]) -> TunFuture<'a, Result<usize>> {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(CoreError::Closed) })
+        }
+
+        fn send_packet<'a>(&'a mut self, _packet: &'a [u8]) -> TunFuture<'a, Result<()>> {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(CoreError::Closed) })
+        }
+
+        fn mtu(&self) -> usize {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+            1500
+        }
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -1343,6 +1359,35 @@ mod tun_lifecycle_tests {
             .err()
             .unwrap();
         assert!(error.is_tun_error(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn invalid_auto_route_fails_before_starting_the_tun_device() {
+        let mut cfg = config();
+        cfg.tun = Some(TunConfig {
+            enabled: true,
+            auto_route: true,
+            ..Default::default()
+        });
+        cfg.outbound_interface_index = None;
+        let touches = Arc::new(AtomicUsize::new(0));
+        let device = TouchTrackingTunDevice {
+            touches: touches.clone(),
+        };
+
+        let error = IceCoreEngine::start_with_resolver_and_tun_device(
+            cfg,
+            Arc::new(MockResolver),
+            Some(Box::new(device)),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert!(
+            matches!(error, CoreError::Tun(message) if message.contains("outbound_interface_index"))
+        );
+        assert_eq!(touches.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1667,6 +1712,7 @@ mod tests {
             .await
             .unwrap();
         let meta = SessionMeta {
+            protocol: None,
             id: "routing-test".into(),
             network: crate::Network::Tcp,
             inbound: InboundKind::Mixed,
@@ -2095,6 +2141,7 @@ mod tests {
                 "stale FakeIP {addr} must trigger sniffing"
             );
             let meta = SessionMeta {
+                protocol: None,
                 id: "stale-fake-ip".into(),
                 network: crate::types::Network::Tcp,
                 inbound: InboundKind::Mixed,
@@ -2213,6 +2260,7 @@ mod tests {
         engine.set_geo(Arc::new(geo));
 
         let make_meta = |host: &str| SessionMeta {
+            protocol: None,
             id: host.into(),
             network: crate::types::Network::Tcp,
             inbound: InboundKind::Mixed,
@@ -2264,4 +2312,45 @@ mod tests {
         dns_task.abort();
         engine.stop().await;
     }
+}
+
+type DelayLog = std::collections::HashMap<String, std::collections::VecDeque<serde_json::Value>>;
+static DELAYS: std::sync::OnceLock<std::sync::Mutex<DelayLog>> = std::sync::OnceLock::new();
+
+pub fn record_delay(name: &str, delay: i32) {
+    let mut log = DELAYS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if log.len() >= 4096 && !log.contains_key(name) {
+        if let Some(key) = log.keys().next().cloned() {
+            log.remove(&key);
+        }
+    }
+    let history = log.entry(name.to_owned()).or_default();
+    if history.len() == 8 {
+        history.pop_front();
+    }
+    history.push_back(serde_json::json!({"time":chrono::Utc::now(),"delay":delay}));
+}
+pub fn fill_delay_history(proxies: &mut serde_json::Map<String, serde_json::Value>) {
+    let log = DELAYS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (name, proxy) in proxies {
+        if let Some(history) = log.get(name) {
+            proxy["history"] = serde_json::json!(history);
+        }
+    }
+}
+
+#[test]
+fn delay_log_retains_eight() {
+    for n in 1..=10 {
+        record_delay("history-test", n);
+    }
+    let mut proxies = serde_json::json!({"history-test":{}});
+    fill_delay_history(proxies.as_object_mut().unwrap());
+    assert_eq!(proxies["history-test"]["history"][0]["delay"], 3);
 }

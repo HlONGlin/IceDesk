@@ -116,8 +116,8 @@ const ProfileRow = React.memo(function ProfileRow({
                   <button
                     type="button"
                     className="row-action-btn"
-                    title={t('setActive')}
-                    aria-label={t('setActive')}
+                    title={t('activate')}
+                    aria-label={t('activate')}
                     disabled={!canActivate || isActivating}
                     onClick={() => onActivate(id)}
                   >
@@ -146,7 +146,7 @@ const ProfileRow = React.memo(function ProfileRow({
             <div role="cell" key={cell.id} className="profile-cell col-latency">
               <span className={'profile-latency latency ' + tone + (isTesting ? ' is-testing' : '')} title={full}>
                 {isTesting && <span className="testing-dot" aria-hidden="true" />}
-                {protocol && <span className="latency-protocol">{protocol}</span>}{protocol ? ' ' : ''}{label}
+                {protocol && <span className="latency-protocol">{protocol}</span>}{protocol ? ' ' : ''}<span className="latency-value">{label}</span>
               </span>
             </div>
           );

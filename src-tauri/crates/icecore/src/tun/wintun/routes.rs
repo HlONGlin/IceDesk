@@ -1,8 +1,10 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ptr,
 };
 
+use libloading::Library;
 use windows_sys::Win32::Networking::WinSock::{
     IpDadStateDuplicate, IpDadStateInvalid, IpDadStatePreferred, IpPrefixOriginManual,
     IpSuffixOriginManual, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
@@ -13,12 +15,42 @@ use tokio::time::{sleep, timeout, Duration};
 
 use crate::error::Result;
 
+const DNS_INTERFACE_SETTINGS_VERSION1: u32 = 1;
+const DNS_SETTING_IPV6: u64 = 0x0001;
+const DNS_SETTING_NAMESERVER: u64 = 0x0002;
+
 const SPLIT_ROUTES: [(IpAddr, u8); 4] = [
     (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
     (IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1),
     (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1),
     (IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)), 1),
 ];
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InterfaceGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct DnsInterfaceSettings {
+    version: u32,
+    flags: u64,
+    domain: *mut u16,
+    name_server: *mut u16,
+    search_list: *mut u16,
+    registration_enabled: u32,
+    register_adapter_name: u32,
+    enable_llmnr: u32,
+    query_adapter_name: u32,
+    profile_name_server: *mut u16,
+}
+
+type SetInterfaceDnsSettingsFn =
+    unsafe extern "system" fn(InterfaceGuid, *const DnsInterfaceSettings) -> u32;
 
 // windows-sys gates these netioapi.h declarations behind its NDIS feature.
 // NET_LUID is a union with a 64-bit Value member.
@@ -72,11 +104,16 @@ extern "system" {
     fn InitializeIpForwardEntry(row: *mut RouteRow);
     fn CreateIpForwardEntry2(row: *const RouteRow) -> u32;
     fn DeleteIpForwardEntry2(row: *const RouteRow) -> u32;
+    fn ConvertInterfaceLuidToGuid(
+        interface_luid: *const u64,
+        interface_guid: *mut InterfaceGuid,
+    ) -> u32;
 }
 
 #[derive(Default)]
 pub(super) struct AutoRoutes {
     logs: Option<tokio::sync::broadcast::Sender<crate::CoreLog>>,
+    dns_guid: Option<(InterfaceGuid, [bool; 2])>,
     addresses: Vec<UnicastRow>,
     routes: Vec<RouteRow>,
 }
@@ -86,10 +123,12 @@ impl AutoRoutes {
         luid: u64,
         ipv4: (Ipv4Addr, u8),
         ipv6: Option<(Ipv6Addr, u8)>,
+        dns_hijack: bool,
         logs: tokio::sync::broadcast::Sender<crate::CoreLog>,
     ) -> Result<Self> {
         let mut guard = Self {
             logs: Some(logs),
+            dns_guid: None,
             routes: vec![],
             addresses: vec![],
         };
@@ -112,7 +151,44 @@ impl AutoRoutes {
             check(unsafe { CreateIpForwardEntry2(&route) })?;
             guard.routes.push(route);
         }
+        if dns_hijack {
+            guard.configure_dns(luid, ipv4, ipv6);
+        }
         Ok(guard)
+    }
+
+    fn configure_dns(&mut self, luid: u64, ipv4: (Ipv4Addr, u8), ipv6: Option<(Ipv6Addr, u8)>) {
+        let mut guid = InterfaceGuid::default();
+        if let Err(error) = check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) }) {
+            self.log_warn(format_args!(
+                "[TUN] could not resolve adapter GUID for DNS setup: {error}"
+            ));
+            return;
+        }
+        let v4_dns = dns_peer_ipv4(ipv4.0, ipv4.1).to_string();
+        let v6_dns = ipv6
+            .map(|(ip, prefix)| dns_peer_ipv6(ip, prefix).to_string())
+            .unwrap_or_default();
+        // Track IPv4 independently so a failed IPv6 write cannot prevent cleanup.
+        if let Err(error) = set_interface_dns(guid, &v4_dns, false) {
+            self.log_warn(format_args!(
+                "[TUN] could not configure Wintun DNS servers ({v4_dns}): {error}"
+            ));
+            return;
+        }
+        self.dns_guid = Some((guid, [true, false]));
+        if ipv6.is_some() {
+            match set_interface_dns(guid, &v6_dns, true) {
+                Ok(()) => self.dns_guid = Some((guid, [true, true])),
+                Err(error) => self.log_warn(format_args!("[TUN] IPv6 DNS setup failed: {error}")),
+            }
+        }
+    }
+
+    fn log_warn(&self, args: std::fmt::Arguments<'_>) {
+        if let Some(logs) = &self.logs {
+            crate::telemetry::emit_log(logs, "warning", args);
+        }
     }
 
     fn add_address(&mut self, luid: u64, ip: IpAddr, prefix: u8) -> io::Result<()> {
@@ -194,13 +270,36 @@ fn remove_owned<T>(rows: &mut Vec<T>, mut delete: impl FnMut(&T) -> u32) -> Opti
 
 impl AutoRoutes {
     pub(super) fn cleanup(&mut self) -> io::Result<()> {
+        let dns = self.clear_dns(|guid, v6| set_interface_dns(guid, "", v6));
         let route = remove_owned(&mut self.routes, |row| unsafe {
             DeleteIpForwardEntry2(row)
         });
         let address = remove_owned(&mut self.addresses, |row| unsafe {
             DeleteUnicastIpAddressEntry(row)
         });
-        check(route.or(address).unwrap_or_default())
+        dns.and(check(route.or(address).unwrap_or_default()))
+    }
+
+    fn clear_dns(
+        &mut self,
+        mut clear: impl FnMut(InterfaceGuid, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some((guid, pending)) = &mut self.dns_guid else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for (index, dirty) in pending.iter_mut().enumerate() {
+            if *dirty {
+                match clear(*guid, index == 1) {
+                    Ok(()) => *dirty = false,
+                    Err(error) => result = Err(error),
+                }
+            }
+        }
+        if !pending.iter().any(|dirty| *dirty) {
+            self.dns_guid = None;
+        }
+        result
     }
 }
 
@@ -267,9 +366,106 @@ fn check(status: u32) -> io::Result<()> {
     }
 }
 
+fn dns_peer_ipv4(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let raw = u32::from(ip);
+    if prefix < 31 {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let network = raw & mask;
+        let broadcast = network | !mask;
+        if let Some(next) = raw
+            .checked_add(1)
+            .filter(|&candidate| candidate < broadcast)
+        {
+            return Ipv4Addr::from(next);
+        }
+        if let Some(prev) = raw.checked_sub(1).filter(|&candidate| candidate > network) {
+            return Ipv4Addr::from(prev);
+        }
+    }
+    if raw == u32::from(Ipv4Addr::new(10, 255, 255, 2)) {
+        Ipv4Addr::new(10, 255, 255, 1)
+    } else {
+        Ipv4Addr::new(10, 255, 255, 2)
+    }
+}
+
+fn dns_peer_ipv6(ip: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+    let raw = u128::from(ip);
+    if prefix < 127 {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        };
+        let network = raw & mask;
+        let last = network | !mask;
+        if let Some(next) = raw.checked_add(1).filter(|&candidate| candidate < last) {
+            return Ipv6Addr::from(next);
+        }
+        if let Some(prev) = raw.checked_sub(1).filter(|&candidate| candidate > network) {
+            return Ipv6Addr::from(prev);
+        }
+    }
+    Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2)
+}
+
+fn set_interface_dns(guid: InterfaceGuid, servers: &str, ipv6: bool) -> io::Result<()> {
+    let library = unsafe { Library::new("iphlpapi.dll") }
+        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error.to_string()))?;
+    let set_dns =
+        *unsafe { library.get::<SetInterfaceDnsSettingsFn>(b"SetInterfaceDnsSettings\0") }
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error.to_string()))?;
+
+    let mut wide: Vec<u16> = servers.encode_utf16().chain(std::iter::once(0)).collect();
+    let settings = DnsInterfaceSettings {
+        version: DNS_INTERFACE_SETTINGS_VERSION1,
+        flags: DNS_SETTING_NAMESERVER | if ipv6 { DNS_SETTING_IPV6 } else { 0 },
+        domain: ptr::null_mut(),
+        name_server: wide.as_mut_ptr(),
+        search_list: ptr::null_mut(),
+        registration_enabled: 0,
+        register_adapter_name: 0,
+        enable_llmnr: 0,
+        query_adapter_name: 0,
+        profile_name_server: ptr::null_mut(),
+    };
+    check(unsafe { set_dns(guid, &settings) })?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_cleanup_retries_only_failed_family() {
+        let mut guard = AutoRoutes {
+            logs: None,
+            routes: vec![],
+            addresses: vec![],
+            dns_guid: Some((InterfaceGuid::default(), [true, true])),
+        };
+        assert!(guard
+            .clear_dns(|_, v6| if v6 {
+                Err(io::Error::other("busy"))
+            } else {
+                Ok(())
+            })
+            .is_err());
+        assert!(matches!(guard.dns_guid, Some((_, [false, true]))));
+        guard
+            .clear_dns(|_, v6| {
+                assert!(v6);
+                Ok(())
+            })
+            .unwrap();
+        assert!(guard.dns_guid.is_none());
+    }
 
     #[test]
     fn cleanup_retries_only_failed_entries_in_reverse_order() {
@@ -329,5 +525,31 @@ mod tests {
                 assert_eq!(route.next_hop.Ipv6.sin6_addr.u.Byte, [0; 16]);
             }
         }
+    }
+
+    #[test]
+    fn dns_peer_addresses_pick_in_subnet_peer() {
+        assert_eq!(
+            dns_peer_ipv4(Ipv4Addr::new(10, 255, 255, 1), 30),
+            Ipv4Addr::new(10, 255, 255, 2)
+        );
+        assert_eq!(
+            dns_peer_ipv4(Ipv4Addr::new(10, 255, 255, 2), 30),
+            Ipv4Addr::new(10, 255, 255, 1)
+        );
+        assert_eq!(
+            dns_peer_ipv4(Ipv4Addr::new(172, 19, 0, 1), 30),
+            Ipv4Addr::new(172, 19, 0, 2)
+        );
+        assert_eq!(
+            dns_peer_ipv6("fdfe:dcba:9876::1".parse().unwrap(), 64),
+            "fdfe:dcba:9876::2".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn dns_interface_settings_matches_win32_abi_size() {
+        assert_eq!(std::mem::size_of::<DnsInterfaceSettings>(), 64);
     }
 }

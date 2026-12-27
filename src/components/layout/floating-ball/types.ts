@@ -1,6 +1,8 @@
 import type { Language, NightMode, RoutingMode, SystemProxyMode, TextSize, Theme } from '../../../types/models';
+import type { EngineBridgeStatus } from '../../../types/ipc';
 
-export type BallState = 'IDLE_BALL' | 'HOVER_CAPSULE' | 'DRAGGING' | 'EDGE_DOCKED' | 'PANEL_OPEN';
+export type BallWindowMode = 'IDLE_BALL' | 'HOVER_CAPSULE' | 'EDGE_DOCKED' | 'PANEL_OPEN';
+export type BallState = BallWindowMode | 'DRAGGING';
 export type DockEdge = 'left' | 'right' | null;
 export type TrafficSubState = 'SILENT' | 'ACTIVE' | 'BURST' | 'DISCONNECTED';
 
@@ -22,8 +24,11 @@ export interface FloatingBallGroup {
   name: string;
 }
 
-export interface FloatingBallState {
+export interface FloatingBallState extends EngineBridgeStatus {
   running: boolean;
+  appLockStandalone?: boolean;
+  appLockInterceptActive?: boolean;
+  activeEngine?: string;
   engineName: string;
   activeServerId: string | null;
   activeServerName: string | null;
@@ -38,7 +43,7 @@ export interface FloatingBallState {
   groups: FloatingBallGroup[];
   quickNodes: FloatingBallNode[];
   expanded: boolean;
-  windowMode?: BallState;
+  windowMode?: BallWindowMode;
   dragging?: boolean;
   dockedEdge: DockEdge;
   peeking: boolean;

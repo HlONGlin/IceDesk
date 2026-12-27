@@ -71,8 +71,10 @@ export function useTauriEvents() {
     const resume = () => {
       if (document.hidden) return;
       imports();
-      if (useWorkspace.getState().data) refreshTraffic();
-      else update();
+      if (useWorkspace.getState().data) {
+        refreshTraffic();
+        reconcile();
+      } else update();
     };
 
     document.addEventListener('visibilitychange', resume);
@@ -109,10 +111,32 @@ export function useTauriEvents() {
       useWorkspace.setState({ connections });
     });
 
+    const applyRuntime = (runtime: NonNullable<typeof set.runtime>) => {
+      if (alive) useWorkspace.setState({ runtime, ...(runtime.running ? {} : { traffic: undefined, connections: undefined }) });
+    };
+    const statusListener = onEvent('runtime://status', applyRuntime);
+    // Wait for initial data and the listener. On resume, bypass any bootstrap
+    // started before suspension and ignore replies overtaken by events or another resume.
+    let unsubscribe: (() => void) | undefined;
+    let reconciliationId = 0;
+    const reconcile = () => {
+      const { data, runtime } = useWorkspace.getState();
+      if (!data) return;
+      unsubscribe?.();
+      unsubscribe = undefined;
+      const id = ++reconciliationId;
+      void desktop.bootstrap(true).then(snapshot => {
+        if (id === reconciliationId && useWorkspace.getState().runtime === runtime) applyRuntime(snapshot.runtimeStatus);
+      }).catch(() => {});
+    };
+    void statusListener.then(() => {
+      if (!alive) return;
+      if (useWorkspace.getState().data) reconcile();
+      else unsubscribe = useWorkspace.subscribe(reconcile);
+    }).catch(() => {});
+
     const listeners = [
-      onEvent('runtime://status', runtime =>
-        useWorkspace.setState({ runtime, ...(runtime.running ? {} : { traffic: undefined, connections: undefined }) })
-      ),
+      statusListener,
       onEvent('runtime://traffic', traffic => batcher.add('traffic', traffic)),
       onEvent('traffic://totals-changed', refreshTraffic),
       onEvent('monitor://log', entries => logBatcher.add('logs', entries)),
@@ -149,6 +173,7 @@ export function useTauriEvents() {
 
     return () => {
       alive = false;
+      unsubscribe?.();
       clearTimeout(refresh);
       batcher.clear();
       logBatcher.clear();

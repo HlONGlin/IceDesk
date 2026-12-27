@@ -39,6 +39,7 @@ fn udp_queue_drops_are_counted_and_warnings_are_limited_by_queue() {
 fn register(telemetry: &Arc<Telemetry>, id: &str) -> Connection {
     telemetry.register(
         &SessionMeta {
+            protocol: None,
             id: id.into(),
             network: Network::Tcp,
             inbound: InboundKind::Http,

@@ -35,6 +35,7 @@ fn identity(path: &str) -> Identity {
 }
 fn session(id: &str, network: Network) -> SessionMeta {
     SessionMeta {
+        protocol: None,
         id: id.into(),
         source: "127.0.0.1:0".parse().unwrap(),
         target: TargetAddr::Domain("example.test".into(), 443),

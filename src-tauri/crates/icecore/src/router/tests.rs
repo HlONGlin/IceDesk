@@ -180,6 +180,7 @@ fn rule(kind: RuleKind, value: &str, target: &str) -> RuleConfig {
 
 fn session(target: TargetAddr) -> SessionMeta {
     SessionMeta {
+        protocol: None,
         id: "session".into(),
         network: Network::Tcp,
         inbound: InboundKind::Mixed,
@@ -571,4 +572,18 @@ fn negated_destination_rules_defer_on_cache_miss_but_respect_earlier_matches() {
                 RouteLookup::Matched(d) if d.target == "NEGATED"));
         }
     }
+}
+
+#[test]
+fn protocol_requires_sniffed_match() {
+    let router = Router::new(
+        RoutingMode::Rule,
+        "DEFAULT".into(),
+        &[rule(RuleKind::And, "NETWORK=tcp\nPROTOCOL=TLS", "MATCHED")],
+    )
+    .unwrap();
+    let mut meta = domain("example.test", 443);
+    assert_ne!(router.route(&meta).target, "MATCHED");
+    meta.protocol = Some("tls".into());
+    assert_eq!(router.route(&meta).target, "MATCHED");
 }

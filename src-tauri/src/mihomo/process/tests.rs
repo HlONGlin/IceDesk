@@ -83,16 +83,23 @@
 
         let mut snapshot = socks_snapshot(1080);
         snapshot.desktop_settings.core_path = Some(path.into());
-        snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Native;
-        assert!(core.start(&snapshot).await.unwrap().core_ready);
-        core.stop().await;
-        assert!(core.status(Some(path)).await.core_ready);
-
+        snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Rust;
+        let started = core.start(&snapshot).await.unwrap();
+        assert!(started.core_ready);
+        assert_eq!(started.engine_mode, CoreEngineMode::Rust);
+        assert_eq!(started.active_engine, "IceCore");
+        assert!(!started.bridge_active);
         snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Mihomo;
         assert!(matches!(
             core.start(&snapshot).await,
             Err(Error::CoreMissing)
         ));
+        let preserved = core.status(Some(path)).await;
+        assert!(preserved.running && preserved.core_ready && core.is_native_active());
+        core.stop().await;
+        assert!(!core.is_native_active());
+        assert!(core.status(Some(path)).await.core_ready);
+        core.set_engine_mode(CoreEngineMode::Mihomo).await;
         assert!(!core.status(Some(path)).await.core_ready);
 
         let external = directory.path().join("custom-core.exe");
@@ -105,20 +112,63 @@
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn invalid_local_wintun_does_not_shadow_matching_resource() {
+        if icecore_adapter::wintun_override_path().is_some() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("core");
+        let assets = root.path().join("resources");
+        std::fs::create_dir(&assets).unwrap();
+        let core = CoreManager::new(local.clone(), assets.clone()).unwrap();
+        std::fs::write(local.join("wintun.dll"), b"truncated").unwrap();
+        let mut header = [0u8; 70];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 64;
+        header[64..66].copy_from_slice(b"PE");
+        header[68] = 0x64;
+        header[69] = if cfg!(target_arch = "aarch64") { 0xaa } else { 0x86 };
+        let bundled = assets.join("wintun.dll");
+        std::fs::write(&bundled, header).unwrap();
+        assert_eq!(core.asset_path("wintun.dll"), Some(bundled));
+        std::fs::write(local.join("wintun.dll"), header).unwrap();
+        assert_eq!(core.asset_path("wintun.dll"), Some(local.join("wintun.dll")));
+    }
+
+    #[test]
+    fn native_tun_errors_keep_actionable_causes() {
+        for (detail, expected) in [
+            ("Wintun permission denied: access denied (os error 5)", Error::NeedElevation),
+            ("Wintun library unavailable: could not load Wintun library", Error::WintunMissing),
+            ("route conflict", Error::NativeTun("route conflict".into())),
+        ] {
+            let error = native_error(CoreError::Tun(detail.into()));
+            assert!(error.is_tun_setup_failure());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        assert!(!native_error(CoreError::InvalidConfig("rule".into())).is_tun_setup_failure());
+    }
+
     #[tokio::test]
-    async fn auto_uses_external_fallback_for_raw_yaml_only() {
+    async fn three_engine_modes_report_clear_status_and_bridge_requirements() {
         let directory = tempfile::tempdir().unwrap();
         let core = CoreManager::new(
             directory.path().join("core"),
             directory.path().join("assets"),
         )
         .unwrap();
+        // Hybrid mode runs pure IceCore fast path with Mihomo compat pool on standby for standard nodes.
         let mut snapshot = socks_snapshot(1080);
-        snapshot.store.servers[0].network = "unsupported-transport".into();
-        assert!(matches!(
-            core.start(&snapshot).await,
-            Err(Error::Mapping(_))
-        ));
+        snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Hybrid;
+        let hybrid_status = core.start(&snapshot).await.unwrap();
+        assert_eq!(hybrid_status.engine_mode, CoreEngineMode::Hybrid);
+        assert_eq!(hybrid_status.active_engine, "Hybrid");
+        assert!(!hybrid_status.bridge_active);
+        core.stop().await;
+
+        // Raw YAML override in Hybrid mode attempts Mihomo compat pool / fallback when mihomo is absent.
         snapshot.desktop_settings.config_override_yaml_enabled = true;
         snapshot.desktop_settings.config_override_yaml = "log-level: warning".into();
         assert!(matches!(
@@ -126,11 +176,58 @@
             Err(Error::CoreMissing)
         ));
         assert!(core.status(None).await.core_ready);
-        snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Native;
+
+        // Rust default mode explicitly explains why Mihomo compatibility bridge is needed when missing.
+        snapshot.desktop_settings.core_engine_mode = CoreEngineMode::Rust;
         assert!(matches!(
             core.start(&snapshot).await,
-            Err(Error::Mapping(_))
+            Err(Error::NativeConfig(_))
         ));
+    }
+
+    #[test]
+    fn loopback_socks_port_parses_top_level_and_split_listeners() {
+        let mixed = serde_json::json!({ "mixed-port": 10808 });
+        assert_eq!(mihomo_loopback_socks_port(&mixed), Some(10808));
+
+        let split = serde_json::json!({
+            "listeners": [
+                { "name": "local-http", "type": "http", "port": 10809 },
+                { "name": "local-socks", "type": "socks", "port": 10810 }
+            ]
+        });
+        assert_eq!(mihomo_loopback_socks_port(&split), Some(10810));
+
+        let http_only = serde_json::json!({
+            "listeners": [{ "name": "local-http", "type": "http", "port": 10809 }]
+        });
+        assert_eq!(mihomo_loopback_socks_port(&http_only), None);
+    }
+
+    #[test]
+    fn bridge_sidecar_config_seals_listeners_dns_and_prevents_double_routing() {
+        let mut snapshot = socks_snapshot(1080);
+        snapshot.desktop_settings.mixed_port_enabled = false;
+        snapshot.desktop_settings.tun_enabled = true;
+        snapshot.app_settings.allow_lan = true;
+        snapshot.app_settings.socks_username = "u".into();
+        snapshot.app_settings.socks_password = "p".into();
+
+        let cfg =
+            MihomoBridgeSidecar::build_config(&snapshot, 19090, 19091, "sec", false).unwrap();
+        assert_eq!(cfg["bind-address"], serde_json::json!("127.0.0.1"));
+        assert_eq!(cfg["allow-lan"], serde_json::json!(false));
+        assert_eq!(cfg["tun"]["enable"], serde_json::json!(false));
+        assert!(cfg.get("socks-port").is_none());
+        assert!(cfg.get("mixed-port").is_none());
+        assert!(cfg.get("authentication").is_none());
+        assert!(cfg["dns"].get("listen").is_none());
+        let listeners = cfg["listeners"].as_array().unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0]["type"], serde_json::json!("socks"));
+        assert_eq!(listeners[0]["port"], serde_json::json!(19091));
+        assert_eq!(listeners[0]["proxy"], serde_json::json!("PROXY"));
+        assert_eq!(cfg["rules"], serde_json::json!(["MATCH,PROXY"]));
     }
 
     #[tokio::test]
@@ -246,10 +343,9 @@
                 .await
                 .unwrap();
             assert!(started.running && started.core_ready && !started.tun_enabled);
-            assert_eq!(
-                started.core_version.as_deref(),
-                Some("IceCore 0.1.0 (Rust)")
-            );
+            assert_eq!(started.core_version.as_deref(), Some("IceCore 0.1.0"));
+            assert!(!started.mihomo_core_ready);
+            assert_eq!(started.bridge_version, None);
             assert_eq!(started.controller_port, None);
             assert_eq!(core.status(None).await, started);
             assert_eq!(core.try_status(None), Some(started.clone()));
@@ -353,6 +449,20 @@
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn runtime_status_exposes_separate_mihomo_and_bridge_versions() {
+        let status = RuntimeStatus {
+            mihomo_core_ready: true,
+            bridge_version: Some("1.2.3".into()),
+            app_lock_intercept_active: true,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(status).unwrap();
+        assert_eq!(value["mihomoCoreReady"], true);
+        assert_eq!(value["bridgeVersion"], "1.2.3");
+        assert_eq!(value["appLockInterceptActive"], true);
     }
 
     #[tokio::test]

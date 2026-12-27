@@ -124,7 +124,9 @@ fn extract_smux(node: &ServerProfile) -> Option<SmuxConfig> {
     if raw.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
         return None;
     }
-    let brutal = raw.get("brutal-opts").and_then(serde_json::Value::as_object);
+    let brutal = raw
+        .get("brutal-opts")
+        .and_then(serde_json::Value::as_object);
     let brutal_enabled = brutal
         .and_then(|b| b.get("enabled"))
         .and_then(serde_json::Value::as_bool)
@@ -198,7 +200,8 @@ fn build_transport(node: &ServerProfile) -> Option<Option<TransportConfig>> {
                     }
                 }
             }
-            if !node.host.trim().is_empty() && !headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+            if !node.host.trim().is_empty()
+                && !headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
             {
                 headers.insert("Host".into(), node.host.trim().to_owned());
             }
@@ -317,7 +320,11 @@ fn build_transport(node: &ServerProfile) -> Option<Option<TransportConfig>> {
                 for (k, v) in raw_headers {
                     if let Some(val) = v.as_str() {
                         headers.insert(k.clone(), val.to_owned());
-                    } else if let Some(first) = v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_str) {
+                    } else if let Some(first) = v
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(serde_json::Value::as_str)
+                    {
                         headers.insert(k.clone(), first.to_owned());
                     }
                 }
@@ -590,7 +597,12 @@ fn clash_profile_unsupported_reason(node: &ServerProfile) -> Option<String> {
             !p.is_empty()
                 && !matches!(
                     p.as_str(),
-                    "obfs" | "obfs-local" | "simple-obfs" | "v2ray-plugin" | "shadow-tls" | "shadowtls"
+                    "obfs"
+                        | "obfs-local"
+                        | "simple-obfs"
+                        | "v2ray-plugin"
+                        | "shadow-tls"
+                        | "shadowtls"
                 )
         })
     {
@@ -611,7 +623,9 @@ fn clash_profile_unsupported_reason(node: &ServerProfile) -> Option<String> {
         .is_some_and(|value| {
             let value = value.to_ascii_lowercase();
             match node.protocol {
-                Protocol::Socks => matches!(value.as_str(), "socks" | "socks5" | "socks4" | "socks4a"),
+                Protocol::Socks => {
+                    matches!(value.as_str(), "socks" | "socks5" | "socks4" | "socks4a")
+                }
                 Protocol::Shadowsocks => matches!(value.as_str(), "ss" | "shadowsocks"),
                 Protocol::Trojan => value == "trojan",
                 Protocol::Vless => value == "vless",
@@ -898,7 +912,8 @@ pub fn server_to_outbound(
                         .and_then(|raw| raw.get("type"))
                         .and_then(serde_json::Value::as_str)
                         .and_then(|t| {
-                            if t.eq_ignore_ascii_case("socks4") || t.eq_ignore_ascii_case("socks4a") {
+                            if t.eq_ignore_ascii_case("socks4") || t.eq_ignore_ascii_case("socks4a")
+                            {
                                 Some(4)
                             } else {
                                 None
@@ -1054,7 +1069,9 @@ pub fn server_to_outbound(
                 .clash_config
                 .as_ref()
                 .and_then(|raw| raw.get("ss-opts"))
-                .filter(|opts| opts.get("enabled").and_then(serde_json::Value::as_bool) != Some(false));
+                .filter(|opts| {
+                    opts.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
+                });
             let ss_cipher = ss_opts
                 .and_then(|o| o.get("method"))
                 .and_then(serde_json::Value::as_str)
@@ -1086,7 +1103,8 @@ pub fn server_to_outbound(
                     short_id: node.short_id.trim().to_owned(),
                     support_x25519_mlkem768: node.support_x25519_mlkem768,
                     mldsa65_verify,
-                    spider_x: (!node.spider_x.trim().is_empty()).then(|| node.spider_x.trim().to_owned()),
+                    spider_x: (!node.spider_x.trim().is_empty())
+                        .then(|| node.spider_x.trim().to_owned()),
                 });
             }
             Some(OutboundConfig::Trojan {
@@ -1179,9 +1197,8 @@ pub fn server_to_outbound(
             })
         }
         Protocol::Tuic if transport.is_none() && !node.password.is_empty() => {
-            let token = option(&["token"])?.or_else(|| {
-                node.uuid.trim().is_empty().then(|| node.password.clone())
-            });
+            let token = option(&["token"])?
+                .or_else(|| node.uuid.trim().is_empty().then(|| node.password.clone()));
             let uuid = if token.is_some() && node.uuid.trim().is_empty() {
                 String::new()
             } else {
@@ -1218,12 +1235,12 @@ pub fn server_to_outbound(
                     .and_then(|raw| raw.get("disable-sni"))
                     .and_then(serde_json::Value::as_bool)
                     == Some(true);
-            let heartbeat_interval_ms = option(&["heartbeat-interval"])?
-                .and_then(|v| v.parse::<u64>().ok());
-            let max_open_streams = option(&["max-open-streams"])?
-                .and_then(|v| v.parse::<u32>().ok());
-            let max_udp_relay_packet_size = option(&["max-udp-relay-packet-size"])?
-                .and_then(|v| v.parse::<u16>().ok());
+            let heartbeat_interval_ms =
+                option(&["heartbeat-interval"])?.and_then(|v| v.parse::<u64>().ok());
+            let max_open_streams =
+                option(&["max-open-streams"])?.and_then(|v| v.parse::<u32>().ok());
+            let max_udp_relay_packet_size =
+                option(&["max-udp-relay-packet-size"])?.and_then(|v| v.parse::<u16>().ok());
             Some(OutboundConfig::Tuic {
                 name,
                 server: node.address.clone(),
@@ -1339,7 +1356,8 @@ pub fn server_to_outbound(
                 }
             }
             let dns = extract_wireguard_string_list(node, "dns");
-            let remote_dns_resolve = extract_wireguard_bool(node, "remote-dns-resolve").unwrap_or(true);
+            let remote_dns_resolve =
+                extract_wireguard_bool(node, "remote-dns-resolve").unwrap_or(true);
             Some(OutboundConfig::WireGuard {
                 name,
                 server: node.address.clone(),
@@ -1514,9 +1532,8 @@ pub fn server_to_outbound(
             port: node.port,
             mode: option(&["mode"])?,
             uri_template: option(&["uri-template"])?,
-            private_key: option(&["private-key"])?.or_else(|| {
-                (!node.password.is_empty()).then(|| node.password.clone())
-            }),
+            private_key: option(&["private-key"])?
+                .or_else(|| (!node.password.is_empty()).then(|| node.password.clone())),
             peer_public_key: (!node.public_key.is_empty()).then(|| node.public_key.clone()),
             local_address: option(&["ip"])?,
             local_ipv6: option(&["ipv6"])?,
@@ -1526,8 +1543,10 @@ pub fn server_to_outbound(
         }),
         Protocol::Vless => {
             let flow_str = node.flow.trim();
-            if !matches!(flow_str, "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
-                || uuid::Uuid::parse_str(&node.uuid).is_err()
+            if !matches!(
+                flow_str,
+                "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+            ) || uuid::Uuid::parse_str(&node.uuid).is_err()
             {
                 return None;
             }
@@ -1863,7 +1882,71 @@ pub fn compile_native_runtime_with_intercept(
     if snapshot.desktop_settings.core_engine_mode == CoreEngineMode::Mihomo {
         return None;
     }
-    let (mut config, owners) = compile_native_runtime_without_tun(snapshot)?;
+    attach_tun(
+        snapshot,
+        compile_native_runtime_without_tun(snapshot)?,
+        allow_transparent_app_lock,
+    )
+}
+
+type RuntimeConfig = (CoreConfig, super::config_builder::ProxyOwners);
+static SET_DIR: std::sync::OnceLock<std::sync::RwLock<PathBuf>> = std::sync::OnceLock::new();
+pub fn set_rule_sets_dir(dir: PathBuf) {
+    *SET_DIR
+        .get_or_init(Default::default)
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+pub fn needs_mihomo_bridge(snapshot: &Snapshot) -> Option<String> {
+    let server = selected_server(snapshot)?;
+    if uses_raw_clash_yaml(snapshot)
+        || compile_native_runtime_for_server(snapshot, server).is_none()
+    {
+        Some(explain_native_fallback(snapshot))
+    } else {
+        None
+    }
+}
+fn bridge(port: u16, auth: Option<(String, String)>) -> Option<OutboundConfig> {
+    let (username, password) = match auth {
+        Some((u, p)) if !u.is_empty() && !p.is_empty() => (Some(u), Some(p)),
+        _ => (None, None),
+    };
+    (port != 0).then(|| OutboundConfig::Socks5 {
+        name: "PROXY".into(),
+        server: "127.0.0.1".into(),
+        port,
+        username,
+        password,
+        version: 5,
+        tls: None,
+        dialer_proxy: None,
+    })
+}
+pub fn compile_hybrid_bridge_runtime(
+    snapshot: &Snapshot,
+    bridge_socks_port: u16,
+    allow_transparent_app_lock: bool,
+) -> Option<RuntimeConfig> {
+    let runtime = compile_runtime(
+        snapshot,
+        selected_server(snapshot)?,
+        Some(bridge_socks_port),
+    )?;
+    attach_tun(snapshot, runtime, allow_transparent_app_lock)
+}
+pub fn compile_mihomo_applock_companion(
+    snapshot: &Snapshot,
+    mihomo_socks_port: u16,
+) -> Option<RuntimeConfig> {
+    compile_guard(snapshot, Some(mihomo_socks_port))
+}
+fn attach_tun(
+    snapshot: &Snapshot,
+    (mut config, owners): RuntimeConfig,
+    allow_transparent_app_lock: bool,
+) -> Option<RuntimeConfig> {
     let app = &snapshot.app_settings;
     let global_tun = snapshot.desktop_settings.tun_enabled;
     let has_active_locks = super::config_builder::has_active_app_locks(&snapshot.desktop_settings);
@@ -1894,19 +1977,36 @@ pub fn compile_native_runtime_with_intercept(
 pub fn compile_native_app_lock_standalone(
     snapshot: &Snapshot,
 ) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
-    use crate::models::CoreEngineMode;
+    compile_guard(snapshot, None)
+}
+fn compile_guard(snapshot: &Snapshot, port: Option<u16>) -> Option<RuntimeConfig> {
     let desktop = &snapshot.desktop_settings;
     let app = &snapshot.app_settings;
-    if desktop.core_engine_mode == CoreEngineMode::Mihomo
-        || !super::config_builder::has_active_app_locks(desktop)
-    {
+    if !desktop.tun_auto_route || !super::config_builder::has_active_app_locks(desktop) {
         return None;
     }
     let mut compiler = OutboundCompiler::new(&snapshot.store);
-    if let Some(server) = selected_server(snapshot) {
+    if let Some(port) = port {
+        let auth = (!app.socks_username.is_empty() && !app.socks_password.is_empty())
+            .then(|| (app.socks_username.clone(), app.socks_password.clone()));
+        compiler.outbounds.push(bridge(port, auth)?);
+    } else if let Some(server) = selected_server(snapshot) {
         let _ = compiler.node_with_hops(server, compiler.hops(server), "PROXY".into());
     }
     let app_lock = compile_native_app_lock(snapshot, &mut compiler)?;
+    let needs_proxy = app_lock.as_ref().is_some_and(|policy| {
+        policy.enabled && policy.rules.iter().any(|rule| {
+            rule.enabled && matches!(&rule.action, CoreAppLockAction::ProxyOnly { outbound } if outbound == "PROXY")
+        })
+    });
+    if needs_proxy
+        && !compiler
+            .outbounds
+            .iter()
+            .any(|outbound| outbound.name() == "PROXY")
+    {
+        return None;
+    }
     let dns = build_native_dns(snapshot, &compiler.outbounds)?;
     icecore::DnsResolver::from_config(Some(&dns)).ok()?;
     icecore::Router::new(CoreMode::Direct, "PROXY".into(), &[]).ok()?;
@@ -1950,7 +2050,7 @@ pub fn compile_native_app_lock_standalone(
     ))
 }
 
-fn wintun_override_path() -> Option<PathBuf> {
+pub(super) fn wintun_override_path() -> Option<PathBuf> {
     std::env::var_os("ICEDESK_WINTUN_PATH").map(PathBuf::from)
 }
 
@@ -1987,7 +2087,7 @@ fn selected_server(snapshot: &Snapshot) -> Option<&ServerProfile> {
 }
 
 pub(super) fn uses_raw_clash_yaml(snapshot: &Snapshot) -> bool {
-    snapshot.desktop_settings.custom_dns_yaml_enabled
+    (snapshot.desktop_settings.custom_dns_yaml_enabled && dns_override(snapshot).is_none())
         || snapshot.desktop_settings.config_override_yaml_enabled
         || selected_server(snapshot).is_some_and(|node| node.custom_raw_yaml.is_some())
 }
@@ -2001,22 +2101,34 @@ pub fn native_mode(mode: RoutingMode) -> CoreMode {
 }
 
 pub fn explain_native_fallback(snapshot: &Snapshot) -> String {
-    let desktop = &snapshot.desktop_settings;
     let app = &snapshot.app_settings;
-    if desktop.custom_dns_yaml_enabled {
-        return "custom DNS YAML override is enabled".into();
+    let desktop = &snapshot.desktop_settings;
+    if desktop.custom_dns_yaml_enabled && dns_override(snapshot).is_none() {
+        return "unsupported DNS YAML".into();
     }
     if desktop.config_override_yaml_enabled {
         return "raw Clash config override YAML is enabled".into();
-    }
-    if app.remote_rule_sets.iter().any(|set| set.enabled) {
-        return "remote HTTP rule-sets require external provider sync".into();
     }
     let Some(server) = selected_server(snapshot) else {
         return "no active server selected".into();
     };
     if server.custom_raw_yaml.is_some() {
         return format!("node {:?} uses custom raw Clash YAML", server.name);
+    }
+    if !desktop.mixed_port_enabled
+        && app.socks_enabled
+        && app.http_enabled
+        && app.socks_port != 0
+        && app.socks_port == app.http_port
+    {
+        return "SOCKS and HTTP listeners use the same port with mixed mode disabled".into();
+    }
+    if desktop
+        .dns_hosts
+        .values()
+        .any(|ip| ip.trim().parse::<IpAddr>().is_err())
+    {
+        return "DNS hosts contains an invalid IP address".into();
     }
     if app.allow_lan
         && (app.socks_username.trim().is_empty()
@@ -2039,19 +2151,6 @@ pub fn explain_native_fallback(snapshot: &Snapshot) -> String {
             server.name, server.protocol
         );
     }
-    if let Some(profile) = desktop
-        .routing_profiles
-        .iter()
-        .find(|p| p.id == desktop.active_routing_profile_id)
-    {
-        if profile
-            .rules
-            .iter()
-            .any(|rule| rule.enabled && !rule.protocols.is_empty())
-        {
-            return "routing profile uses unsupported protocol-match rules".into();
-        }
-    }
     "configuration contains options not supported by IceCore native compiler".into()
 }
 
@@ -2066,17 +2165,26 @@ pub fn compile_native_runtime_for_server(
     snapshot: &Snapshot,
     server: &ServerProfile,
 ) -> Option<(CoreConfig, super::config_builder::ProxyOwners)> {
+    compile_runtime(snapshot, server, None)
+}
+fn compile_runtime(
+    snapshot: &Snapshot,
+    server: &ServerProfile,
+    port: Option<u16>,
+) -> Option<RuntimeConfig> {
     let desktop = &snapshot.desktop_settings;
     let app = &snapshot.app_settings;
-    if desktop.custom_dns_yaml_enabled
-        || desktop.config_override_yaml_enabled
-        || app.remote_rule_sets.iter().any(|set| set.enabled)
-    {
-        return None;
-    }
     let mut compiler = OutboundCompiler::new(&snapshot.store);
-    compiler.node_with_hops(server, compiler.hops(server), "PROXY".into())?;
-
+    if let Some(port) = port {
+        compiler.outbounds.push(bridge(port, None)?);
+    } else {
+        if desktop.config_override_yaml_enabled
+            || (desktop.custom_dns_yaml_enabled && dns_override(snapshot).is_none())
+        {
+            return None;
+        }
+        compiler.node_with_hops(server, compiler.hops(server), "PROXY".into())?;
+    }
     let listen = if snapshot.app_settings.allow_lan {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
@@ -2122,13 +2230,18 @@ pub fn compile_native_runtime_for_server(
 
     let mode = native_mode(profile.map_or(app.routing_mode, |profile| profile.mode));
 
+    // Keep these in the compiled table even in GLOBAL for hot mode changes.
     let mut rules = Vec::new();
+    for domain in ["msftconnecttest.com", "msftncsi.com"] {
+        rules.push(RuleConfig {
+            kind: RuleKind::DomainSuffix,
+            value: domain.into(),
+            target: "DIRECT".into(),
+        });
+    }
     for rule in profile.map_or(&app.routing_rules, |profile| &profile.rules) {
         if !rule.enabled {
             continue;
-        }
-        if !rule.protocols.is_empty() {
-            return None;
         }
         let target = match rule
             .outbound_target_id
@@ -2145,6 +2258,14 @@ pub fn compile_native_runtime_for_server(
         };
 
         let mut groups: Vec<Vec<(RuleKind, String)>> = Vec::new();
+        if !rule.protocols.is_empty() {
+            groups.push(
+                rule.protocols
+                    .iter()
+                    .map(|v| (RuleKind::Protocol, v.trim().to_owned()))
+                    .collect(),
+            );
+        }
         if let Some(names) = &rule.process_names {
             let procs: Vec<_> = names
                 .iter()
@@ -2259,7 +2380,8 @@ pub fn compile_native_runtime_for_server(
                 if total > 512 {
                     return None;
                 }
-                let mut combos: Vec<Vec<(RuleKind, String)>> = vec![Vec::with_capacity(groups.len())];
+                let mut combos: Vec<Vec<(RuleKind, String)>> =
+                    vec![Vec::with_capacity(groups.len())];
                 for group in groups {
                     let mut next = Vec::with_capacity(combos.len() * group.len());
                     for prefix in &combos {
@@ -2286,6 +2408,29 @@ pub fn compile_native_runtime_for_server(
             }
         }
     }
+    let rule_sets: std::collections::BTreeMap<_, _> = SET_DIR
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|dir| crate::services::rule_sets::load_cached_rule_sets(&dir, &app.remote_rule_sets))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    for set in app
+        .remote_rule_sets
+        .iter()
+        .filter(|s| s.enabled && rule_sets.contains_key(&s.id))
+    {
+        rules.push(RuleConfig {
+            kind: RuleKind::RuleSet,
+            value: set.id.clone(),
+            target: match set.action {
+                RouteAction::Proxy => "PROXY",
+                RouteAction::Direct => "DIRECT",
+                RouteAction::Block => "REJECT",
+            }
+            .into(),
+        });
+    }
     if profile.is_some_and(|profile| profile.id == "blocklist") {
         rules.push(RuleConfig {
             kind: RuleKind::Match,
@@ -2302,7 +2447,7 @@ pub fn compile_native_runtime_for_server(
     let find_process = desktop.find_process_mode != FindProcessMode::Off || has_active_app_lock;
 
     icecore::DnsResolver::from_config(Some(&dns)).ok()?;
-    icecore::Router::new(mode, "PROXY".into(), &rules).ok()?;
+    icecore::Router::with_rule_sets(mode, "PROXY".into(), &rules, &rule_sets).ok()?;
 
     // A supported configuration must also be constructible by the current data plane.
     icecore::OutboundRegistry::from_configs(&compiler.outbounds).ok()?;
@@ -2323,7 +2468,7 @@ pub fn compile_native_runtime_for_server(
             default_proxy: "PROXY".into(),
             outbounds: compiler.outbounds,
             rules,
-            rule_sets: Default::default(),
+            rule_sets,
             dns: Some(dns),
             tun: None,
             outbound_interface_index: None,
@@ -2397,6 +2542,57 @@ fn tag_dns_outbound(server: &str, outbound: Option<&str>) -> String {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct DnsOverride {
+    nameserver: Option<Vec<String>>,
+    fallback: Option<Vec<String>>,
+    fake_ip_filter: Option<Vec<String>>,
+    nameserver_policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    enhanced_mode: Option<String>,
+    fake_ip_range: Option<String>,
+    enable: Option<bool>,
+}
+fn dns_override(snapshot: &Snapshot) -> Option<DnsConfig> {
+    let raw: serde_json::Value =
+        serde_yaml_ng::from_str(&snapshot.desktop_settings.custom_dns_yaml).ok()?;
+    let value = if raw.as_object()?.len() == 1 {
+        raw.get("dns").unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    if value.as_object()?.is_empty() {
+        return None;
+    }
+    let d: DnsOverride = serde_json::from_value(value.clone()).ok()?;
+    if d.enable == Some(false) {
+        return None;
+    }
+    let mut cfg = DnsConfig {
+        nameservers: d.nameserver.unwrap_or_default(),
+        fallback: d.fallback.unwrap_or_default(),
+        fake_ip_filter: d.fake_ip_filter.unwrap_or_default(),
+        fake_ip_cidr: d.fake_ip_range,
+        ..Default::default()
+    };
+    cfg.fake_ip = match d.enhanced_mode.as_deref() {
+        Some("fake-ip") => true,
+        Some("redir-host") => false,
+        None => snapshot.app_settings.fake_dns,
+        _ => return None,
+    };
+    for (k, v) in d.nameserver_policy.unwrap_or_default() {
+        cfg.nameserver_policy.insert(
+            k,
+            if let Some(v) = v.as_str() {
+                vec![v.into()]
+            } else {
+                serde_json::from_value(v).ok()?
+            },
+        );
+    }
+    Some(cfg)
+}
 fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option<DnsConfig> {
     let desktop = &snapshot.desktop_settings;
     let app = &snapshot.app_settings;
@@ -2412,9 +2608,8 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
     let remote_dns = app.remote_dns.trim();
     let proxy_server_dns = desktop.proxy_server_dns.trim();
     let has_proxy_outbound = outbounds.iter().any(|o| o.name() == "PROXY");
-    let use_proxy_dns = app.dns_proxy_enabled
-        && has_proxy_outbound
-        && app.routing_mode != RoutingMode::Direct;
+    let use_proxy_dns =
+        app.dns_proxy_enabled && has_proxy_outbound && app.routing_mode != RoutingMode::Direct;
     let proxy_tag = use_proxy_dns.then_some("PROXY");
 
     let direct_bootstrap: Vec<String> = [proxy_server_dns, domestic_dns]
@@ -2476,7 +2671,7 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
             configured.to_owned()
         }
     });
-    Some(DnsConfig {
+    let mut base = DnsConfig {
         nameservers,
         nameserver_policy,
         fallback: Vec::new(),
@@ -2487,7 +2682,20 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
         fake_ip_v6_cidr,
         hosts,
         fake_ip_filter: merged_fake_ip_filter(&desktop.fake_ip_filter),
-    })
+    };
+    if desktop.custom_dns_yaml_enabled {
+        if let Some(d) = dns_override(snapshot) {
+            if !d.nameservers.is_empty() {
+                base.nameservers = d.nameservers;
+            }
+            base.nameserver_policy.extend(d.nameserver_policy);
+            base.fallback = d.fallback;
+            base.fake_ip = d.fake_ip;
+            base.fake_ip_cidr = d.fake_ip_cidr.or(base.fake_ip_cidr);
+            base.fake_ip_filter.extend(d.fake_ip_filter);
+        }
+    }
+    Some(base)
 }
 
 fn compile_native_app_lock(
@@ -2556,9 +2764,7 @@ pub fn compile_hot_native_app_lock(snapshot: &Snapshot) -> Option<Option<CoreApp
     let desktop = &snapshot.desktop_settings;
     if desktop.app_locks_enabled
         && desktop.app_locks.iter().any(|lock| {
-            lock.enabled
-                && lock.action == AppLockAction::Proxy
-                && lock.outbound_target_id.is_some()
+            lock.enabled && lock.action == AppLockAction::Proxy && lock.outbound_target_id.is_some()
         })
     {
         return None;
@@ -2620,6 +2826,7 @@ fn rule_kind_name(kind: RuleKind) -> &'static str {
         RuleKind::ProcessPath => "PROCESS-PATH",
         RuleKind::ProcessDir => "PROCESS-DIR",
         RuleKind::Network => "NETWORK",
+        RuleKind::Protocol => "PROTOCOL",
         RuleKind::RuleSet => "RULE-SET",
         RuleKind::And => "AND",
         RuleKind::Or => "OR",
@@ -2635,8 +2842,15 @@ fn merged_fake_ip_filter(custom: &[String]) -> Vec<String> {
         "*.lan",
         "*.local",
         "localhost.ptlogin2.qq.com",
-        "msftconnecttest.com",
+        "+.msftconnecttest.com",
         "+.msftncsi.com",
+        "+.login.live.com",
+        "+.account.live.com",
+        "+.account.microsoft.com",
+        "+.edge.microsoft.com",
+        "+.login.microsoftonline.com",
+        "+.msauth.net",
+        "+.msftauth.net",
         "time.*.com",
         "time.*.gov",
         "time.*.edu.cn",
@@ -2726,11 +2940,7 @@ impl<'a> OutboundCompiler<'a> {
             .unwrap_or_default()
     }
 
-    fn node_reusable(
-        &mut self,
-        node: &ServerProfile,
-        dialer: Option<String>,
-    ) -> Option<String> {
+    fn node_reusable(&mut self, node: &ServerProfile, dialer: Option<String>) -> Option<String> {
         if self.visiting.contains(&node.id) {
             return None;
         }
@@ -2889,10 +3099,9 @@ impl<'a> OutboundCompiler<'a> {
                 ..
             } = outbound
             {
-                if plugin
-                    .as_deref()
-                    .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "shadow-tls" | "shadowtls"))
-                {
+                if plugin.as_deref().is_some_and(|p| {
+                    matches!(p.to_ascii_lowercase().as_str(), "shadow-tls" | "shadowtls")
+                }) {
                     let opts_str = plugin_opts.take().unwrap_or_default();
                     let mut opts_map: HashMap<String, String> = HashMap::new();
                     for pair in opts_str.split(';') {
@@ -2915,15 +3124,12 @@ impl<'a> OutboundCompiler<'a> {
                                 .map(str::to_owned)
                         })
                         .filter(|s| !s.is_empty())?;
-                    let st_host = opts_map
-                        .get("host")
-                        .cloned()
-                        .or_else(|| {
-                            raw_opts
-                                .and_then(|o| o.get("host"))
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        });
+                    let st_host = opts_map.get("host").cloned().or_else(|| {
+                        raw_opts
+                            .and_then(|o| o.get("host"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    });
                     let st_version = opts_map
                         .get("version")
                         .and_then(|v| v.parse::<u8>().ok())
@@ -3511,7 +3717,7 @@ mod tests {
         let group = cfg
             .outbounds
             .iter()
-            .find(|out| out.name() == cfg.rules[0].target)
+            .find(|out| out.name() == cfg.rules[2].target)
             .unwrap();
         assert!(
             matches!(group, OutboundConfig::LoadBalance { proxies, strategy: BalanceStrategy::RoundRobin, .. } if proxies.len() == 1)
@@ -3519,7 +3725,7 @@ mod tests {
         let node = cfg
             .outbounds
             .iter()
-            .find(|out| out.name() == cfg.rules[1].target)
+            .find(|out| out.name() == cfg.rules[3].target)
             .unwrap();
         assert!(
             matches!(node, OutboundConfig::Socks5 { server, dialer_proxy: Some(_), .. } if server == "member.example")
@@ -3567,7 +3773,10 @@ mod tests {
 
         let mut fallback_balance = composition(ProxyCompositionKind::Balance, &[&proxy]);
         fallback_balance.composition.as_mut().unwrap().strategy = LoadBalanceStrategy::LeastLoad;
-        let snapshot = selected(vec![proxy.clone(), fallback_balance.clone()], &fallback_balance);
+        let snapshot = selected(
+            vec![proxy.clone(), fallback_balance.clone()],
+            &fallback_balance,
+        );
         let compiled = compile_native_config(&snapshot).unwrap();
         assert!(matches!(
             compiled.outbounds.last(),
@@ -3575,7 +3784,8 @@ mod tests {
         ));
 
         let mut hash_balance = composition(ProxyCompositionKind::Balance, &[&proxy]);
-        hash_balance.composition.as_mut().unwrap().strategy = LoadBalanceStrategy::ConsistentHashing;
+        hash_balance.composition.as_mut().unwrap().strategy =
+            LoadBalanceStrategy::ConsistentHashing;
         let snapshot = selected(vec![proxy, hash_balance.clone()], &hash_balance);
         let compiled = compile_native_config(&snapshot).unwrap();
         assert!(matches!(
@@ -3799,7 +4009,10 @@ mod tests {
         landing.id = "landing-hop".into();
         let mut chain = composition(ProxyCompositionKind::Chain, &[&wg_hop, &landing]);
         chain.id = "wg-chain".into();
-        let mut snapshot = selected(vec![wg_hop.clone(), landing.clone(), chain.clone()], &wg_hop);
+        let mut snapshot = selected(
+            vec![wg_hop.clone(), landing.clone(), chain.clone()],
+            &wg_hop,
+        );
         snapshot.app_settings.routing_rules.push(RoutingRule {
             domains: vec!["example.com".into()],
             outbound_target_id: Some(format!("node:{}", chain.id)),
@@ -3811,7 +4024,10 @@ mod tests {
             .iter()
             .filter(|o| matches!(o, OutboundConfig::WireGuard { .. }))
             .count();
-        assert_eq!(wg_count, 1, "WireGuard outbound must be shared across PROXY and chains");
+        assert_eq!(
+            wg_count, 1,
+            "WireGuard outbound must be shared across PROXY and chains"
+        );
         assert!(compiled.outbounds.iter().any(|o| matches!(
             o,
             OutboundConfig::Socks5 {
@@ -3855,13 +4071,47 @@ mod tests {
     }
 
     #[test]
+    fn ncsi_precedes_user_rules_and_unused_unsupported_nodes_do_not_block_native() {
+        let node = parse("socks5://active.example:1080");
+        let mut unused = parse("socks5://unused.example:1080");
+        unused.network = "unsupported-transport".into();
+        let mut snapshot = selected(vec![node.clone(), unused], &node);
+        snapshot.desktop_settings.core_engine_mode = crate::models::CoreEngineMode::Rust;
+        snapshot.app_settings.routing_rules.push(RoutingRule {
+            domains: vec!["msftncsi.com".into()],
+            action: RouteAction::Proxy,
+            ..Default::default()
+        });
+        let config = compile_native_config(&snapshot).unwrap();
+        for (index, domain) in ["msftconnecttest.com", "msftncsi.com"].iter().enumerate() {
+            let rule = &config.rules[index];
+            assert!(matches!(rule.kind, RuleKind::DomainSuffix));
+            assert_eq!(rule.value, *domain);
+            assert_eq!(rule.target, "DIRECT");
+        }
+        assert_eq!(config.rules[2].target, "PROXY");
+        let dns = config.dns.unwrap();
+        for pattern in [
+            "+.msftconnecttest.com",
+            "+.msftncsi.com",
+            "+.login.live.com",
+            "+.login.microsoftonline.com",
+            "+.account.live.com",
+            "+.account.microsoft.com",
+            "+.edge.microsoft.com",
+        ] {
+            assert!(dns.fake_ip_filter.iter().any(|entry| entry == pattern));
+        }
+    }
+
+    #[test]
     fn auto_and_native_compile_tun_settings() {
         use crate::models::CoreEngineMode;
         let node = parse("socks5://127.0.0.1:1080");
         let mut snapshot = selected(vec![node.clone()], &node);
         snapshot.desktop_settings.tun_enabled = true;
 
-        for mode in [CoreEngineMode::Auto, CoreEngineMode::Native] {
+        for mode in [CoreEngineMode::Hybrid, CoreEngineMode::Rust] {
             snapshot.desktop_settings.core_engine_mode = mode;
             let config = compile_native_config(&snapshot).unwrap();
             let tun = config.tun.unwrap();
@@ -3901,6 +4151,10 @@ mod tests {
         snapshot.desktop_settings.tun_enabled = false;
         snapshot.desktop_settings.custom_dns_yaml_enabled = true;
         assert!(compile_native_config(&snapshot).is_none());
+        snapshot.desktop_settings.custom_dns_yaml = "dns:\n  nameserver: [1.1.1.1]\n  fallback: [8.8.8.8]\n  nameserver-policy:\n    example.org: 9.9.9.9".into();
+        let dns = compile_native_config(&snapshot).unwrap().dns.unwrap();
+        assert_eq!(dns.nameservers, ["1.1.1.1"]);
+        assert_eq!(dns.nameserver_policy["example.org"], ["9.9.9.9"]);
         snapshot.desktop_settings.custom_dns_yaml_enabled = false;
 
         snapshot
@@ -3927,7 +4181,10 @@ mod tests {
         let with_filter = compile_native_config(&snapshot).expect("custom fake_ip_filter compiles");
         let dns = with_filter.dns.expect("dns config present");
         assert!(dns.fake_ip_filter.iter().any(|p| p == "+.corp.internal"));
-        assert!(dns.fake_ip_filter.iter().any(|p| p == "msftconnecttest.com"));
+        assert!(dns
+            .fake_ip_filter
+            .iter()
+            .any(|p| p == "+.msftconnecttest.com"));
         snapshot.desktop_settings.fake_ip_filter.clear();
 
         snapshot
@@ -3953,7 +4210,16 @@ mod tests {
                 protocols: vec!["bittorrent".into()],
                 ..Default::default()
             });
-        assert!(compile_native_config(&snapshot).is_none());
+        assert!(compile_native_config(&snapshot)
+            .unwrap()
+            .rules
+            .iter()
+            .any(|r| r.kind == RuleKind::Protocol));
+        let (cfg, _) = compile_hybrid_bridge_runtime(&snapshot, 10888, false).unwrap();
+        assert!(matches!(
+            cfg.outbounds.iter().find(|o| o.name()=="PROXY"),
+            Some(OutboundConfig::Socks5 { port: 10888, server, username:None,password:None,.. }) if server=="127.0.0.1"
+        ));
         snapshot.app_settings.routing_rules.clear();
 
         let group = crate::models::LocalGroup {
@@ -4140,6 +4406,34 @@ mod tests {
     }
 
     #[test]
+    fn raw_guard_requires_a_bridge_only_for_default_proxy_locks() {
+        let mut node = parse("socks5://node.example:1080");
+        node.custom_raw_yaml = Some("proxies: []".into());
+        let mut snapshot = selected(vec![node.clone()], &node);
+        snapshot.desktop_settings.core_engine_mode = crate::models::CoreEngineMode::Mihomo;
+        snapshot.desktop_settings.app_locks_enabled = true;
+        snapshot.desktop_settings.tun_auto_route = true;
+        snapshot.desktop_settings.app_locks = vec![crate::models::AppLockRule {
+            enabled: true,
+            match_kind: AppLockMatchKind::ProcessName,
+            target: "test.exe".into(),
+            action: AppLockAction::Proxy,
+            outbound_target_id: None,
+            ..Default::default()
+        }];
+        assert!(compile_native_app_lock_standalone(&snapshot).is_none());
+        snapshot.app_settings.socks_username = "user".into();
+        snapshot.app_settings.socks_password = "pass".into();
+        let (guard, _) = compile_mihomo_applock_companion(&snapshot, 10888).unwrap();
+        assert!(guard.outbounds.iter().any(|o| matches!(o,
+            OutboundConfig::Socks5 { name, server, port: 10888, username: Some(u), password: Some(p), .. }
+            if name == "PROXY" && server == "127.0.0.1" && u == "user" && p == "pass"
+        )));
+        snapshot.desktop_settings.app_locks[0].action = AppLockAction::Block;
+        assert!(compile_native_app_lock_standalone(&snapshot).is_some());
+    }
+
+    #[test]
     fn decoupled_transparent_intercept_and_standalone_proxifier_mode() {
         let node_a = parse("socks5://node-a.example:1080");
         let node_b = parse("socks5://node-b.example:1080");
@@ -4188,6 +4482,13 @@ mod tests {
         let (standalone, standalone_owners) =
             compile_native_app_lock_standalone(&snapshot).unwrap();
         assert_eq!(standalone.mode, CoreMode::Direct);
+        let (guard, _) = compile_mihomo_applock_companion(&snapshot, 10889).unwrap();
+        assert!(guard
+            .tun
+            .as_ref()
+            .is_some_and(|tun| tun.enabled && tun.app_lock_only));
+        assert_eq!(guard.inbound.mixed_port, None);
+        assert!(guard.app_lock.is_some());
         assert_eq!(standalone.inbound.mixed_port, None);
         assert_eq!(standalone.inbound.socks_port, None);
         assert_eq!(standalone.inbound.http_port, None);
@@ -4198,5 +4499,9 @@ mod tests {
             standalone_owners.get(&format!("icecore-node-{}", node_b.id)),
             Some(&node_b.id)
         );
+
+        // 3. Disabling auto_route prevents standalone Wintun from starting without routing.
+        snapshot.desktop_settings.tun_auto_route = false;
+        assert!(compile_native_app_lock_standalone(&snapshot).is_none());
     }
 }

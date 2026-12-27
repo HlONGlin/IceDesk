@@ -4,25 +4,25 @@
   --ice-primary: #007AFF;
   --ice-secondary: #5856D6;
   --ice-primary-text: #0062CC;
-  --ice-button: #007AFF;
+  --ice-button: #006EE6;
 }
 :root[data-theme="mint-green"], .theme-preview[data-color="mint-green"] {
   --ice-primary: #00B386;
   --ice-secondary: #007AFF;
   --ice-primary-text: #008060;
-  --ice-button: #00A67E;
+  --ice-button: #008264;
 }
 :root[data-theme="sakura-pink"], .theme-preview[data-color="sakura-pink"] {
   --ice-primary: #F0457D;
   --ice-secondary: #AF52DE;
   --ice-primary-text: #C8235B;
-  --ice-button: #E83872;
+  --ice-button: #D42662;
 }
 :root[data-theme="peach-orange"], .theme-preview[data-color="peach-orange"] {
   --ice-primary: #FF7A2F;
   --ice-secondary: #5E5CE6;
-  --ice-primary-text: #C95210;
-  --ice-button: #F26B1D;
+  --ice-primary-text: #C24A0B;
+  --ice-button: #C44C0C;
 }
 
 :root[data-mode="dark"][data-theme="light-blue"],
@@ -74,7 +74,7 @@
   --ice-border: #D1D1D6;
   --ice-border-subtle: #E5E5EA;
   --ice-line: rgb(60 60 67 / 12%);
-  --ice-highlight: transparent;
+  --ice-highlight: rgb(255 255 255 / 86%);
   --ice-canvas-glow: none;
   --ice-success: #34C759;
   --ice-warning: #FF9500;
@@ -87,7 +87,19 @@
   --ice-fill: rgb(118 118 128 / 11%);
   --ice-fill-strong: rgb(118 118 128 / 19%);
   --ice-surface-hover: rgb(118 118 128 / 8%);
-  --ice-material: rgb(255 255 255 / 78%);
+  --ice-material: rgb(255 255 255 / 90%);
+  --ice-glass-tint: color-mix(in srgb, var(--ice-primary) 9%, transparent);
+  --ice-dialog-material: rgb(252 252 254 / 94%);
+  --ice-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 62%), transparent 46%), color-mix(in srgb, var(--ice-primary) 2%, var(--ice-material));
+  --ice-dialog-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 72%), transparent 32%), color-mix(in srgb, var(--ice-primary) 1.6%, var(--ice-dialog-material));
+  --ice-glass-filter: blur(22px) saturate(142%);
+  --ice-overlay-filter: blur(3px) saturate(92%);
+  --ice-glass-shadow: var(--ice-shadow), inset 0 1px 0 var(--ice-highlight);
+  --ice-selected-shadow: inset 0 0 0 1px var(--ice-pill-ring), 0 1px 7px var(--ice-glass-tint);
+  --ice-switch-track-shadow: inset 0 1px 1px rgb(0 0 0 / 12%);
+  --ice-switch-thumb-shadow: 0 1px 3px rgb(0 0 0 / 22%), 0 0 0 .5px rgb(0 0 0 / 6%);
+  --ice-caption-close: #E81123;
+  --ice-caption-close-text: #FFFFFF;
   --ice-button-text: #FFFFFF;
   --ice-button-hover: color-mix(in srgb, var(--ice-button) 88%, #000000);
   --ice-ring: color-mix(in srgb, var(--ice-primary) 28%, transparent);
@@ -141,6 +153,7 @@
   --ice-border: #3A3A3C;
   --ice-border-subtle: #2C2C2E;
   --ice-line: rgb(255 255 255 / 10%);
+  --ice-highlight: rgb(255 255 255 / 12%);
   --ice-success: #30D158;
   --ice-warning: #FF9F0A;
   --ice-error: #FF453A;
@@ -152,7 +165,10 @@
   --ice-fill: rgb(118 118 128 / 24%);
   --ice-fill-strong: rgb(118 118 128 / 36%);
   --ice-surface-hover: rgb(118 118 128 / 18%);
-  --ice-material: rgb(28 28 30 / 80%);
+  --ice-material: rgb(28 28 32 / 80%);
+  --ice-dialog-material: color-mix(in srgb, var(--ice-dialog-bg) 88%, transparent);
+  --ice-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 7%), transparent 42%), color-mix(in srgb, var(--ice-primary) 2.4%, var(--ice-material));
+  --ice-dialog-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 6%), transparent 26%), color-mix(in srgb, var(--ice-primary) 2%, var(--ice-dialog-material));
   --ice-button-text: #FFFFFF;
   --ice-button-hover: color-mix(in srgb, var(--ice-button) 86%, #FFFFFF);
   --ice-ring: color-mix(in srgb, var(--ice-primary) 34%, transparent);
@@ -179,7 +195,9 @@
   --ice-primary-soft: rgb(229 229 234 / 13%);
   --ice-border: #3A3A3C;
   --ice-border-subtle: #262629;
-  --ice-material: rgb(22 22 24 / 82%);
+  --ice-material: rgb(20 20 22 / 84%);
+  --ice-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 5%), transparent 40%), var(--ice-material);
+  --ice-dialog-glass-surface: linear-gradient(180deg, rgb(255 255 255 / 5%), transparent 24%), color-mix(in srgb, var(--ice-dialog-bg) 90%, transparent);
   --ice-button-text: #000000;
   --ice-button-hover: #FFFFFF;
   --ice-switch-thumb-on: #000000;
@@ -190,4 +208,127 @@
 
 @media (prefers-reduced-motion: reduce) {
   :root { --ice-duration-fast: 1ms; --ice-duration-medium: 1ms; --ice-duration-slow: 1ms; }
+}
+
+/* Tray glass palette (pure neutral frosted white/dark glass, zero color wash) */
+:root {
+  --tray-bg: rgb(255 255 255 / 58%);
+  --tray-card: rgb(255 255 255 / 44%);
+  --tray-card-elev: rgb(255 255 255 / 74%);
+  --tray-card-on: rgb(255 255 255 / 84%);
+  --tray-track: rgb(255 255 255 / 32%);
+  --tray-line: rgb(15 23 42 / 8%);
+  --tray-line-strong: rgb(255 255 255 / 92%);
+  --tray-shine: inset 0 1px 0 rgb(255 255 255 / 90%), 0 2px 8px rgb(15 23 42 / 4%);
+  --tray-popover-bg: rgb(255 255 255 / 80%);
+  --tray-switch-track: rgb(255 255 255 / 42%);
+  --tray-switch-track-on: rgb(255 255 255 / 86%);
+  --tray-glow: transparent;
+  --tray-highlighted-chip: rgb(255 255 255 / 22%);
+  --tray-accent-bg: color-mix(in srgb, var(--ice-button) 84%, #000000);
+  --tray-accent-text: #FFFFFF;
+  --c4-surface-shell: linear-gradient(155deg, rgb(42 42 46 / 92%), rgb(24 24 27 / 88%));
+  --c4-surface-panel: linear-gradient(180deg, rgb(32 32 36 / 92%), rgb(22 22 25 / 90%));
+  --c4-surface-card: rgb(255 255 255 / 6.5%);
+  --c4-surface-card-hover: rgb(255 255 255 / 12%);
+  --c4-surface-card-active: color-mix(in srgb, var(--ice-primary) 13%, rgb(255 255 255 / 10%));
+  --c4-surface-track: rgb(255 255 255 / 5%);
+  --c4-switch-track: rgb(255 255 255 / 11%);
+  --c4-switch-track-on: color-mix(in srgb, var(--ice-primary) 28%, rgb(255 255 255 / 14%));
+  --c4-border-outer: rgb(255 255 255 / 13%);
+  --c4-border-inner-top: rgb(255 255 255 / 22%);
+  --c4-shadow-ball: 0 6px 18px rgb(0 0 0 / 34%), 0 1px 4px rgb(0 0 0 / 22%);
+  --c4-shadow-drag: 0 8px 22px rgb(0 0 0 / 40%), 0 2px 6px rgb(0 0 0 / 26%);
+  --c4-shadow-panel: 0 10px 26px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
+  --c4-text-primary: #F5F5F7;
+  --c4-text-secondary: #C6C6CA;
+  --c4-text-muted: #AEAEB2;
+  --c4-ring-track: rgb(174 174 178 / 24%);
+  --c4-ring-down-start: var(--ice-primary-text);
+  --c4-ring-down-end: var(--ice-primary);
+  --c4-ring-up-start: #C6C6CA;
+  --c4-ring-up-end: #F5F5F7;
+  --c4-ring-lead-glow: color-mix(in srgb, var(--ice-primary-text) 65%, transparent);
+  --c4-crescent-bg: linear-gradient(180deg, rgb(42 42 46 / 94%), rgb(22 22 25 / 94%));
+  --c4-seg-track: rgb(255 255 255 / 6%);
+  --c4-seg-thumb: rgb(255 255 255 / 16%);
+  --c4-divider: rgb(255 255 255 / 9%);
+  --c4-mode-accent: var(--ice-primary-text);
+  --c4-mode-tint: color-mix(in srgb, var(--ice-primary) 15%, transparent);
+  --c4-good: #34D399;
+  --c4-warn: #FBBF24;
+  --c4-err: #F87171;
+}
+:root[data-mode="dark"], :root[data-theme="obsidian-black"] {
+  --tray-bg: rgb(24 24 28 / 64%);
+  --tray-card: rgb(255 255 255 / 6%);
+  --tray-card-elev: rgb(255 255 255 / 12%);
+  --tray-card-on: rgb(255 255 255 / 16%);
+  --tray-track: rgb(255 255 255 / 5%);
+  --tray-line: rgb(255 255 255 / 12%);
+  --tray-line-strong: rgb(255 255 255 / 26%);
+  --tray-shine: inset 0 1px 0 rgb(255 255 255 / 16%), 0 2px 10px rgb(0 0 0 / 22%);
+  --tray-popover-bg: rgb(30 30 34 / 82%);
+  --tray-switch-track: rgb(255 255 255 / 10%);
+  --tray-switch-track-on: rgb(255 255 255 / 28%);
+  --tray-accent-bg: color-mix(in srgb, var(--ice-button) 88%, #000000);
+  --tray-accent-text: #FFFFFF;
+}
+:root[data-theme="obsidian-black"] {
+  --tray-bg: rgb(16 16 18 / 72%);
+  --tray-popover-bg: rgb(22 22 25 / 86%);
+  --tray-accent-bg: #E5E5EA;
+  --tray-accent-text: #111113;
+}
+:root[data-mode="light"]:not([data-theme="obsidian-black"]) {
+  --c4-bright: color-mix(in srgb, var(--ice-primary) 76%, #38BDF8);
+  --c4-surface-shell: linear-gradient(155deg, #FFFFFF, #FAFBFD 65%, #F5F8FC);
+  --c4-surface-panel: linear-gradient(180deg, rgb(255 255 255 / 98%), rgb(250 252 255 / 96%));
+  --c4-surface-card: rgb(255 255 255 / 92%);
+  --c4-surface-card-hover: #FFFFFF;
+  --c4-surface-card-active: color-mix(in srgb, var(--c4-bright) 7%, #FFFFFF);
+  --c4-surface-track: rgb(244 247 251 / 92%);
+  --c4-switch-track: rgb(148 163 184 / 24%);
+  --c4-switch-track-on: color-mix(in srgb, var(--c4-bright) 34%, #FFFFFF);
+  --c4-border-outer: rgb(15 23 42 / 7.5%);
+  --c4-border-inner-top: #FFFFFF;
+  --c4-shadow-ball: 0 6px 18px rgb(15 23 42 / 9%), 0 1px 3px rgb(15 23 42 / 5%);
+  --c4-shadow-drag: 0 9px 24px rgb(15 23 42 / 13%), 0 2px 6px rgb(15 23 42 / 7%);
+  --c4-shadow-panel: 0 12px 32px rgb(15 23 42 / 10%), 0 2px 6px rgb(15 23 42 / 4%);
+  --c4-text-primary: #1E2430;
+  --c4-text-secondary: #5B6475;
+  --c4-text-muted: #848E9F;
+  --c4-ring-track: rgb(148 163 184 / 22%);
+  --c4-ring-down-start: var(--c4-bright);
+  --c4-ring-down-end: color-mix(in srgb, var(--c4-bright) 48%, #FFFFFF);
+  --c4-ring-up-start: #94A3B8;
+  --c4-ring-up-end: #CBD5E1;
+  --c4-ring-lead-glow: color-mix(in srgb, var(--c4-bright) 62%, transparent);
+  --c4-crescent-bg: linear-gradient(180deg, #FFFFFF, #F7FAFD);
+  --c4-seg-track: rgb(243 246 250 / 95%);
+  --c4-seg-thumb: #FFFFFF;
+  --c4-divider: rgb(15 23 42 / 6.5%);
+  --c4-good: #10B981;
+  --c4-warn: #D97706;
+  --c4-err: #EF4444;
+  --c4-mode-accent: color-mix(in srgb, var(--ice-primary) 86%, #38BDF8);
+}
+:root[data-mode="light"][data-theme="mint-green"] {
+  --c4-bright: #14C992;
+  --c4-mode-accent: #059669;
+}
+:root[data-mode="light"][data-theme="sakura-pink"] {
+  --c4-bright: #F6538A;
+  --c4-mode-accent: #DB2777;
+}
+:root[data-mode="light"][data-theme="peach-orange"] {
+  --c4-bright: #FF873B;
+  --c4-mode-accent: #EA580C;
+}
+
+
+:root[data-theme="obsidian-black"] {
+  --c4-surface-shell: linear-gradient(155deg, rgb(34 34 38 / 94%), rgb(14 14 16 / 92%));
+  --c4-surface-panel: linear-gradient(180deg, rgb(24 24 27 / 94%), rgb(12 12 14 / 92%));
+  --c4-crescent-bg: linear-gradient(180deg, rgb(28 28 32 / 96%), rgb(10 10 12 / 96%));
 }

@@ -460,6 +460,74 @@ async fn outgoing_queue_is_bounded_while_device_send_is_pending() {
 }
 
 async fn run_tcp_client(peer: &mut crate::tun::InMemoryTunPeer, target_ip: IpAddr, request: &[u8]) {
+    let response = tcp_exchange(peer, target_ip, 80, request, RESPONSE.len() + BODY.len()).await;
+    assert_eq!(&response[..RESPONSE.len()], RESPONSE);
+    assert_eq!(&response[RESPONSE.len()..], &BODY);
+}
+
+#[tokio::test]
+async fn tcp_dns_handles_two_frames_and_suppresses_ipv6_without_outbound() {
+    use crate::dns::wire::{encode_query, RecordType};
+    let resolver = Arc::new(
+        crate::DnsResolver::from_config(Some(&DnsConfig {
+            fake_ip: true,
+            fake_ip_v6_cidr: Some("fc00::/18".into()),
+            ..Default::default()
+        }))
+        .unwrap(),
+    );
+    let (device, mut peer) = InMemoryTunDevice::pair(1500);
+    let mut tun = TunHandle::start_with_device(
+        &TunConfig {
+            enabled: true,
+            dns_hijack: true,
+            ipv6_enabled: false,
+            ..Default::default()
+        },
+        Box::new(device),
+        &CancellationToken::new(),
+        TunServices {
+            telemetry: Arc::new(Telemetry::new()),
+            route: Arc::new(|_, _| panic!("DNS must stay local")),
+            should_sniff: Arc::new(|_| panic!("DNS must bypass sniffing")),
+            dns: Arc::new(move || resolver.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let mut request = vec![];
+    let mut expected = 0;
+    for (id, kind) in [(8, RecordType::Aaaa), (9, RecordType::A)] {
+        let query = encode_query(id, "tcp.example", kind);
+        request.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        request.extend_from_slice(&query);
+        expected += query.len() + 2;
+    }
+    let response = tcp_exchange(
+        &mut peer,
+        "10.255.255.2".parse().unwrap(),
+        53,
+        &request,
+        expected + 16,
+    )
+    .await;
+    tun.stop().await;
+    assert_eq!(response.len(), expected + 16);
+    let next = usize::from(u16::from_be_bytes([response[0], response[1]])) + 2;
+    assert_eq!(&response[2..4], &[0, 8]);
+    assert_eq!(response[5] & 15, 0);
+    assert_eq!(&response[8..10], &[0, 0]);
+    assert_eq!(&response[next + 2..next + 4], &[0, 9]);
+    assert_eq!(&response[next + 8..next + 10], &[0, 1]);
+}
+
+async fn tcp_exchange(
+    peer: &mut crate::tun::InMemoryTunPeer,
+    target_ip: IpAddr,
+    port: u16,
+    request: &[u8],
+    expected: usize,
+) -> Vec<u8> {
     let (client_ip, prefix): (IpAddr, u8) = if target_ip.is_ipv4() {
         (Ipv4Addr::new(10, 255, 255, 2).into(), 30)
     } else {
@@ -497,7 +565,7 @@ async fn run_tcp_client(peer: &mut crate::tun::InMemoryTunPeer, target_ip: IpAdd
     client_socket
         .connect(
             interface.context(),
-            (target_ip, 80),
+            (target_ip, port),
             SocketAddr::new(client_ip, 51_234),
         )
         .unwrap();
@@ -532,7 +600,7 @@ async fn run_tcp_client(peer: &mut crate::tun::InMemoryTunPeer, target_ip: IpAdd
             let mut buffer = [0; 4096];
             let length = socket.recv_slice(&mut buffer).unwrap();
             response.extend_from_slice(&buffer[..length]);
-            if response.len() >= RESPONSE.len() + BODY.len() {
+            if response.len() >= expected {
                 break;
             }
         }
@@ -540,8 +608,7 @@ async fn run_tcp_client(peer: &mut crate::tun::InMemoryTunPeer, target_ip: IpAdd
     }
 
     assert_eq!(sent, request.len(), "client TCP upload did not complete");
-    assert_eq!(&response[..RESPONSE.len()], RESPONSE);
-    assert_eq!(&response[RESPONSE.len()..], &BODY);
+    response
 }
 
 async fn forward_client_packets(

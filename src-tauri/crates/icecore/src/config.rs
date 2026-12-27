@@ -673,6 +673,7 @@ pub enum RuleKind {
     ProcessPath,
     ProcessDir,
     Network,
+    Protocol,
     RuleSet,
     And,
     Or,

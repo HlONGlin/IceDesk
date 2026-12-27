@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -37,11 +36,69 @@ use crate::{
     storage::db::{Database, NodeTraffic, Snapshot},
 };
 
-struct WintunCacheEntry {
-    path: PathBuf,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    ready: bool,
+fn resume_after_settings_change(changed: bool, before: &RuntimeStatus) -> Option<bool> {
+    // Standalone updates must roll back on failure without enabling global autostart.
+    (changed && before.running && !before.app_lock_standalone).then_some(true)
+}
+
+#[test]
+fn standalone_settings_preserve_global_resume_preference() {
+    let mut status = RuntimeStatus {
+        app_lock_standalone: true,
+        ..Default::default()
+    };
+    assert_eq!(resume_after_settings_change(true, &status), None);
+    status.app_lock_standalone = false;
+    status.running = true;
+    assert_eq!(resume_after_settings_change(true, &status), Some(true));
+    assert_eq!(resume_after_settings_change(false, &status), None);
+}
+
+fn tun_target(requested: Option<bool>, before: &RuntimeStatus) -> bool {
+    requested.unwrap_or(!before.tun_enabled)
+}
+
+#[test]
+fn toggle_uses_global_runtime_even_with_standalone_interception() {
+    let mut status = RuntimeStatus {
+        app_lock_intercept_active: true,
+        ..Default::default()
+    };
+    assert!(tun_target(None, &status));
+    assert!(!tun_target(Some(false), &status));
+    status.tun_enabled = true;
+    assert!(!tun_target(None, &status));
+    assert!(tun_target(Some(true), &status));
+}
+
+fn may_retry_without_tun(snapshot: &Snapshot, explicit: bool, error: &Error) -> bool {
+    !explicit && snapshot.desktop_settings.tun_enabled && error.is_tun_setup_failure()
+}
+
+#[test]
+fn only_saved_tun_setup_failures_allow_fallback() {
+    let mut snapshot = Snapshot::default();
+    snapshot.desktop_settings.tun_enabled = true;
+    for error in [
+        Error::NeedElevation,
+        Error::WintunMissing,
+        Error::NativeTun("driver".into()),
+    ] {
+        assert!(may_retry_without_tun(&snapshot, false, &error));
+        assert!(!may_retry_without_tun(&snapshot, true, &error));
+    }
+    assert!(!may_retry_without_tun(&snapshot, false, &Error::Cancelled));
+    assert!(!may_retry_without_tun(
+        &snapshot,
+        false,
+        &Error::NativeConfig("rule".into())
+    ));
+    snapshot.desktop_settings.tun_enabled = false;
+    assert!(!may_retry_without_tun(
+        &snapshot,
+        false,
+        &Error::NeedElevation
+    ));
 }
 
 pub(crate) enum ImportData {
@@ -69,7 +126,6 @@ pub struct AppState {
     pub recent_logs: std::sync::Mutex<RecentLogs>,
     pub log_writer: Arc<std::sync::Mutex<LogWriter>>,
     pub latest_release: std::sync::Mutex<Option<Upgrade>>,
-    wintun_cache: std::sync::Mutex<Option<WintunCacheEntry>>,
     pub schedule_notify: Arc<Notify>,
     pub main_window_gen: AtomicU64,
     exiting: AtomicBool,
@@ -122,7 +178,6 @@ impl AppState {
             recent_logs: std::sync::Mutex::default(),
             log_writer: Arc::default(),
             latest_release: std::sync::Mutex::default(),
-            wintun_cache: std::sync::Mutex::default(),
             schedule_notify: Arc::new(Notify::new()),
             main_window_gen: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
@@ -233,6 +288,12 @@ impl AppState {
         self.platform.is_elevated() && self.wintun_ready()
     }
 
+    pub fn wants_standalone_app_lock(&self, desktop: &DesktopSettings) -> bool {
+        config_builder::has_active_app_locks(desktop)
+            && desktop.tun_auto_route
+            && self.can_transparent_app_lock()
+    }
+
     pub async fn restore_at_startup(&self, app: &AppHandle, enable_tun: bool) {
         let result = if enable_tun {
             let result = self.set_tun(app, true).await.map(|_| ());
@@ -259,12 +320,7 @@ impl AppState {
                     .core
                     .status(snapshot.desktop_settings.core_path.as_deref())
                     .await;
-                if !status.running
-                    && config_builder::has_active_app_locks(&snapshot.desktop_settings)
-                    && self.can_transparent_app_lock()
-                    && snapshot.desktop_settings.core_engine_mode
-                        != crate::models::CoreEngineMode::Mihomo
-                {
+                if !status.running && self.wants_standalone_app_lock(&snapshot.desktop_settings) {
                     match self
                         .core
                         .start_app_lock_standalone(&snapshot, &CancellationToken::new())
@@ -278,6 +334,13 @@ impl AppState {
                     }
                 }
             }
+        }
+        if let Ok(snapshot) = self.database.base_snapshot() {
+            let status = self
+                .core
+                .status(snapshot.desktop_settings.core_path.as_deref())
+                .await;
+            publish(app, &snapshot, &status);
         }
         self.restoring_core.store(false, Ordering::Release);
     }
@@ -374,41 +437,17 @@ impl AppState {
         if !snapshot.desktop_settings.tun_enabled {
             return Ok(());
         }
+        if !self.platform.is_elevated() {
+            return Err(Error::NeedElevation);
+        }
         if !self.wintun_ready() {
             return Err(Error::WintunMissing);
-        }
-        if !self.platform.is_elevated() {
-            return Err(Error::TunNeedsElevation);
         }
         Ok(())
     }
 
     pub fn wintun_ready(&self) -> bool {
-        let Some(path) = self.core.asset_path("wintun.dll") else {
-            return false;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return false;
-        };
-        let len = meta.len();
-        let modified = meta.modified().ok();
-        if let Ok(cache) = self.wintun_cache.lock() {
-            if let Some(entry) = cache.as_ref() {
-                if entry.path == path && entry.len == len && entry.modified == modified {
-                    return entry.ready;
-                }
-            }
-        }
-        let ready = platform::wintun_matches(&path);
-        if let Ok(mut cache) = self.wintun_cache.lock() {
-            *cache = Some(WintunCacheEntry {
-                path,
-                len,
-                modified,
-                ready,
-            });
-        }
-        ready
+        self.core.asset_path("wintun.dll").is_some()
     }
 
     pub async fn activate(&self, app: &AppHandle, id: &str) -> Result<()> {
@@ -475,7 +514,7 @@ impl AppState {
             .status(snapshot.desktop_settings.core_path.as_deref())
             .await
             .running;
-        let status = self.start_cancellable(&snapshot, &task.1).await?;
+        let status = self.start_cancellable(&snapshot, &task.1, false).await?;
         if let Err(error) = self.database.set_resume_core(true) {
             if !was_running {
                 let _ = self.stop_inner().await;
@@ -487,50 +526,65 @@ impl AppState {
     }
 
     pub async fn start(&self, snapshot: &Snapshot) -> Result<RuntimeStatus> {
-        self.start_cancellable(snapshot, &CancellationToken::new())
+        self.start_cancellable(snapshot, &CancellationToken::new(), false)
             .await
     }
 
     pub async fn reload_for_app_locks(&self, snapshot: &Snapshot) -> Result<RuntimeStatus> {
-        let snapshot = if snapshot.desktop_settings.tun_enabled && !self.platform.is_elevated() {
-            let mut without_tun = snapshot.clone();
-            without_tun.desktop_settings.tun_enabled = false;
-            Cow::Owned(without_tun)
-        } else {
-            Cow::Borrowed(snapshot)
-        };
-        self.verify_tun(&snapshot)?;
-        self.core
-            .start_with_intercept(
-                &snapshot,
-                &CancellationToken::new(),
-                self.can_transparent_app_lock(),
-                true,
-            )
+        self.start_runtime(snapshot, &CancellationToken::new(), true, false)
             .await
+    }
+
+    async fn start_runtime(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &CancellationToken,
+        app_lock_reload: bool,
+        explicit: bool,
+    ) -> Result<RuntimeStatus> {
+        let result = match self.verify_tun(snapshot) {
+            Ok(()) => {
+                self.core
+                    .start_with_intercept(
+                        snapshot,
+                        cancel,
+                        self.can_transparent_app_lock(),
+                        app_lock_reload,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error)
+                if may_retry_without_tun(snapshot, explicit, &error)
+                    && !self.core.is_tun_active().await =>
+            {
+                self.core.log("warning", format!(
+                    "Saved TUN unavailable ({error}). Retrying without TUN. Transparent traffic will bypass the proxy. Saved preference unchanged."
+                ));
+                let mut fallback = snapshot.clone();
+                fallback.desktop_settings.tun_enabled = false;
+                self.core
+                    .start_with_intercept(&fallback, cancel, false, app_lock_reload)
+                    .await
+            }
+            other => other,
+        }
     }
 
     async fn start_cancellable(
         &self,
         snapshot: &Snapshot,
         cancel: &CancellationToken,
+        explicit: bool,
     ) -> Result<RuntimeStatus> {
-        let snapshot = if snapshot.desktop_settings.tun_enabled && !self.platform.is_elevated() {
-            // Keep the saved preference so an elevated launch can restore TUN later.
-            let mut without_tun = snapshot.clone();
-            without_tun.desktop_settings.tun_enabled = false;
-            Cow::Owned(without_tun)
-        } else {
-            Cow::Borrowed(snapshot)
-        };
-        self.verify_tun(&snapshot)?;
         let status = self
-            .core
-            .start_with_intercept(&snapshot, cancel, self.can_transparent_app_lock(), false)
+            .start_runtime(snapshot, cancel, false, explicit)
             .await?;
         let mode = snapshot.desktop_settings.system_proxy_mode;
         if matches!(mode, SystemProxyMode::Auto | SystemProxyMode::Pac) {
-            if let Err(error) = self.apply_proxy(&snapshot, mode).await {
+            if let Err(error) = self.apply_proxy(snapshot, mode).await {
                 let _ = self.stop_inner().await;
                 return Err(error);
             }
@@ -619,13 +673,20 @@ impl AppState {
         Ok(status)
     }
 
+    pub async fn stop_all(&self, app: &AppHandle) -> Result<RuntimeStatus> {
+        let _guard = self.changes.lock().await;
+        self.database.set_resume_core(false)?;
+        let snapshot = self.database.base_snapshot()?;
+        let status = self.stop_inner().await?;
+        publish(app, &snapshot, &status);
+        Ok(status)
+    }
+
     pub async fn stop(&self, app: &AppHandle) -> Result<RuntimeStatus> {
         let _guard = self.changes.lock().await;
         self.database.set_resume_core(false)?;
         let snapshot = self.database.base_snapshot()?;
-        let keep_standalone = config_builder::has_active_app_locks(&snapshot.desktop_settings)
-            && self.can_transparent_app_lock()
-            && snapshot.desktop_settings.core_engine_mode != crate::models::CoreEngineMode::Mihomo;
+        let keep_standalone = self.wants_standalone_app_lock(&snapshot.desktop_settings);
         let status = if keep_standalone {
             self.flush_traffic();
             let restored = self.restore_proxy().await;
@@ -675,17 +736,21 @@ impl AppState {
     }
 
     pub async fn set_tun(&self, app: &AppHandle, enabled: bool) -> Result<RuntimeStatus> {
-        self.set_tun_inner(app, enabled, true).await
+        self.set_tun_inner(app, Some(enabled), true).await
     }
 
     pub async fn set_tun_ui(&self, app: &AppHandle, enabled: bool) -> Result<RuntimeStatus> {
-        self.set_tun_inner(app, enabled, false).await
+        self.set_tun_inner(app, Some(enabled), false).await
+    }
+
+    pub async fn toggle_tun(&self, app: &AppHandle) -> Result<RuntimeStatus> {
+        self.set_tun_inner(app, None, true).await
     }
 
     async fn set_tun_inner(
         &self,
         app: &AppHandle,
-        enabled: bool,
+        requested: Option<bool>,
         notify_ui: bool,
     ) -> Result<RuntimeStatus> {
         let task = self.core_change.start()?;
@@ -695,12 +760,14 @@ impl AppState {
             .await
             .ok_or(Error::Cancelled)?;
         let mut snapshot = self.database.base_snapshot()?;
-        snapshot.desktop_settings.tun_enabled = enabled;
-        self.verify_tun(&snapshot)?;
         let before = self
             .core
             .status(snapshot.desktop_settings.core_path.as_deref())
             .await;
+        // Resolve toggles under the change lock. A saved preference may be inactive.
+        let enabled = tun_target(requested, &before);
+        snapshot.desktop_settings.tun_enabled = enabled;
+        self.verify_tun(&snapshot)?;
         let status = match self.apply_tun(&snapshot, &task.1).await {
             Ok(status) => status,
             Err(error) => {
@@ -761,16 +828,13 @@ impl AppState {
             return Ok(status);
         }
         self.sync_stream_settings(&snapshot.app_settings, &snapshot.desktop_settings);
-        self.core
-            .set_engine_mode(snapshot.desktop_settings.core_engine_mode)
-            .await;
         self.schedule_notify.notify_waiters();
         let status = self
             .core
             .status(snapshot.desktop_settings.core_path.as_deref())
             .await;
         if enabled || status.running {
-            self.start_cancellable(snapshot, cancel).await
+            self.start_cancellable(snapshot, cancel, true).await
         } else {
             Ok(status)
         }
@@ -822,11 +886,7 @@ impl AppState {
             .await;
         let mut runtime_changed = false;
         if before_status.running && proposal.store.selected_id.is_none() {
-            if config_builder::has_active_app_locks(&proposal.desktop_settings)
-                && self.can_transparent_app_lock()
-                && proposal.desktop_settings.core_engine_mode
-                    != crate::models::CoreEngineMode::Mihomo
-            {
+            if self.wants_standalone_app_lock(&proposal.desktop_settings) {
                 self.flush_traffic();
                 self.restore_proxy().await?;
                 self.core
@@ -857,18 +917,14 @@ impl AppState {
             && may_reload
             && !core_inputs_unchanged(&before, &proposal)
         {
-            if config_builder::has_active_app_locks(&proposal.desktop_settings)
-                && self.can_transparent_app_lock()
-                && proposal.desktop_settings.core_engine_mode
-                    != crate::models::CoreEngineMode::Mihomo
-            {
-                let _ = self
-                    .core
+            if self.wants_standalone_app_lock(&proposal.desktop_settings) {
+                self.core
                     .start_app_lock_standalone(&proposal, &CancellationToken::new())
-                    .await;
+                    .await?;
             } else {
-                let _ = self.stop_inner().await;
+                self.stop_inner().await?;
             }
+            runtime_changed = true;
         }
         let previous_autostart = before.desktop_settings.autostart_mode();
         let next_autostart = proposal.desktop_settings.autostart_mode();
@@ -877,7 +933,7 @@ impl AppState {
             if autostart_changed {
                 set_autostart(app, previous_autostart, next_autostart).await?;
             }
-            let resume_core = runtime_changed.then_some(true);
+            let resume_core = resume_after_settings_change(runtime_changed, &before_status);
             let saved = self.database.commit_snapshot(proposal, resume_core, false);
             if saved.is_err() && autostart_changed {
                 if let Err(error) = set_autostart(app, next_autostart, previous_autostart).await {
@@ -890,9 +946,22 @@ impl AppState {
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                if runtime_changed && (!before_status.running || self.start(&before).await.is_err())
-                {
-                    let _ = self.stop_inner().await;
+                if runtime_changed {
+                    let restored = if before_status.app_lock_standalone {
+                        self.core
+                            .start_app_lock_standalone(&before, &CancellationToken::new())
+                            .await
+                    } else {
+                        self.start(&before).await
+                    };
+                    match restored {
+                        Ok(status) => publish(app, &before, &status),
+                        Err(rollback) => {
+                            self.core
+                                .log("error", format!("Runtime rollback failed: {rollback}"));
+                            let _ = self.stop_inner().await;
+                        }
+                    }
                 }
                 return Err(error);
             }

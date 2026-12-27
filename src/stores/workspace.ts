@@ -237,7 +237,13 @@ export async function attempt<T>(operation: () => Promise<T>, track = true): Pro
   if (track) useWorkspace.setState(state => ({ busy: state.busy + 1 }));
   try { return await operation(); }
   catch (error) {
-    const detail = typeof error === 'string' ? error : undefined;
+    const detail = typeof error === 'string'
+      ? error
+      : error instanceof Error
+        ? error.message
+        : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+          ? error.message
+          : undefined;
     useWorkspace.getState().toast({ level: 'error', title: 'failed', detail });
     return undefined;
   } finally { if (track) useWorkspace.setState(state => ({ busy: Math.max(0, state.busy - 1) })); }

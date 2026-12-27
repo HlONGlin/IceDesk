@@ -263,12 +263,13 @@ pub(super) struct UdpRelay {
     pub responses: mpsc::Receiver<Packet>,
     dns_tasks: JoinSet<()>,
     dns_hijack: bool,
+    ipv6_enabled: bool,
     mtu: usize,
     next_sweep: Instant,
 }
 
 impl UdpRelay {
-    pub fn new(mtu: usize, dns_hijack: bool) -> Self {
+    pub fn new(mtu: usize, dns_hijack: bool, ipv6_enabled: bool) -> Self {
         let (replies, responses) = mpsc::channel(RESPONSE_QUEUE);
         Self {
             flows: HashMap::new(),
@@ -278,6 +279,7 @@ impl UdpRelay {
             responses,
             dns_tasks: JoinSet::new(),
             dns_hijack,
+            ipv6_enabled,
             mtu,
             next_sweep: Instant::now(),
         }
@@ -301,9 +303,10 @@ impl UdpRelay {
             while self.dns_tasks.try_join_next().is_some() {}
             if self.dns_tasks.len() < MAX_DNS_QUERIES {
                 let resolver = (services.dns)();
+                let ipv6 = self.ipv6_enabled;
                 let query = Packet::copy_from(payload);
                 self.dns_tasks.spawn(async move {
-                    let packet = dns::respond(&resolver, &query)
+                    let packet = dns::respond(&resolver, &query, ipv6)
                         .await
                         .and_then(|response| build_packet(remote, client, &response, mtu));
                     if let Some(packet) = packet {
@@ -342,6 +345,7 @@ impl UdpRelay {
             return;
         }
         let meta = SessionMeta {
+            protocol: crate::inbound::sniff::protocol(payload, true),
             id: uuid::Uuid::new_v4().to_string(),
             network: Network::Udp,
             inbound: InboundKind::Mixed,

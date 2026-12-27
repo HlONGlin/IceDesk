@@ -10,6 +10,12 @@ import type { Bootstrap, ClashConnection } from '../../types/ipc';
 import type { AppLockAction, AppLockRule, RouteAction, RoutingRule } from '../../types/models';
 import { Button, ContextMenu, Empty, IceSwitch, IconButton } from '../ui';
 
+// Keep saves ordered even if the inspector is remounted between clicks.
+let lockQueue = Promise.resolve();
+function enqueueLock(save: () => Promise<void>) {
+  lockQueue = lockQueue.then(() => attempt(save));
+}
+
 const columns = ['host', 'chain', 'rule', 'network', 'inbound', 'process', 'bytes', 'duration'];
 const columnWidths = [195, 160, 150, 65, 85, 195, 135, 72];
 const rowHeight = 32;
@@ -128,12 +134,13 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
     );
     state.setSnapshot(result.snapshot);
     const detailParts = [
+      !processPath ? t('lockNameWarning') : '',
       wasDisabled ? t('appLockMasterAutoEnabled') : '',
       result.closedConnections > 0 ? t('appLockClosedConns', { count: result.closedConnections }) : '',
       (result.remainingConnections ?? 0) > 0 ? t('appLockRemainingConns', { count: result.remainingConnections }) : '',
     ].filter(Boolean);
     state.toast({
-      level: (result.remainingConnections ?? 0) > 0 ? 'warning' : 'success',
+      level: !processPath || (result.remainingConnections ?? 0) > 0 ? 'warning' : 'success',
       title: action === 'PROXY'
         ? t('appLockLockedProxyToast', { name: friendly })
         : action === 'BLOCK'
@@ -162,7 +169,7 @@ export default function ConnectionsView({ data, running }: { data: Bootstrap; ru
         { label: t('disconnect'), run: () => void attempt(() => desktop.disconnect(row.id)) },
         { label: t('copyHost'), disabled: !host, run: () => void attempt(() => copy(host)) },
         { label: t('addRule'), disabled: !host, children: ([['DIRECT', 'direct'], ['PROXY', 'proxy'], ['BLOCK', 'block']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => addRule(row, action)) })) },
-        { label: t('appLockThisApp'), disabled: !hasProcess, children: ([['PROXY', 'appLockProxyOnly'], ['DIRECT', 'appLockDirectOnly'], ['BLOCK', 'appLockBlockOnly']] as const).map(([action, label]) => ({ label: t(label), run: () => void attempt(() => lockAppFromConnection(row, action)) })) },
+        { label: t('appLockThisApp'), disabled: !hasProcess, children: ([['PROXY', 'appLockProxyOnly'], ['DIRECT', 'appLockDirectOnly'], ['BLOCK', 'appLockBlockOnly']] as const).map(([action, label]) => ({ label: t(label), run: () => enqueueLock(() => lockAppFromConnection(row, action)) })) },
       ];
     }}><div ref={scroll} className="inspector-scroll" onContextMenuCapture={event => {
       const row = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-conn-id]');

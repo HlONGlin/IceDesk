@@ -95,6 +95,7 @@ pub fn run() {
             commands::core::set_tun_enabled,
             commands::core::set_clash_mode,
             commands::floating_ball::floating_ball_state,
+            commands::floating_ball::floating_ball_group_nodes,
             commands::floating_ball::floating_ball_set_expanded,
             commands::floating_ball::floating_ball_set_peek,
             commands::floating_ball::floating_ball_set_opacity,
@@ -136,6 +137,7 @@ pub fn run() {
             commands::routing::export_routing_rules,
             commands::app_lock::list_local_apps,
             commands::app_lock::inspect_local_app,
+            commands::app_lock::list_related_processes,
             commands::app_lock::get_app_icons,
             commands::app_lock::save_app_locks,
             commands::app_lock::get_app_lock_status,
@@ -245,6 +247,9 @@ pub fn run() {
             }
             if window.label() == services::floating_ball::LABEL {
                 match event {
+                    WindowEvent::Focused(focused) => {
+                        services::floating_ball::focus_changed(window.app_handle(), *focused);
+                    }
                     WindowEvent::Moved(_) => {
                         services::floating_ball::schedule_save_position(window.app_handle());
                     }

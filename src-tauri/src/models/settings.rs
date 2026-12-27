@@ -119,11 +119,11 @@ pub enum FindProcessMode {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum CoreEngineMode {
-    #[serde(rename = "AUTO")]
+    #[serde(rename = "RUST", alias = "NATIVE")]
     #[default]
-    Auto,
-    #[serde(rename = "NATIVE")]
-    Native,
+    Rust,
+    #[serde(rename = "HYBRID", alias = "AUTO")]
+    Hybrid,
     #[serde(rename = "MIHOMO")]
     Mihomo,
 }
@@ -305,6 +305,8 @@ pub struct DesktopSettings {
     pub floating_ball_x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_ball_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_ball_docked_edge: Option<String>,
 }
 
 pub const VALID_NAV_SHORTCUTS: &[&str] = &[
@@ -394,7 +396,7 @@ impl Default for DesktopSettings {
             auto_check_update: true,
             check_update_via_proxy: false,
             core_path: None,
-            core_engine_mode: CoreEngineMode::Auto,
+            core_engine_mode: CoreEngineMode::Rust,
             allow_insecure_subscriptions: Default::default(),
             fake_ip_range: "198.18.0.1/16".into(),
             fake_ip_range6: "fc00::/18".into(),
@@ -425,6 +427,7 @@ impl Default for DesktopSettings {
             nav_shortcuts: vec!["reload".into()],
             floating_ball_x: None,
             floating_ball_y: None,
+            floating_ball_docked_edge: None,
         }
     }
 }

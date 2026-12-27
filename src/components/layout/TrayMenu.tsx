@@ -1,9 +1,12 @@
 import * as Dropdown from '@radix-ui/react-dropdown-menu';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { Check, ChevronDown, ChevronRight, ClipboardPaste, ExternalLink, LogOut, RefreshCcw, ScanQrCode, Search, Settings2, ShieldAlert, Terminal } from 'lucide-react';
+import { Check, ChevronDown, CircleDot, Power, ClipboardPaste, ExternalLink, GitMerge, LogOut, RefreshCcw, ScanQrCode, Search, Settings2, ShieldAlert, Terminal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import i18n from '../../i18n';
+import { enginePresentation } from '../../lib/runtimePresentation';
 import { watchTheme } from '../../lib/theme';
+import type { EngineBridgeStatus } from '../../types/ipc';
 import type { AppSettings } from '../../types/models';
 import './tray-menu.css';
 
@@ -16,7 +19,7 @@ interface Entry {
   checked: boolean | null;
 }
 
-export interface MenuData extends Pick<AppSettings, 'theme' | 'nightMode' | 'textSize' | 'language'> {
+export interface MenuData extends Pick<AppSettings, 'theme' | 'nightMode' | 'textSize' | 'language'>, EngineBridgeStatus {
   groups: Entry[][];
   coreReady?: boolean;
   nodes?: Array<{
@@ -28,11 +31,15 @@ export interface MenuData extends Pick<AppSettings, 'theme' | 'nightMode' | 'tex
     selected: boolean;
   }>;
   running?: boolean;
+  appLockStandalone?: boolean;
+  appLockInterceptActive?: boolean;
+  activeEngine?: string;
   engineName?: string;
   systemProxyEnabled?: boolean;
   tunEnabled?: boolean;
   isAdmin?: boolean;
   activeNodeName?: string | null;
+  activeProtocol?: string | null;
   activeLatencyMs?: number | null;
 }
 
@@ -84,9 +91,13 @@ function Sparkline({ samples }: { samples: number[] }) {
       const ratio = Math.min(1, Math.log10(v / 1024 + 1) / Math.log10(peak / 1024 + 1));
       const x = i * step;
       const y = height - 2 - ratio * (height - 5);
-      return `${x.toFixed(1)} ${y.toFixed(1)}`;
+      return { x, y };
     });
-    const line = `M${coords.join(' L')}`;
+    const line = coords.reduce((path, { x, y }, index) => {
+      if (!index) return `M0 ${y}`;
+      const mid = x - step / 2;
+      return `${path} C${mid} ${coords[index - 1]?.y ?? y} ${mid} ${y} ${x} ${y}`;
+    }, '');
     const area = `${line} L${width} ${height} L0 ${height} Z`;
     return { linePath: line, areaPath: area };
   }, [samples]);
@@ -95,15 +106,15 @@ function Sparkline({ samples }: { samples: number[] }) {
     <svg className="tray-spark" viewBox="0 0 240 26" preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <linearGradient id="traySparkFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="var(--tray-spark)" stopOpacity="0.32" />
-          <stop offset="100%" stopColor="var(--tray-spark)" stopOpacity="0" />
+          <stop offset="0%" stopColor="var(--ice-primary)" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="var(--ice-primary)" stopOpacity="0" />
         </linearGradient>
       </defs>
       <path d={areaPath} fill="url(#traySparkFill)" />
       <path
         d={linePath}
         fill="none"
-        stroke="var(--tray-spark)"
+        stroke="var(--ice-primary)"
         strokeWidth="1.75"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -115,7 +126,7 @@ function Sparkline({ samples }: { samples: number[] }) {
 const uiCopy = {
   'zh-CN': {
     back: '返回', search: '搜索节点或协议', empty: '无匹配节点', unavailable: '内核未就绪',
-    running: '运行中',
+    start: '启动内核', stop: '停止全局代理', ball: '悬浮球',
     stopped: '已停止',
     systemProxy: '系统代理',
     tun: 'TUN 模式',
@@ -123,18 +134,18 @@ const uiCopy = {
     import: '导入',
     scan: '扫码',
     update: '更新',
-    openMain: '打开主界面',
-    terminal: '终端代理命令',
+    openMain: '打开主工作台',
+    terminal: '终端',
     settings: '设置',
     exit: '退出',
     route: '路由',
-    group: '分组',
+    group: '订阅分组',
     node: '节点',
     timeout: '超时',
   },
   'zh-TW': {
     back: '返回', search: '搜尋節點或協定', empty: '無符合節點', unavailable: '核心尚未就緒',
-    running: '執行中',
+    start: '啟動核心', stop: '停止全域代理', ball: '懸浮球',
     stopped: '已停止',
     systemProxy: '系統代理',
     tun: 'TUN 模式',
@@ -142,18 +153,18 @@ const uiCopy = {
     import: '匯入',
     scan: '掃碼',
     update: '更新',
-    openMain: '開啟主畫面',
-    terminal: '終端代理命令',
+    openMain: '開啟主工作台',
+    terminal: '終端',
     settings: '設定',
     exit: '結束',
     route: '路由',
-    group: '分組',
+    group: '訂閱分組',
     node: '節點',
     timeout: '逾時',
   },
   en: {
     back: 'Back', search: 'Search nodes or protocols', empty: 'No matching nodes', unavailable: 'Core unavailable',
-    running: 'Running',
+    start: 'Start core', stop: 'Stop global proxy', ball: 'Floating ball',
     stopped: 'Stopped',
     systemProxy: 'System Proxy',
     tun: 'TUN Mode',
@@ -162,7 +173,7 @@ const uiCopy = {
     scan: 'Scan QR',
     update: 'Update',
     openMain: 'Open IceDesk',
-    terminal: 'Terminal Proxy',
+    terminal: 'Terminal',
     settings: 'Settings',
     exit: 'Quit',
     route: 'Route',
@@ -239,7 +250,9 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
     const frame = requestAnimationFrame(() => {
       if (cancelled) return;
       const contentHeight = inner.current?.getBoundingClientRect().height ?? 0;
-      const measured = contentHeight > 0 ? Math.ceil(contentHeight + 20) : undefined;
+      const style = menu.current && getComputedStyle(menu.current);
+      const padding = style ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) : 0;
+      const measured = contentHeight > 0 ? Math.ceil(contentHeight + padding) : undefined;
       if (measured && measured === lastReportedHeight.current) return;
       if (measured) lastReportedHeight.current = measured;
       void invoke('tray_menu_ready', { height: measured ?? null }).catch(() => {});
@@ -276,7 +289,13 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
 
   const copy = uiCopy[language ?? 'zh-CN'] ?? uiCopy['zh-CN'];
   const running = Boolean(data?.running);
-  const engine = data?.engineName ?? 'IceCore';
+  const t = i18n.getFixedT(language ?? 'zh-CN');
+  const engine = enginePresentation(t, data);
+  const standaloneDegraded = !running && data?.appLockStandalone === true && data?.appLockInterceptActive === false;
+  const standalone = !running && data?.appLockStandalone === true && !standaloneDegraded;
+  const noNodes = data?.nodes?.length === 0;
+  const coreUnavailable = !running && !noNodes && data?.coreReady === false;
+  const powerLabel = running ? copy.stop : noNodes ? t('trayCoreNoNodes') : coreUnavailable ? copy.unavailable : copy.start;
   const proxyAuto = findEntry(data?.groups, 'proxy-auto');
   const systemProxyOn = data?.systemProxyEnabled ?? Boolean(proxyAuto?.checked);
   const tunOn = Boolean(data?.tunEnabled);
@@ -304,9 +323,12 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
   const terminal = findEntry(data?.groups, 'terminal');
   const settings = findEntry(data?.groups, 'settings');
   const exit = findEntry(data?.groups, 'exit');
+  const ball = settings?.items.find(item => item.id === 'floating-ball');
+  const activeNode = data?.activeNodeName || (profiles?.current ?? '—');
+  const routeOverflow = routes?.items.slice(3).find(item => item.checked);
   const latency = data?.activeLatencyMs;
 
-  const renderPicker = (entry: Entry | undefined, keyLabel: string, trailing?: React.ReactNode) => {
+  const renderPicker = (entry: Entry | undefined, keyLabel: string, compact = false) => {
     if (!entry) return null;
     return (
       <Dropdown.Root
@@ -315,15 +337,21 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
         open={open === entry.id}
         onOpenChange={value => setOpen(value ? entry.id : undefined)}
       >
-        <Dropdown.Trigger className="tray-pill-sel" disabled={!entry.enabled}>
-          <span className="tray-pill-left">
-            <span className="tray-pill-key">{keyLabel}</span>
-            <strong className="tray-pill-val" title={entry.current ?? undefined}>{entry.current ?? '—'}</strong>
-          </span>
-          <span className="tray-pill-right">
-            {trailing}
-            <ChevronDown size={13} aria-hidden="true" />
-          </span>
+        <Dropdown.Trigger className={compact ? 'tray-more' : 'tray-pill-sel'} disabled={!entry.enabled}
+          aria-label={compact ? keyLabel : undefined} title={entry.current ?? keyLabel} aria-pressed={compact ? !!routeOverflow : undefined}>
+          {compact ? (
+            <span className="tray-pill-right">
+              <ChevronDown size={13} aria-hidden="true" />
+            </span>
+          ) : (
+            <>
+              <span className="tray-pill-head">
+                <span className="tray-pill-key">{keyLabel}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </span>
+              <strong className="tray-pill-val" title={entry.current ?? undefined}>{entry.current ?? '—'}</strong>
+            </>
+          )}
         </Dropdown.Trigger>
         <Dropdown.Portal>
           <Dropdown.Content align="start" sideOffset={4} collisionPadding={8} className="tray-choices">
@@ -355,10 +383,10 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
         open={open === entry.id}
         onOpenChange={value => setOpen(value ? entry.id : undefined)}
       >
-        <Dropdown.Trigger className="tray-row" disabled={!entry.enabled}>
+        <Dropdown.Trigger className={entry.id === 'terminal' ? 'tray-tile-btn' : 'tray-icon'}
+          disabled={!entry.enabled} title={entry.label || fallbackLabel} aria-label={fallbackLabel}>
           {icon}
-          <span>{entry.label || fallbackLabel}</span>
-          <ChevronRight className="tray-chev" size={13} aria-hidden="true" />
+          {entry.id === 'terminal' && <span>{fallbackLabel}</span>}
         </Dropdown.Trigger>
         <Dropdown.Portal>
           <Dropdown.Content align="start" sideOffset={4} collisionPadding={8} className="tray-choices">
@@ -377,21 +405,45 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
   return (
     <nav className="tray-menu" aria-label="IceDesk" ref={menu} tabIndex={-1} onKeyDown={onKeyDown}>
       <div className="tray-bento" ref={inner}>
-        {/* 1. Telemetry card */}
-        <section className="tray-telemetry" aria-label="Runtime telemetry">
-          <div className="tray-telemetry-row">
-            <span className={'tray-status' + (running ? ' is-on' : '')}>
-              <i aria-hidden="true" />
-              {running ? `${copy.running} · ${engine}` : copy.stopped}
+        <section className="tray-telemetry">
+          <div className="tray-hero">
+            <i className={running || standalone ? 'is-on' : ''} aria-hidden="true" />
+            <strong title={activeNode}>{activeNode}</strong>
+            {latency != null && (
+              <span
+                className={latencyBadgeClass(latency) + (!running ? ' is-cached' : '')}
+                title={!running ? `${t('cachedValue')} · ${latency <= 0 ? copy.timeout : `${latency}ms`}` : undefined}
+              >{latency <= 0 ? copy.timeout : `${latency}ms`}</span>
+            )}
+            <button className="tray-power" aria-pressed={running} disabled={!data}
+              aria-disabled={coreUnavailable || undefined} title={powerLabel} aria-label={powerLabel}
+              onClick={() => { if (!coreUnavailable) execute(!running && noNodes ? 'open-main' : 'core-toggle'); }}>
+              <Power size={16} />
+            </button>
+          </div>
+          <div className="tray-sub">
+            <span className="tray-engine" tabIndex={0} aria-label={engine.detail} title={engine.detail}>
+              <span>{running ? [engine.label, data?.activeProtocol].filter(Boolean).join(' · ') : standalone ? t('standaloneRunning') : standaloneDegraded ? t('lockInactive') : copy.stopped}</span>
+              {engine.bridge && <span className="tray-bridge-badge" role="img" aria-label={[engine.bridge.label, engine.bridge.version].filter(Boolean).join(' · ')}><GitMerge size={10} aria-hidden="true" /></span>}
             </span>
             <span className="tray-rates">
-              ↓ <b>{formatRateCompact(running ? rates.down : 0)}</b> · ↑ <b>{formatRateCompact(running ? rates.up : 0)}</b>
+              <b>↓ {formatRateCompact(running ? rates.down : 0)}</b> ↑ {formatRateCompact(running ? rates.up : 0)}
             </span>
           </div>
           <Sparkline samples={running ? history : []} />
         </section>
 
-        {/* 2. Independent toggle matrix */}
+        {routes && (
+          <div className="tray-routes" role="group" aria-label={copy.route}>
+            {routes.items.slice(0, 3).map(item => {
+              const label = language === 'en' && item.label === t('routeBypassChina') ? 'Bypass CN' : item.label;
+              return <button key={item.id} disabled={!routes.enabled || !item.enabled} aria-pressed={!!item.checked}
+                title={item.label} aria-label={item.label} onClick={() => execute(item.id)}>{label}</button>;
+            })}
+            {routes.items.length > 3 && renderPicker(routes, routeOverflow?.label ?? copy.route, true)}
+          </div>
+        )}
+
         <div className="tray-toggle-grid">
           <button
             type="button"
@@ -418,9 +470,7 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
           </button>
         </div>
 
-        {/* 3. Stacked selectors */}
         <div className="tray-stack">
-          {renderPicker(routes, copy.route)}
           {renderPicker(groups, copy.group)}
           {data?.nodes ? (
             <Dropdown.Root
@@ -433,18 +483,11 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
               }}
             >
               <Dropdown.Trigger className="tray-pill-sel" disabled={!data.nodes.length && !profiles?.enabled}>
-                <span className="tray-pill-left">
+                <span className="tray-pill-head">
                   <span className="tray-pill-key">{copy.node}</span>
-                  <strong className="tray-pill-val" title={profiles?.current ?? undefined}>{profiles?.current ?? '—'}</strong>
+                  <ChevronDown size={12} aria-hidden="true" />
                 </span>
-                <span className="tray-pill-right">
-                  {latency != null && (
-                    <span className={latencyBadgeClass(latency)}>
-                      {latency <= 0 ? copy.timeout : `${latency}ms`}
-                    </span>
-                  )}
-                  <ChevronDown size={13} aria-hidden="true" />
-                </span>
+                <strong className="tray-pill-val" title={activeNode}>{activeNode}</strong>
               </Dropdown.Trigger>
               <Dropdown.Portal>
                 <Dropdown.Content
@@ -463,10 +506,16 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
                       value={query}
                       onChange={event => setQuery(event.target.value)}
                       onKeyDown={event => {
+                        if (event.nativeEvent.isComposing) return event.stopPropagation();
                         if (event.key === 'Escape') {
                           setOpen(undefined);
                           setQuery('');
                           return;
+                        }
+                        if (event.key === 'ArrowDown') {
+                          event.preventDefault();
+                          event.currentTarget.closest('.tray-node-popover')
+                            ?.querySelector<HTMLElement>('.tray-node-item:not([data-disabled])')?.focus();
                         }
                         if (event.key === 'Enter' && data.coreReady) {
                           const first = filteredNodes[0];
@@ -507,7 +556,6 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
           ) : renderPicker(profiles, copy.node)}
         </div>
 
-        {/* 4. Three-tile quick actions */}
         <div className="tray-tile-row">
           <button type="button" className="tray-tile-btn" disabled={!paste?.enabled} onClick={() => execute('paste')}>
             <ClipboardPaste size={15} aria-hidden="true" />
@@ -546,21 +594,22 @@ export default function TrayMenu({ initialStatePromise }: TrayMenuProps) {
               </Dropdown.Content>
             </Dropdown.Portal>
           </Dropdown.Root>
+          {renderSubmenu(terminal, <Terminal size={15} aria-hidden="true" />, copy.terminal)}
         </div>
 
-        <div className="tray-divider" />
-
-        {/* 5. Compact action list */}
         <div className="tray-actions">
-          {renderSubmenu(terminal, <Terminal size={14} aria-hidden="true" />, copy.terminal)}
-          {renderSubmenu(settings, <Settings2 size={14} aria-hidden="true" />, copy.settings)}
-          <button type="button" className="tray-row" onClick={() => execute('open-main')}>
-            <ExternalLink size={14} aria-hidden="true" />
+          <button className="tray-main" onClick={() => execute('open-main')}>
+            <ExternalLink size={14} />
             <span>{copy.openMain}</span>
           </button>
-          <button type="button" className="tray-row is-danger" onClick={() => execute(exit?.id ?? 'exit')}>
-            <LogOut size={14} aria-hidden="true" />
-            <span>{exit?.label || copy.exit}</span>
+          <button className="tray-icon" title={ball?.label || copy.ball} aria-label={copy.ball}
+            aria-pressed={!!ball?.checked} disabled={!ball?.enabled} onClick={() => execute('floating-ball')}>
+            <CircleDot size={16} />
+          </button>
+          {renderSubmenu(settings, <Settings2 size={16} aria-hidden="true" />, copy.settings)}
+          <button className="tray-icon is-danger" title={exit?.label || copy.exit} aria-label={copy.exit}
+            onClick={() => execute(exit?.id ?? 'exit')}>
+            <LogOut size={16} />
           </button>
         </div>
       </div>

@@ -58,17 +58,25 @@ export class DualRingRenderer {
   private trafficState: TrafficSubState = 'SILENT';
   private palette: RingPalette;
   private disposed = false;
-  private reducedMotion = false;
+  private motionQuery = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-reduced-motion: reduce)') : undefined;
+
+  private onMotionChange = () => {
+    if (!this.motionQuery?.matches) {
+      if (this.trafficState === 'BURST') this.ensureLoop();
+      return;
+    }
+    this.stopLoop();
+    this.displayDown = this.targetDown;
+    this.displayUp = this.targetUp;
+    this.drawFrame(performance.now());
+  };
 
   constructor(canvas: HTMLCanvasElement, palette: RingPalette) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.palette = palette;
-    this.reducedMotion = typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.motionQuery?.addEventListener('change', this.onMotionChange);
     this.resize();
-    this.drawFrame(performance.now());
   }
 
   public resize() {
@@ -83,27 +91,23 @@ export class DualRingRenderer {
   }
 
   public setPalette(palette: RingPalette) {
+    if (this.disposed || (Object.keys(palette) as Array<keyof RingPalette>)
+      .every(key => palette[key] === this.palette[key])) return;
     this.palette = palette;
     this.drawFrame(performance.now());
   }
 
   public setTarget(downBytes: number, upBytes: number, state: TrafficSubState) {
     if (this.disposed) return;
+    const down = state === 'DISCONNECTED' ? 0 : mapSpeedToRatio(downBytes);
+    const up = state === 'DISCONNECTED' ? 0 : mapSpeedToRatio(upBytes);
+    if (this.trafficState === state && this.targetDown === down && this.targetUp === up) return;
     this.trafficState = state;
-    if (state === 'DISCONNECTED') {
-      this.targetDown = 0;
-      this.targetUp = 0;
-      this.displayDown = 0;
-      this.displayUp = 0;
-      this.stopLoop();
-      this.drawFrame(performance.now());
-      return;
-    }
-    this.targetDown = mapSpeedToRatio(downBytes);
-    this.targetUp = mapSpeedToRatio(upBytes);
-    if (this.reducedMotion) {
-      this.displayDown = this.targetDown;
-      this.displayUp = this.targetUp;
+    this.targetDown = down;
+    this.targetUp = up;
+    if (state === 'DISCONNECTED' || this.motionQuery?.matches) {
+      this.displayDown = down;
+      this.displayUp = up;
       this.stopLoop();
       this.drawFrame(performance.now());
       return;
@@ -116,7 +120,7 @@ export class DualRingRenderer {
   }
 
   private ensureLoop() {
-    if (this.rafId !== null || this.disposed) return;
+    if (!this.ctx || this.rafId !== null || this.disposed) return;
     const tick = (now: number) => {
       if (this.disposed) {
         this.rafId = null;
@@ -124,7 +128,6 @@ export class DualRingRenderer {
       }
       this.displayDown += (this.targetDown - this.displayDown) * EMA_FACTOR;
       this.displayUp += (this.targetUp - this.displayUp) * EMA_FACTOR;
-      this.drawFrame(now);
       const settled = Math.abs(this.targetDown - this.displayDown) < SETTLE_EPSILON
         && Math.abs(this.targetUp - this.displayUp) < SETTLE_EPSILON;
       if (settled && this.trafficState !== 'BURST') {
@@ -134,6 +137,7 @@ export class DualRingRenderer {
         this.rafId = null;
         return;
       }
+      this.drawFrame(now);
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
@@ -230,6 +234,7 @@ export class DualRingRenderer {
 
   public dispose() {
     this.disposed = true;
+    this.motionQuery?.removeEventListener('change', this.onMotionChange);
     this.stopLoop();
   }
 }

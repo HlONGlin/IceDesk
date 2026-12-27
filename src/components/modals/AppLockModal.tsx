@@ -4,9 +4,11 @@ import {
   AppWindow,
   Ban,
   FolderOpen,
+  GitMerge,
   Globe,
   Lock,
   Plus,
+  Radar,
   RefreshCcw,
   Search,
   Server,
@@ -17,14 +19,16 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { enginePresentation } from '../../lib/runtimePresentation';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isElevationError } from '../../i18n';
 import { desktop } from '../../lib/tauri';
 import { changeCore } from '../../lib/workspaceActions';
 import { attempt, useWorkspace } from '../../stores/workspace';
-import type { AppLockStatus, Bootstrap, LocalApp } from '../../types/ipc';
+import type { AppLockStatus, Bootstrap, LocalApp, RelatedProcess } from '../../types/ipc';
 import type { AppLockAction, AppLockMatchKind, AppLockRule } from '../../types/models';
-import { Button, IconButton } from '../ui';
+import { Button, IceSwitch, IconButton } from '../ui';
 import { FormModal, SelectField, ToggleField } from './fields';
 import { TargetField, useTargetCatalog } from './TargetField';
 
@@ -74,6 +78,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<AppLockStatus>();
   const [expandedRuleId, setExpandedRuleId] = useState<string>();
+  const [trackingRuleId, setTrackingRuleId] = useState<string>();
   const [knownExeByRule, setKnownExeByRule] = useState<Record<string, string>>({});
 
   const deferredSearch = useDeferredValue(search.trim().toLowerCase());
@@ -99,6 +104,34 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     const next = await attempt(() => desktop.getAppLockStatus(), false);
     if (next) setStatus(next);
   }, []);
+
+  const lockRelatedProcess = (parentRule: AppLockRule, item: RelatedProcess) => {
+    addOrUpdateApp(
+      {
+        name: item.name,
+        processName: item.processName,
+        path: item.path,
+        dir: item.dir,
+        source: 'running',
+        running: true,
+        pid: item.pid,
+        iconDataUrl: item.iconDataUrl,
+      },
+      parentRule.action,
+      'PROCESS_PATH',
+      parentRule.action === 'PROXY' ? (parentRule.outboundTargetId ?? null) : null,
+    );
+  };
+
+  const addRelated = (parentRule: AppLockRule, items: RelatedProcess[]) => {
+    for (const item of items) {
+      lockRelatedProcess(parentRule, item);
+    }
+    useWorkspace.getState().toast({
+      level: 'success',
+      title: t('appLockTrackAddedToast', { count: items.length }),
+    });
+  };
 
   useEffect(() => {
     void attempt(loadApps, false);
@@ -332,7 +365,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
         await loadStatus();
         return nextStatus;
       } catch (error) {
-        if (error !== 'TunNeedsElevation') throw error;
+        if (!isElevationError(error)) throw error;
         useWorkspace.getState().open({
           name: 'confirm',
           text: t('tunelevate'),
@@ -372,26 +405,51 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
     if (r.matchKind === 'PROCESS_DIR') return !isAbsolutePath(target);
     return target.includes('\\') || target.includes('/');
   });
-  const isMihomo = status ? status.engine === 'Mihomo' : data.desktopSettings.coreEngineMode === 'MIHOMO';
+  const engine = enginePresentation(t, {
+    engineMode: status?.engineMode ?? runtime.engineMode,
+    mihomoCoreReady: status?.mihomoCoreReady ?? runtime.mihomoCoreReady,
+    bridgeActive: status?.bridgeActive ?? (runtime.bridgeRole === 'icecore-applock-companion' && runtime.bridgeActive),
+    bridgeRole: status?.bridgeRole ?? (runtime.bridgeRole === 'icecore-applock-companion' ? runtime.bridgeRole : undefined),
+    bridgeReason: status?.bridgeReason ?? (runtime.bridgeRole === 'icecore-applock-companion' ? runtime.bridgeReason : undefined),
+    bridgeVersion: status?.bridgeVersion ?? (runtime.bridgeRole === 'icecore-applock-companion' ? runtime.bridgeVersion : undefined),
+  }, data.desktopSettings.coreEngineMode ?? (status?.engine === 'Mihomo' ? 'MIHOMO' : undefined));
+  const isMihomo = engine.mode === 'MIHOMO';
   const isAdmin = status?.isAdmin ?? data.isAdmin;
-  const supportsStrictUnknown = status?.supportsStrictUnknown ?? !isMihomo;
-  const supportsChildProcess = status?.supportsChildProcess ?? !isMihomo;
-  const coverage = status?.coverage ?? (
-    runtime.appLockStandalone
-      ? 'standalone_transparent'
-      : runtime.running
-        ? (runtime.tunEnabled ? 'full_tun' : runtime.appLockInterceptActive ? 'transparent_bypass' : 'system_proxy_only')
-        : 'stopped'
-  );
+  const wintunReady = status?.wintunReady ?? data.wintunReady;
+  const canConfigureStrictUnknown = isMihomo || status?.supportsStrictUnknown !== false;
+  const canConfigureChildProcess = isMihomo || status?.supportsChildProcess !== false;
+  const hasSavedLocks = (data.desktopSettings.appLocksEnabled ?? true)
+    && (data.desktopSettings.appLocks ?? []).some(r => r.enabled && r.target.trim());
+  const rawCoverage = !status ? 'loading' : status.coverage;
+  const coverage = rawCoverage === 'full_tun' && status?.appLockInterceptActive === false
+    ? ((status.systemProxyMode === 'AUTO' || status.systemProxyMode === 'PAC') ? 'system_proxy_only' : 'manual_proxy_only')
+    : (rawCoverage === 'standalone_transparent' || rawCoverage === 'transparent_bypass') && status?.appLockInterceptActive === false
+      ? 'stopped'
+      : rawCoverage;
   const isFullCoverage = coverage === 'standalone_transparent' || coverage === 'transparent_bypass' || coverage === 'full_tun';
-  const canAuthorizeTransparent = !isMihomo && !isAdmin && !isFullCoverage && data.platform === 'windows';
+  const needsSetup = coverage !== 'loading' && !isFullCoverage && (hasSavedLocks || coverage === 'needs_elevation');
+  const windows = data.platform === 'windows';
+  const canAuthorizeTransparent = needsSetup && !isAdmin && windows && wintunReady !== false && data.desktopSettings.tunAutoRoute !== false;
+  const canEnableTun = needsSetup && isMihomo && (status?.proxyRunning ?? runtime.running)
+    && !runtime.tunEnabled && isAdmin && windows && wintunReady !== false && data.desktopSettings.tunAutoRoute !== false;
+  const setupHint = needsSetup && windows
+    ? wintunReady === false ? 'tundll'
+      : data.desktopSettings.tunAutoRoute === false ? 'appLockNeedsAutoRoute'
+      : canAuthorizeTransparent && coverage !== 'needs_elevation' ? 'appLockCoverageNeedsElevation'
+      : undefined
+    : undefined;
+  const usesMihomo = isMihomo || status?.engine === 'Mihomo';
+  const guardActive = engine.bridge && (status?.bridgeRole ?? runtime.bridgeRole) === 'icecore-applock-companion';
+  const provider = guardActive ? t('appLockProviderCompanion') : usesMihomo ? 'Mihomo' : t('appLockProviderNative');
 
   const coverageTitle = (() => {
     switch (coverage) {
+      case 'loading': return t('appLockCoverageLoading');
       case 'standalone_transparent': return t('appLockCoverageStandalone');
       case 'transparent_bypass': return t('appLockCoverageTransparent');
       case 'full_tun': return t('appLockCoverageTun');
-      case 'needs_elevation': return t('appLockCoverageNeedsElevation');
+      case 'needs_elevation': return t(canAuthorizeTransparent ? 'appLockCoverageNeedsElevation'
+        : setupHint ?? 'appLockCoverageStopped');
       case 'system_proxy_only': return t('appLockCoverageSysProxy');
       case 'manual_proxy_only': return t('appLockCoverageManual');
       default: return t('appLockCoverageStopped');
@@ -407,14 +465,13 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
       disabled={hasInvalid}
       className="app-lock-modal"
     >
-      {/* Decoupled Coverage & Runtime Diagnostics Banner */}
       <div className={'app-lock-banner is-' + coverage}>
         <div className="app-lock-banner-main">
           {isFullCoverage ? <ShieldCheck size={16} /> : coverage === 'stopped' ? <Lock size={16} /> : <AlertTriangle size={16} />}
-          <div>
+          <div className="app-lock-banner-copy" tabIndex={0}>
             <strong>{coverageTitle}</strong>
             <small>
-              {t('appLockEngineLabel', { engine: status?.engine ?? (isMihomo ? 'Mihomo' : 'IceCore') })}
+              {t('appLockEngineLabel', { engine: provider })}
               {status?.diagnostics && (
                 <>
                   {' · '}{t('appLockDiagProxy', { count: status.diagnostics.lockedProxyHits })}
@@ -428,6 +485,12 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                 </>
               )}
             </small>
+            {isFullCoverage && (!usesMihomo || guardActive) && <small>{t('appLockProviderCapabilities')}</small>}
+            {setupHint && coverage !== 'needs_elevation' && <small>{t(setupHint)}</small>}
+            {engine.bridge && <div className="app-lock-bridge">
+              <span className="engine-bridge-badge"><GitMerge size={12} aria-hidden="true" />{engine.bridge.label}</span>
+              {engine.bridge.reason && <small>{engine.bridge.reason}</small>}
+            </div>}
           </div>
         </div>
         <div className="app-lock-banner-actions">
@@ -436,7 +499,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
               <Zap size={13} />{t('appLockEnableTransparent')}
             </Button>
           )}
-          {isMihomo && runtime.running && !isFullCoverage && (
+          {canEnableTun && (
             <Button variant="primary" onClick={enableTunFallbackMihomo}>
               <Zap size={13} />{t('appLockEnableTun')}
             </Button>
@@ -451,11 +514,11 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
       <div className="app-lock-controls">
         <ToggleField label={t('appLockMasterEnable')} checked={enabled} onChange={setEnabled} />
         <ToggleField label={t('appLockCloseOnSave')} checked={closeConnections} onChange={setCloseConnections} />
-        <div className="app-lock-toggle-wrap" title={supportsStrictUnknown ? t('appLockStrictUnknownHint') : t('appLockStrictMihomoHint')}>
+        <div className="app-lock-toggle-wrap" title={t(canConfigureStrictUnknown ? 'appLockStrictUnknownHint' : 'appLockCapabilityUnavailable')}>
           <ToggleField
             label={t('appLockStrictUnknown')}
-            checked={supportsStrictUnknown ? strictUnknown : false}
-            disabled={!supportsStrictUnknown}
+            checked={strictUnknown}
+            disabled={!canConfigureStrictUnknown}
             onChange={setStrictUnknown}
           />
         </div>
@@ -555,6 +618,13 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                       </button>
                     </div>
                     <IconButton
+                      label={t('appLockTrackRelated') + ' · ' + rule.name}
+                      aria-expanded={trackingRuleId === rule.id}
+                      onClick={() => setTrackingRuleId(trackingRuleId === rule.id ? undefined : rule.id)}
+                    >
+                      <Radar size={13} />
+                    </IconButton>
+                    <IconButton
                       label={t('appLockMatchScope') + ' · ' + rule.name}
                       aria-expanded={expanded}
                       onClick={() => setExpandedRuleId(expanded ? undefined : rule.id)}
@@ -564,6 +634,12 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                     <IconButton label={t('delete')} onClick={() => setRules(curr => curr.filter(r => r.id !== rule.id))}>
                       <Trash2 size={14} />
                     </IconButton>
+                  </div>
+
+                  <div className="app-lock-child-toggle" title={t(canConfigureChildProcess ? 'appLockChildrenHint' : 'appLockCapabilityUnavailable')}>
+                    {t('trackChildren')}
+                    <IceSwitch label={t('trackChildren') + ' · ' + rule.name} checked={rule.includeChildren}
+                      disabled={!canConfigureChildProcess} onChange={includeChildren => updateRule(rule.id, { includeChildren })} />
                   </div>
 
                   {/* Direct inline Node / Group picker right on every PROXY rule card */}
@@ -585,6 +661,12 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                     </div>
                   )}
 
+                  {trackingRuleId === rule.id && (
+                    <RelatedPanel key={JSON.stringify([rule.id, rule.matchKind, rule.target])}
+                      rule={rule} locked={item => ruleMap.has(normalizeKey('PROCESS_PATH', item.path))}
+                      add={items => addRelated(rule, items)} />
+                  )}
+
                   {expanded && (
                     <div className="app-lock-card-detail">
                       <SelectField
@@ -597,15 +679,6 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
                           ['PROCESS_NAME', t('appLockKindName')],
                         ]}
                       />
-                      <div className="app-lock-children-field">
-                        <ToggleField
-                          label={t('appLockIncludeChildren')}
-                          checked={rule.includeChildren}
-                          disabled={!supportsChildProcess}
-                          onChange={includeChildren => updateRule(rule.id, { includeChildren })}
-                        />
-                        <small className="muted">{supportsChildProcess ? t('appLockChildrenHint') : t('appLockChildrenMihomoHint')}</small>
-                      </div>
                     </div>
                   )}
                 </div>
@@ -737,5 +810,131 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
         </section>
       </div>
     </FormModal>
+  );
+}
+
+function choiceKey(item: RelatedProcess) {
+  return item.relation + ':' + normalizeKey('PROCESS_PATH', item.path);
+}
+
+function RelatedPanel({ rule, locked, add }: {
+  rule: AppLockRule;
+  locked: (item: RelatedProcess) => boolean;
+  add: (items: RelatedProcess[]) => void;
+}) {
+  const { t } = useTranslation();
+  const [auto, setAuto] = useState(false);
+  const [related, setRelated] = useState<RelatedProcess[]>([]);
+  const [choices, setChoices] = useState<Record<string, boolean>>({});
+  const [isLoading, setLoading] = useState(false);
+  const refreshRef = useRef<() => void>(() => {});
+  const { target, matchKind } = rule;
+
+  useEffect(() => {
+    let alive = true;
+    let pending = false;
+    let generation = 0;
+    const refresh = async () => {
+      if (!alive || pending || document.hidden || !target.trim()) return;
+      pending = true;
+      setLoading(true);
+      const request = generation;
+      try {
+        const list = await attempt(() => desktop.listRelatedProcesses(target, matchKind), false);
+        if (alive && !document.hidden && generation === request && list) setRelated(list);
+      } finally {
+        pending = false;
+        if (alive) setLoading(false);
+      }
+    };
+    const visibility = () => {
+      if (document.hidden) generation++;
+    };
+    document.addEventListener('visibilitychange', visibility);
+    refreshRef.current = refresh;
+    void refresh();
+    return () => {
+      alive = false;
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [target, matchKind]);
+
+  useEffect(() => {
+    if (!auto) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearInterval(timer);
+      if (!document.hidden) timer = window.setInterval(() => refreshRef.current(), 3000);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [auto]);
+
+  const selected = (item: RelatedProcess) => choices[choiceKey(item)] ?? (item.relation === 'child' || item.relation === 'same_dir');
+  const chosen = related.filter(item => !locked(item) && selected(item));
+  const refresh = () => refreshRef.current();
+  return (
+    <div className="app-lock-related-panel">
+      <div className="app-lock-related-head">
+        <strong><Radar size={12} aria-hidden="true" />{t('appLockTrackRelated')}</strong>
+        <div className="app-lock-related-actions">
+          <span>{t('trackAuto')}</span>
+          <IceSwitch label={t('trackAuto')} checked={auto} onChange={setAuto} />
+          <IconButton label={t('refresh')} disabled={isLoading} onClick={refresh}>
+            <RefreshCcw size={12} className={isLoading ? 'spinning' : undefined} />
+          </IconButton>
+        </div>
+      </div>
+      {isLoading && !related.length ? (
+        <small className="muted">{t('appLockTrackLoading')}</small>
+      ) : !related.length ? (
+        <small className="muted">{t('appLockTrackEmpty')}</small>
+      ) : (
+        <div className="app-lock-related-list">
+          {related.map(item => {
+            const already = locked(item);
+            const relLabel = item.relation === 'child'
+              ? t('appLockRelChild')
+              : item.relation === 'ipc'
+                ? t('appLockRelIpc')
+                : t('appLockRelSameDir');
+            return (
+              <div key={item.path} className="app-lock-related-row">
+                <input type="checkbox" aria-label={item.name + ' · ' + item.path}
+                  disabled={already} checked={!already && selected(item)}
+                  onChange={event => setChoices({ ...choices, [choiceKey(item)]: event.target.checked })} />
+                <span className="app-lock-icon">
+                  {item.iconDataUrl ? <img src={item.iconDataUrl} alt="" width={18} height={18} /> : <AppWindow size={15} />}
+                </span>
+                <div className="app-lock-related-info" title={item.path}>
+                  <strong>{item.name}</strong>
+                  <small>
+                    <span className={'app-lock-rel-tag is-' + item.relation}>{relLabel}</span>
+                    <span>{item.processName} · PID {item.pid}</span>
+                  </small>
+                  {item.relation === 'ipc' && <span className="app-lock-shared">{t('trackShared')}</span>}
+                </div>
+                {already ? (
+                  <span className="app-lock-kind-tag">{t('appLockTrackAlreadyLocked')}</span>
+                ) : (
+                  <Button variant="ghost" onClick={() => add([item])}>
+                    <Plus size={12} />{t(rule.action === 'PROXY' ? 'proxy' : rule.action === 'BLOCK' ? 'block' : 'direct')}
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <div className="app-lock-related-footer">
+        <Button disabled={!chosen.length} onClick={() => add(chosen)}>
+          <Plus size={12} />{t('trackAdd', { count: chosen.length })}
+        </Button>
+      </div>
+    </div>
   );
 }

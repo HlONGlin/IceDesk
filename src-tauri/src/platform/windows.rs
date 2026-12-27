@@ -72,6 +72,7 @@ mod apps;
 mod autostart;
 pub use apps::{
     extract_icon_data_url as app_icon_data_url, inspect_local_app, list_local_apps,
+    list_related_processes,
 };
 pub use autostart::handle_autostart_command;
 
@@ -979,7 +980,13 @@ fn best_physical_default_interface(family: u16) -> Option<(u32, String)> {
 }
 
 fn physical_default_interface() -> Option<(u32, String)> {
-    best_physical_default_interface(AF_INET).or_else(|| best_physical_default_interface(AF_INET6))
+    let find = || {
+        best_physical_default_interface(AF_INET).or_else(|| best_physical_default_interface(AF_INET6))
+    };
+    find().or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        find()
+    })
 }
 
 pub fn direct_outbound_interface() -> Option<String> {

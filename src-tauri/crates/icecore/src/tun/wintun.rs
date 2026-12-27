@@ -10,6 +10,7 @@ use std::{
 };
 
 use libloading::Library;
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{oneshot, Mutex},
     time::sleep,
@@ -46,6 +47,7 @@ const ERROR_NO_MORE_ITEMS: i32 = 259;
 const ERROR_BUFFER_OVERFLOW: i32 = 111;
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Guid {
     data1: u32,
     data2: u16,
@@ -80,8 +82,21 @@ impl WintunDevice {
         WintunSession::open_library(Path::new(path), config, telemetry)
             .await
             .map(|session| Self(Arc::new(session)))
-            .map_err(|error| CoreError::Tun(format!("Wintun initialization failed: {error}")))
+            .map_err(wintun_setup_error)
     }
+}
+
+fn wintun_setup_error(error: CoreError) -> CoreError {
+    let stage = match &error {
+        CoreError::Io(e)
+            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) =>
+        {
+            "Wintun permission denied"
+        }
+        CoreError::Tun(_) => return error,
+        _ => "Wintun initialization failed",
+    };
+    CoreError::Tun(format!("{stage}: {error}"))
 }
 
 impl WintunSession {
@@ -100,19 +115,41 @@ impl WintunSession {
                 "Wintun requires an MTU of at least 1280".into(),
             ));
         }
-        let (mut device, luid) = Self::create(path, config)?;
+        // Windows may still be retiring the previous adapter after CloseAdapter.
+        let mut delays = [100, 250, 500].into_iter();
+        let (mut device, luid) = loop {
+            match Self::create(path, config) {
+                Err(CoreError::Io(error))
+                    if matches!(error.raw_os_error(), Some(183 | 1072 | 32)) =>
+                {
+                    let Some(delay) = delays.next() else {
+                        return Err(CoreError::Io(error));
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                result => break result?,
+            }
+        };
         if let Some(luid) = luid {
-            device.routes =
-                Some(AutoRoutes::install(luid, address, ipv6, telemetry.logs.clone()).await?);
+            device.routes = Some(
+                AutoRoutes::install(
+                    luid,
+                    address,
+                    ipv6,
+                    config.dns_hijack,
+                    telemetry.logs.clone(),
+                )
+                .await?,
+            );
         }
         Ok(device)
     }
 
     fn create(path: &Path, config: &TunConfig) -> Result<(Self, Option<u64>)> {
         let library = unsafe { Library::new(path) }.map_err(|error| {
-            CoreError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("could not load Wintun library {}: {error}", path.display()),
+            CoreError::Tun(format!(
+                "Wintun library unavailable: {}: {error}",
+                path.display()
             ))
         })?;
         let create_adapter = *unsafe { library.get::<CreateAdapter>(b"WintunCreateAdapter\0") }
@@ -147,20 +184,14 @@ impl WintunSession {
             })
             .transpose()?;
 
-        let adapter_name = wide_string(if config.name.trim().is_empty() {
+        let canonical_name = if config.name.trim().is_empty() {
             "IceDesk"
         } else {
             config.name.trim()
-        });
-        let tunnel_type = wide_string("IceDesk");
-        let uuid = uuid::Uuid::new_v4();
-        let (data1, data2, data3, data4) = uuid.as_fields();
-        let guid = Guid {
-            data1,
-            data2,
-            data3,
-            data4: *data4,
         };
+        let adapter_name = wide_string(canonical_name);
+        let tunnel_type = wide_string("IceDesk");
+        let guid = deterministic_adapter_guid(canonical_name);
         let adapter = unsafe { create_adapter(adapter_name.as_ptr(), tunnel_type.as_ptr(), &guid) };
         if adapter.is_null() {
             return Err(CoreError::Io(io::Error::last_os_error()));
@@ -415,9 +446,8 @@ fn create_event(manual_reset: bool) -> io::Result<OwnedHandle> {
 }
 
 fn load_error(error: libloading::Error) -> CoreError {
-    CoreError::Io(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("Wintun DLL is missing a required entry point: {error}"),
+    CoreError::Tun(format!(
+        "Wintun library unavailable: missing required entry point: {error}"
     ))
 }
 
@@ -428,6 +458,25 @@ fn next_poll_backoff(current: Duration) -> Duration {
 
 fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn deterministic_adapter_guid(name: &str) -> Guid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"icedesk-wintun-adapter-v1:");
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Guid {
+        data1: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        data2: u16::from_be_bytes([bytes[4], bytes[5]]),
+        data3: u16::from_be_bytes([bytes[6], bytes[7]]),
+        data4: [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +568,26 @@ mod tests {
             delay = next_poll_backoff(delay);
             assert_eq!(delay, Duration::from_millis(ms));
         }
+    }
+
+    #[test]
+    fn setup_error_identifies_permission_denial_without_localized_text() {
+        for code in [5, 1314] {
+            let error = wintun_setup_error(CoreError::Io(io::Error::from_raw_os_error(code)));
+            assert!(
+                matches!(error, CoreError::Tun(detail) if detail.starts_with("Wintun permission denied:"))
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_adapter_guid_is_stable_per_name() {
+        let first = deterministic_adapter_guid("IceDesk");
+        let second = deterministic_adapter_guid("IceDesk");
+        let other = deterministic_adapter_guid("IceDesk-Alt");
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert_eq!(first.data3 >> 12, 5);
+        assert_eq!(first.data4[0] >> 6, 0b10);
     }
 }

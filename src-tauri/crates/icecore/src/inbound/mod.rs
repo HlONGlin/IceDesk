@@ -140,7 +140,8 @@ pub(crate) async fn serve(
             })
             .await;
         }
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
+            protocol: matches!(&request, Request::Http(_)).then(|| "http".into()),
             id: uuid::Uuid::new_v4().to_string(),
             network: Network::Tcp,
             inbound: kind,
@@ -158,7 +159,7 @@ pub(crate) async fn serve(
                 tunnel_acknowledged = true;
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(()),
-                    result = timeout(sniff::TIMEOUT, sniff_client(&mut client)) => result.unwrap_or_default(),
+                    result = timeout(sniff::TIMEOUT, sniff_client(&mut client, &mut meta.protocol)) => result.unwrap_or_default(),
                 }
             }
             _ => None,
@@ -238,13 +239,14 @@ async fn acknowledge(client: &mut Client, request: &Request) -> Result<()> {
     }
 }
 
-async fn sniff_client(client: &mut Client) -> Option<String> {
+async fn sniff_client(client: &mut Client, protocol: &mut Option<String>) -> Option<String> {
     let read = client.reader_mut();
     let mut probe = vec![0; sniff::LIMIT];
     loop {
         let prefix = read.buffer();
         let prefix_len = prefix.len().min(probe.len());
         probe[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+        *protocol = sniff::protocol(&probe[..prefix_len], false);
         match sniff::inspect(&probe[..prefix_len]) {
             sniff::Sniff::Domain(domain) => return Some(domain.into_owned()),
             sniff::Sniff::Unknown => return None,
@@ -255,6 +257,7 @@ async fn sniff_client(client: &mut Client) -> Option<String> {
         if length == 0 {
             return None;
         }
+        *protocol = sniff::protocol(&probe[..prefix_len + length], false);
         match sniff::inspect(&probe[..prefix_len + length]) {
             sniff::Sniff::Domain(domain) => return Some(domain.into_owned()),
             sniff::Sniff::Unknown => return None,

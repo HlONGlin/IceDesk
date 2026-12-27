@@ -30,10 +30,9 @@ impl CoreManager {
         options: NativeStartOptions,
     ) -> Result<RuntimeStatus> {
         if let Some(tun) = config.tun.as_mut() {
-            if tun.wintun_path.is_none() {
-                tun.wintun_path = self
-                    .asset_path("wintun.dll")
-                    .map(|path| path.to_string_lossy().into_owned());
+            if tun.enabled && tun.wintun_path.is_none() {
+                tun.wintun_path = Some(self.asset_path("wintun.dll")
+                    .ok_or(Error::WintunMissing)?.to_string_lossy().into_owned());
             }
         }
         let inbound = &config.inbound;
@@ -59,16 +58,27 @@ impl CoreManager {
             .as_ref()
             .is_some_and(|cfg| cfg.enabled && cfg.rules.iter().any(|r| r.enabled));
 
+        let mut options = options;
+        let has_bridge = options.bridge.is_some();
+        let bridge_version = options.bridge.as_ref().map(|b| b.version.clone());
+
         // Like the controller reload, once applied this transaction must update the manager state.
         let (reloaded, actual_tun) = if let Some(Backend::Native(active)) = state.active.as_mut() {
             let result = active.engine.reload(config.clone()).await;
             active.inbound_ports = native_ports(&active.engine);
-            result.map_err(native_error)?;
+            if let Err(err) = result {
+                if let Some(mut next_bridge) = options.bridge.take() {
+                    next_bridge.stop().await;
+                }
+                return Err(native_error(err));
+            }
             if let Some(geo) = geo {
                 active.engine.set_geo(geo);
             }
+            let bridge_changed = options.bridge.is_some() || active.bridge.is_some();
             let should_close_connections = !options.app_lock_reload
-                && crate::app::diff::native_proxy_or_routing_changed(&active.config, &config);
+                && (bridge_changed
+                    || crate::app::diff::native_proxy_or_routing_changed(&active.config, &config));
             if should_close_connections {
                 active.engine.telemetry().close_all();
             }
@@ -79,6 +89,10 @@ impl CoreManager {
             active.config = config;
             active.owners = owners;
             active.standalone = options.standalone;
+            active.hybrid_mode = options.hybrid_mode;
+            if let Some(mut stale_bridge) = std::mem::replace(&mut active.bridge, options.bridge.take()) {
+                stale_bridge.stop().await;
+            }
             (true, live_tun)
         } else {
             let previous_mihomo = state.mihomo().map(|active| {
@@ -105,6 +119,10 @@ impl CoreManager {
             let engine = match IceCoreEngine::start(config.clone()).await {
                 Ok(engine) => Arc::new(engine),
                 Err(error) => {
+                    if let Some(mut bridge) = options.bridge.take() {
+                        bridge.stop().await;
+                    }
+                    self.log("error", format!("IceCore start failed: {error}"));
                     let mapped = native_error(error);
                     if let Some((
                         executable,
@@ -173,24 +191,73 @@ impl CoreManager {
                 engine.set_geo(geo);
             }
             let live_tun = engine.is_tun_running();
-            self.install_native(state, engine, config, owners, options.standalone);
+            self.install_native(
+                state,
+                engine,
+                config,
+                owners,
+                options.standalone,
+                options.hybrid_mode,
+                options.bridge.take(),
+            );
             (false, live_tun)
         };
+        let engine_mode = snapshot.desktop_settings.core_engine_mode;
+        state.engine_mode = engine_mode;
         state.set_active_server(snapshot);
         self.set_native_traffic_context(state);
         state.status.running = !options.standalone;
         state.status.core_ready = true;
-        state.status.core_version = Some(format!("IceCore {} (Rust)", icecore::VERSION));
+        state.status.engine_mode = engine_mode;
+        state.status.active_engine = if options.standalone {
+            "IceCore".into()
+        } else if options.hybrid_mode {
+            "Hybrid".into()
+        } else {
+            "IceCore".into()
+        };
+        state.status.core_version = Some(format!("IceCore {}", icecore::VERSION));
+        state.status.bridge_version = bridge_version;
+        state.status.mihomo_core_ready = self.has_executable(snapshot.desktop_settings.core_path.as_deref());
+        state.status.bridge_active =
+            has_bridge || (options.standalone && engine_mode == CoreEngineMode::Mihomo);
+        state.status.bridge_role = if has_bridge {
+            Some(
+                if options.hybrid_mode {
+                    crate::engine::BridgeRole::HybridCompatPool.as_str()
+                } else {
+                    crate::engine::BridgeRole::MihomoOutboundBridge.as_str()
+                }
+                .into(),
+            )
+        } else if options.standalone && engine_mode == CoreEngineMode::Mihomo {
+            Some(crate::engine::BridgeRole::IceCoreAppLockCompanion.as_str().into())
+        } else {
+            None
+        };
+        state.status.bridge_reason = options.bridge_reason;
         state.status.tun_enabled = !options.standalone && actual_tun && !app_lock_only;
         state.status.app_lock_standalone = options.standalone;
         state.status.app_lock_active = has_locks;
-        state.status.app_lock_intercept_active = has_locks && actual_tun;
+        state.status.app_lock_intercept_active = has_locks && actual_tun && snapshot.desktop_settings.tun_auto_route;
         state.status.controller_port = None;
         state.status.last_error = None;
         self.log(
             "info",
             if options.standalone {
                 "IceCore App Routing engine is active (standalone Proxifier mode)"
+            } else if options.hybrid_mode {
+                if reloaded {
+                    "Hybrid engine (IceCore + Mihomo pool) configuration reloaded"
+                } else {
+                    "Hybrid engine (IceCore + Mihomo pool) is ready"
+                }
+            } else if has_bridge {
+                if reloaded {
+                    "IceCore + Mihomo outbound bridge reloaded"
+                } else {
+                    "IceCore + Mihomo outbound bridge is ready"
+                }
             } else if reloaded {
                 "IceCore configuration reloaded"
             } else {
@@ -208,6 +275,8 @@ impl CoreManager {
         config: CoreConfig,
         owners: Arc<config_builder::ProxyOwners>,
         standalone: bool,
+        hybrid_mode: bool,
+        bridge: Option<MihomoBridgeSidecar>,
     ) {
         let cancel = CancellationToken::new();
         let logs = engine.subscribe_logs();
@@ -220,11 +289,11 @@ impl CoreManager {
             self.stream_mode.subscribe(),
             self.events.clone(),
             tun_active.clone(),
-            self.native_active.clone(),
             config.outbound_interface_index,
             cancel.clone(),
         ));
         state.active = Some(Backend::Native(Box::new(NativeActive {
+            active_flag: self.native_active.clone(),
             inbound_ports: native_ports(&engine),
             engine,
             cancel,
@@ -232,8 +301,12 @@ impl CoreManager {
             owners,
             tun_active,
             standalone,
+            hybrid_mode,
+            bridge,
             pump: Some(pump),
         })));
+        // Publish before returning, independently of the telemetry task's first poll.
+        self.native_active.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn set_native_traffic_context(&self, state: &CoreState) {
@@ -384,10 +457,12 @@ impl CoreManager {
     ) -> Result<Option<icecore::AppLockUpdateResult>> {
         let mut state = self.state.lock().await;
         let global_tun = state.status.tun_enabled;
+        let has_next_locks = config_builder::has_active_app_locks(&snapshot.desktop_settings);
+        // For Mihomo mode (even when an IceCore guard companion is attached), return Ok(None)
+        // so both Mihomo's compiled process rules and the companion guard reload in sync.
         let Some(Backend::Native(active)) = state.active.as_mut() else {
             return Ok(None);
         };
-        let has_next_locks = config_builder::has_active_app_locks(&snapshot.desktop_settings);
         if active.standalone && !has_next_locks {
             return Ok(None);
         }
@@ -419,9 +494,10 @@ impl CoreManager {
         active.config.find_process =
             snapshot.desktop_settings.find_process_mode != crate::models::FindProcessMode::Off
                 || has_active;
+        active.engine.set_find_process(active.config.find_process);
         let live_tun = active.engine.is_tun_running();
         state.status.app_lock_active = has_active;
-        state.status.app_lock_intercept_active = has_active && live_tun;
+        state.status.app_lock_intercept_active = has_active && live_tun && snapshot.desktop_settings.tun_auto_route;
         self.log(
             "info",
             format!(
@@ -434,9 +510,13 @@ impl CoreManager {
 
     pub async fn native_app_lock_diagnostics(&self) -> Option<icecore::AppLockDiagnostics> {
         let state = self.state.lock().await;
+        if let Some(active) = state.native() {
+            return Some(active.engine.app_lock_diagnostics());
+        }
         state
-            .native()
-            .map(|active| active.engine.app_lock_diagnostics())
+            .mihomo()
+            .and_then(|active| active.companion.as_ref())
+            .map(AppLockCompanionHandle::diagnostics)
     }
 
     pub async fn native_routing_mode(&self) -> Option<RoutingMode> {
@@ -497,6 +577,7 @@ impl CoreManager {
                 }),
             );
         }
+        icecore::engine::fill_delay_history(&mut proxies);
         Some(json!({"proxies": proxies}))
     }
 

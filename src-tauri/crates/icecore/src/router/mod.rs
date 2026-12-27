@@ -38,6 +38,7 @@ pub struct Router {
     predicates: Vec<(usize, Predicate)>,
     geo: Option<Arc<GeoMatcher>>,
     has_process_rules: bool,
+    pub(crate) has_protocol_rules: bool,
     has_domain_rules: bool,
     first_ip_rule: Option<usize>,
     first_ip_can_match_on_missing: bool,
@@ -58,6 +59,7 @@ enum Predicate {
     ProcessName(String),
     ProcessPath(String),
     ProcessDir(String),
+    Protocol(String),
     Network(Network),
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
@@ -172,6 +174,7 @@ impl Predicate {
                 }
             }
             Match => ("MATCH", Self::Match),
+            Protocol => ("PROTOCOL", Self::Protocol(value.to_ascii_lowercase())),
             Network => {
                 let network = if value.eq_ignore_ascii_case("tcp") {
                     crate::types::Network::Tcp
@@ -235,6 +238,15 @@ impl Predicate {
         }
     }
 
+    fn uses_protocol(&self) -> bool {
+        match self {
+            Self::Protocol(_) => true,
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::uses_protocol),
+            Self::Not(item) => item.uses_protocol(),
+            Self::RuleSet(set) => set.uses_protocol,
+            _ => false,
+        }
+    }
     fn uses_domain(&self) -> bool {
         match self {
             Self::Domain(_)
@@ -319,6 +331,11 @@ impl Predicate {
                 .process_path
                 .is_some_and(|process| normalize_path(process) == *path),
             Self::Match => true,
+            Self::Protocol(p) => ctx
+                .meta
+                .protocol
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(p)),
             Self::Network(network) => ctx.meta.network == *network,
             Self::And(predicates) => predicates.iter().all(|predicate| predicate.matches(ctx)),
             Self::Or(predicates) => predicates.iter().any(|predicate| predicate.matches(ctx)),
@@ -347,6 +364,7 @@ struct CompiledRuleSet {
     id: usize,
     predicates: Vec<Predicate>,
     height: usize,
+    uses_protocol: bool,
     uses_domain: bool,
     uses_process: bool,
     uses_destination_ip: bool,
@@ -391,6 +409,7 @@ impl RuleSets<'_> {
         let set = Arc::new(CompiledRuleSet {
             id: self.compiled.len(),
             height: predicates.iter().map(Predicate::height).max().unwrap_or(0),
+            uses_protocol: predicates.iter().any(Predicate::uses_protocol),
             uses_domain: predicates.iter().any(Predicate::uses_domain),
             uses_process: predicates.iter().any(Predicate::uses_process),
             uses_destination_ip: predicates.iter().any(Predicate::uses_destination_ip),
@@ -536,7 +555,7 @@ impl Router {
         Self::compile(mode, default_proxy, rules, Some(geo), &BTreeMap::new())
     }
 
-    pub(crate) fn with_rule_sets(
+    pub fn with_rule_sets(
         mode: RoutingMode,
         default_proxy: String,
         rules: &[RuleConfig],
@@ -563,6 +582,7 @@ impl Router {
             predicates: Vec::new(),
             geo,
             has_process_rules: false,
+            has_protocol_rules: false,
             has_domain_rules: false,
             first_ip_rule: None,
             first_ip_can_match_on_missing: false,
@@ -586,6 +606,7 @@ impl Router {
                     CoreError::InvalidConfig(format!("rule {}: {error}", index + 1))
                 })?;
             router.has_process_rules |= predicate.uses_process();
+            router.has_protocol_rules |= predicate.uses_protocol();
             router.has_domain_rules |= predicate.uses_domain();
             if router.first_ip_rule.is_none() && predicate.uses_destination_ip() {
                 router.first_ip_rule = Some(index);

@@ -72,6 +72,9 @@ pub async fn save_desktop_settings(
             settings.floating_ball_auto_hide = current.floating_ball_auto_hide;
             settings.floating_ball_x = current.floating_ball_x;
             settings.floating_ball_y = current.floating_ball_y;
+            settings
+                .floating_ball_docked_edge
+                .clone_from(&current.floating_ball_docked_edge);
             snapshot.desktop_settings = settings;
             Ok(())
         })
@@ -189,15 +192,7 @@ pub fn register_hotkeys(app: &AppHandle, keys: &HashMap<HotkeyAction, String>) -
                                 .await
                                 .map(|_| ())
                         }
-                        HotkeyAction::ToggleTun => {
-                            async {
-                                let enabled = !state.database.desktop_settings()?.tun_enabled;
-                                super::core::set_tun(&app, &state, enabled)
-                                    .await
-                                    .map(|_| ())
-                            }
-                            .await
-                        }
+                        HotkeyAction::ToggleTun => state.toggle_tun(&app).await.map(|_| ()),
                         HotkeyAction::ReloadCore => state.reload(&app).await.map(|_| ()),
                         HotkeyAction::CycleRouting => {
                             async {

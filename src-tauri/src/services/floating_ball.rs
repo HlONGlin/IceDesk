@@ -1,5 +1,6 @@
+use std::sync::atomic::AtomicU64;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Mutex,
 };
 use std::time::{Duration, Instant};
@@ -35,10 +36,13 @@ const ORB_MARGIN: f64 = 16.0;
 const QUICK_NODES_LIMIT: usize = 500;
 const EDGE_MARGIN: f64 = 0.0;
 const DOCK_SNAP_THRESHOLD: f64 = 24.0;
-const PEEK_VISIBLE_WIDTH: f64 = 44.0;
+static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
+static DRAG_GEN: AtomicU64 = AtomicU64::new(0);
+static BLUR_GEN: AtomicU64 = AtomicU64::new(0);
 
 static BALL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IS_DRAGGING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(windows))]
 static SAVE_POS_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -46,6 +50,23 @@ static SAVE_POS_GEN: AtomicU64 = AtomicU64::new(0);
 pub enum DockedEdge {
     Left,
     Right,
+}
+
+impl DockedEdge {
+    fn as_str(self) -> &'static str {
+        match self {
+            DockedEdge::Left => "left",
+            DockedEdge::Right => "right",
+        }
+    }
+
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim) {
+            Some("left") => Some(DockedEdge::Left),
+            Some("right") => Some(DockedEdge::Right),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -80,6 +101,8 @@ pub struct PanelAnchor {
 
 #[derive(Default)]
 struct BallRuntime {
+    before_panel: Option<(i32, i32, PanelHorizontal)>,
+    last_status: Option<RuntimeStatus>,
     expanded: bool,
     peeking: bool,
     docked_edge: Option<DockedEdge>,
@@ -125,7 +148,14 @@ pub struct FloatingBallGroup {
 #[serde(rename_all = "camelCase")]
 pub struct FloatingBallState {
     pub running: bool,
-    pub engine_name: &'static str,
+    pub app_lock_standalone: bool,
+    pub app_lock_intercept_active: bool,
+    pub engine_name: String,
+    pub active_engine: String,
+    pub engine_mode: crate::models::CoreEngineMode,
+    pub bridge_active: bool,
+    pub bridge_role: Option<String>,
+    pub bridge_reason: Option<String>,
     pub active_server_id: Option<String>,
     pub active_server_name: Option<String>,
     pub active_protocol: Option<String>,
@@ -240,6 +270,28 @@ fn build_quick_nodes(store: &ServerStore) -> Vec<FloatingBallNode> {
     nodes
 }
 
+pub fn group_nodes(app: &AppHandle, group_id: Option<String>) -> Result<Vec<FloatingBallNode>> {
+    let state = app.try_state::<AppState>().ok_or(Error::CoreUnavailable)?;
+    let snapshot = state.database.base_snapshot()?;
+    let selected_group = group_id.filter(|id| !id.is_empty() && id != "ALL");
+    Ok(snapshot
+        .store
+        .servers
+        .iter()
+        .filter(|node| {
+            selected_group.as_deref().is_none_or(|group| group_of(node) == Some(group))
+        })
+        .take(QUICK_NODES_LIMIT)
+        .map(|node| FloatingBallNode {
+            id: node.id.clone(),
+            name: node.name.clone(),
+            protocol: format!("{:?}", node.protocol).to_uppercase(),
+            latency_ms: node.latency_ms,
+            group_id: group_of(node).map(str::to_owned),
+        })
+        .collect())
+}
+
 fn engine_label(app: &AppHandle, snapshot: &Snapshot) -> &'static str {
     let native_active = app
         .try_state::<AppState>()
@@ -253,23 +305,33 @@ pub fn build_state(
     snapshot: &Snapshot,
     status: &RuntimeStatus,
 ) -> FloatingBallState {
-    let (expanded, peeking, docked_edge, window_mode, panel_anchor, exit_ip_loading, cached_server_id, cached_ip) =
-        app.try_state::<FloatingBallStateHandle>()
-            .and_then(|h| {
-                h.runtime.lock().ok().map(|rt| {
-                    (
-                        rt.expanded,
-                        rt.peeking,
-                        rt.docked_edge,
-                        rt.window_mode,
-                        rt.panel_anchor,
-                        rt.exit_ip_loading,
-                        rt.last_exit_ip_server_id.clone(),
-                        rt.last_exit_ip_info.clone(),
-                    )
-                })
+    let (
+        expanded,
+        peeking,
+        docked_edge,
+        window_mode,
+        panel_anchor,
+        exit_ip_loading,
+        cached_server_id,
+        cached_ip,
+    ) = app
+        .try_state::<FloatingBallStateHandle>()
+        .and_then(|h| {
+            h.runtime.lock().ok().map(|mut rt| {
+                rt.last_status = Some(status.clone());
+                (
+                    rt.expanded,
+                    rt.peeking,
+                    rt.docked_edge,
+                    rt.window_mode,
+                    rt.panel_anchor,
+                    rt.exit_ip_loading,
+                    rt.last_exit_ip_server_id.clone(),
+                    rt.last_exit_ip_info.clone(),
+                )
             })
-            .unwrap_or((false, false, None, None, None, false, None, None));
+        })
+        .unwrap_or((false, false, None, None, None, false, None, None));
 
     let active_id = status
         .active_server_id
@@ -303,7 +365,8 @@ pub fn build_state(
     } else {
         docked_edge
     };
-    let effective_peeking = dragging || expanded || !auto_hide || effective_docked.is_none() || peeking;
+    let effective_peeking =
+        dragging || expanded || !auto_hide || effective_docked.is_none() || peeking;
     let effective_mode = if expanded {
         BallWindowMode::PanelOpen
     } else if !dragging && auto_hide && effective_docked.is_some() && !effective_peeking {
@@ -315,9 +378,22 @@ pub fn build_state(
         }
     };
 
+    let active_engine = if !status.active_engine.is_empty() {
+        status.active_engine.clone()
+    } else {
+        engine_label(app, snapshot).to_owned()
+    };
+
     FloatingBallState {
         running: status.running,
-        engine_name: engine_label(app, snapshot),
+        app_lock_standalone: status.app_lock_standalone,
+        app_lock_intercept_active: status.app_lock_intercept_active,
+        engine_name: active_engine.clone(),
+        active_engine,
+        engine_mode: snapshot.desktop_settings.core_engine_mode,
+        bridge_active: status.bridge_active,
+        bridge_role: status.bridge_role.clone(),
+        bridge_reason: status.bridge_reason.clone(),
         active_server_id: active_id.map(str::to_owned),
         active_server_name: status
             .active_server_name
@@ -348,18 +424,39 @@ pub fn build_state(
     }
 }
 
+fn status_or_cached(
+    live: Option<RuntimeStatus>,
+    cached: impl FnOnce() -> Option<RuntimeStatus>,
+) -> RuntimeStatus {
+    live.or_else(cached).unwrap_or_default()
+}
+
 pub fn current_state(app: &AppHandle) -> Result<FloatingBallState> {
     let state = app.state::<AppState>();
     let snapshot = state.database.base_snapshot()?;
-    let status = state
-        .core
-        .try_status(snapshot.desktop_settings.core_path.as_deref())
-        .unwrap_or_default();
+    let status = status_or_cached(
+        state
+            .core
+            .try_status(snapshot.desktop_settings.core_path.as_deref()),
+        || {
+            app.state::<FloatingBallStateHandle>()
+                .runtime
+                .lock()
+                .ok()?
+                .last_status
+                .clone()
+        },
+    );
     Ok(build_state(app, &snapshot, &status))
 }
 
 pub fn schedule_refresh(app: &AppHandle, snapshot: &Snapshot, status: &RuntimeStatus) {
     if !is_visible(app) {
+        if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
+            if let Ok(mut rt) = handle.runtime.lock() {
+                rt.last_status = Some(status.clone());
+            }
+        }
         return;
     }
     let payload = build_state(app, snapshot, status);
@@ -446,32 +543,6 @@ fn clamp_to_work_area(
     )
 }
 
-fn default_position(app: &AppHandle, width_px: u32, height_px: u32) -> (PhysicalPosition<i32>, Option<DockedEdge>) {
-    if let Ok(Some(monitor)) = app.primary_monitor() {
-        let area = monitor.work_area();
-        let scale = monitor.scale_factor();
-        let margin = (EDGE_MARGIN * scale).round() as i32;
-        let x = docked_x(
-            area.position.x,
-            area.size.width,
-            width_px,
-            DockedEdge::Right,
-            true,
-            margin,
-            (PEEK_VISIBLE_WIDTH * scale).round() as i32,
-        );
-        let y = clamp_y(
-            area.position.y,
-            area.size.height,
-            area.position.y + (area.size.height as f64 * 0.62).round() as i32
-                - (height_px as i32 / 2),
-            height_px,
-        );
-        return (PhysicalPosition::new(x, y), Some(DockedEdge::Right));
-    }
-    (PhysicalPosition::new(40, 200), None)
-}
-
 fn monitor_for_point(app: &AppHandle, x: i32, y: i32) -> Option<tauri::Monitor> {
     app.monitor_from_point(x as f64, y as f64)
         .ok()
@@ -479,31 +550,352 @@ fn monitor_for_point(app: &AppHandle, x: i32, y: i32) -> Option<tauri::Monitor> 
         .or_else(|| app.primary_monitor().ok().flatten())
 }
 
-fn move_window_instant(app: &AppHandle, window: WebviewWindow, target_x: i32, target_y: i32) {
-    if let Ok(start) = window.outer_position() {
-        if start.x == target_x && start.y == target_y {
-            return;
+#[cfg(windows)]
+mod frame {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    // tao rewrites both style words on visibility and other flag changes.
+    pub(super) fn normalize(index: i32, bits: u32) -> u32 {
+        match index {
+            GWL_STYLE => {
+                (bits
+                    & !(WS_CAPTION
+                        | WS_THICKFRAME
+                        | WS_SYSMENU
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX
+                        | WS_BORDER))
+                    | WS_POPUP
+                    | WS_CLIPSIBLINGS
+            }
+            GWL_EXSTYLE => {
+                (bits
+                    & !(WS_EX_WINDOWEDGE
+                        | WS_EX_CLIENTEDGE
+                        | WS_EX_DLGMODALFRAME
+                        | WS_EX_APPWINDOW))
+                    | WS_EX_TOOLWINDOW
+            }
+            _ => bits,
         }
     }
-    mark_programmatic_move(app, 280);
-    let _ = app.run_on_main_thread(move || {
-        let _ = window.set_position(PhysicalPosition::new(target_x, target_y));
-    });
+
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // STYLESTRUCT is owned by Windows and valid only during WM_STYLECHANGING.
+        unsafe {
+            match msg {
+                WM_STYLECHANGING if lp != 0 => {
+                    let style = &mut *(lp as *mut STYLESTRUCT);
+                    style.styleNew = normalize(wp as i32, style.styleNew);
+                }
+                WM_NCPAINT => return 0,
+                WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wp, -1),
+                WM_DISPLAYCHANGE => {
+                    reposition_to_work_area(hwnd);
+                }
+                WM_SETTINGCHANGE if wp as u32 == SPI_SETWORKAREA => {
+                    reposition_to_work_area(hwnd);
+                }
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(hwnd, Some(subclass), id);
+                }
+                _ => {}
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+    }
+
+    unsafe fn reposition_to_work_area(hwnd: HWND) {
+        if super::IS_DRAGGING.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let min_x = info.rcWork.left;
+        let max_x = (info.rcWork.right - width).max(min_x);
+        let min_y = info.rcWork.top;
+        let max_y = (info.rcWork.bottom - height).max(min_y);
+        let x = rect.left.clamp(min_x, max_x);
+        let y = rect.top.clamp(min_y, max_y);
+        if x != rect.left || y != rect.top {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    // Called only by the creator thread before the first ShowWindow.
+    pub(super) fn install(hwnd: HWND) -> std::io::Result<()> {
+        unsafe {
+            if SetWindowSubclass(hwnd, Some(subclass), 1, 0) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut changed = false;
+            for index in [GWL_STYLE, GWL_EXSTYLE] {
+                let old = GetWindowLongW(hwnd, index) as u32;
+                let new = normalize(index, old);
+                if old != new {
+                    SetWindowLongW(hwnd, index, new as i32);
+                    if GetWindowLongW(hwnd, index) as u32 != new {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    changed = true;
+                }
+            }
+            if changed
+                && SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
-fn create_window(app: &AppHandle, saved_pos: Option<(i32, i32)>, auto_hide: bool) -> tauri::Result<WebviewWindow> {
+fn apply_window_bounds(
+    window: &WebviewWindow,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> tauri::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+        };
+        let hwnd = window.hwnd()?.0 as _;
+        if unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.set_size(PhysicalSize::new(w, h))?;
+        window.set_position(PhysicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_restore_layout(
+    area_left: i32,
+    area_top: i32,
+    area_width: u32,
+    area_height: u32,
+    saved_pos: Option<(i32, i32)>,
+    saved_docked_edge: Option<DockedEdge>,
+    auto_hide: bool,
+    scale: f64,
+) -> DropLayout {
+    let cw = (COLLAPSED_WIDTH * scale).round() as u32;
+    let ch = (COLLAPSED_HEIGHT * scale).round() as u32;
+    let dw = (DOCKED_WIDTH * scale).round() as u32;
+    let dh = (DOCKED_HEIGHT * scale).round() as u32;
+    let margin = (EDGE_MARGIN * scale).round() as i32;
+    let area_right = area_left + area_width as i32;
+    let mid_x = area_left + (area_width as i32 / 2);
+
+    if auto_hide {
+        if let Some(edge) = saved_docked_edge {
+            let nx = docked_x(area_left, area_width, dw, edge, false, margin, dw as i32);
+            let default_y = area_top + (area_height as f64 * 0.62).round() as i32 - (dh as i32 / 2);
+            let ny = clamp_y(
+                area_top,
+                area_height,
+                saved_pos.map(|(_, y)| y).unwrap_or(default_y),
+                dh,
+            );
+            return DropLayout {
+                x: nx,
+                y: ny,
+                w: dw,
+                h: dh,
+                mode: BallWindowMode::EdgeDocked,
+                docked_edge: Some(edge),
+                anchor_h: if edge == DockedEdge::Left {
+                    PanelHorizontal::Left
+                } else {
+                    PanelHorizontal::Right
+                },
+            };
+        }
+    }
+
+    if let Some((sx, sy)) = saved_pos {
+        let min_x = area_left;
+        let max_x = (area_right - cw as i32).max(min_x);
+        let nx = sx.clamp(min_x, max_x);
+        let ny = clamp_y(area_top, area_height, sy, ch);
+        let anchor_h = match saved_docked_edge {
+            Some(DockedEdge::Left) => PanelHorizontal::Left,
+            Some(DockedEdge::Right) => PanelHorizontal::Right,
+            None => {
+                if nx + (cw as i32 / 2) >= mid_x {
+                    PanelHorizontal::Right
+                } else {
+                    PanelHorizontal::Left
+                }
+            }
+        };
+        return DropLayout {
+            x: nx,
+            y: ny,
+            w: cw,
+            h: ch,
+            mode: BallWindowMode::IdleBall,
+            docked_edge: None,
+            anchor_h,
+        };
+    }
+
+    let pad = (16.0 * scale).round() as i32;
+    let nx = (area_right - cw as i32 - pad).max(area_left);
+    let ny = clamp_y(
+        area_top,
+        area_height,
+        area_top + (area_height as f64 * 0.62).round() as i32 - (ch as i32 / 2),
+        ch,
+    );
+    DropLayout {
+        x: nx,
+        y: ny,
+        w: cw,
+        h: ch,
+        mode: BallWindowMode::IdleBall,
+        docked_edge: None,
+        anchor_h: PanelHorizontal::Right,
+    }
+}
+
+fn read_saved_layout_prefs(app: &AppHandle) -> (Option<(i32, i32)>, Option<DockedEdge>, bool) {
+    app.try_state::<AppState>()
+        .and_then(|s| s.database.desktop_settings().ok())
+        .map(|d| {
+            let pos = match (d.floating_ball_x, d.floating_ball_y) {
+                (Some(x), Some(y)) if x > -30_000 && y > -30_000 => Some((x, y)),
+                _ => None,
+            };
+            let edge = DockedEdge::parse(d.floating_ball_docked_edge.as_deref());
+            (pos, edge, d.floating_ball_auto_hide)
+        })
+        .unwrap_or((None, None, true))
+}
+
+fn resolve_restore_layout(
+    app: &AppHandle,
+    saved_pos: Option<(i32, i32)>,
+    saved_docked_edge: Option<DockedEdge>,
+    auto_hide: bool,
+    fallback_scale: f64,
+) -> DropLayout {
+    let monitor = match saved_pos {
+        Some((x, y)) => monitor_for_point(app, x, y),
+        None => app.primary_monitor().ok().flatten(),
+    };
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        return compute_restore_layout(
+            area.position.x,
+            area.position.y,
+            area.size.width,
+            area.size.height,
+            saved_pos,
+            saved_docked_edge,
+            auto_hide,
+            scale,
+        );
+    }
+    let cw = (COLLAPSED_WIDTH * fallback_scale).round() as u32;
+    let ch = (COLLAPSED_HEIGHT * fallback_scale).round() as u32;
+    let (x, y) = saved_pos.unwrap_or((40, 200));
+    DropLayout {
+        x,
+        y,
+        w: cw,
+        h: ch,
+        mode: BallWindowMode::IdleBall,
+        docked_edge: None,
+        anchor_h: PanelHorizontal::Right,
+    }
+}
+
+fn create_window(
+    app: &AppHandle,
+    saved_pos: Option<(i32, i32)>,
+    saved_docked_edge: Option<DockedEdge>,
+    auto_hide: bool,
+) -> tauri::Result<(WebviewWindow, DropLayout)> {
     if let Some(window) = app.get_webview_window(LABEL) {
-        return Ok(window);
+        let layout = resolve_restore_layout(
+            app,
+            saved_pos,
+            saved_docked_edge,
+            auto_hide,
+            window.scale_factor().unwrap_or(1.0),
+        );
+        return Ok((window, layout));
     }
     let builder =
         WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#floating".into()))
-            .title("IceDesk Float")
+            .title("")
             .inner_size(COLLAPSED_WIDTH, COLLAPSED_HEIGHT)
             .transparent(true)
             .background_color(tauri::window::Color(0, 0, 0, 0))
             .decorations(false)
             .shadow(false)
             .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .closable(false)
             .skip_taskbar(true)
             .always_on_top(true)
             .focused(false)
@@ -512,133 +904,66 @@ fn create_window(app: &AppHandle, saved_pos: Option<(i32, i32)>, auto_hide: bool
     #[cfg(windows)]
     let builder = builder.additional_browser_args(crate::platform::WEBVIEW_BROWSER_ARGS);
     let window = builder.build()?;
+    #[cfg(windows)]
+    if let Err(err) = frame::install(window.hwnd()?.0 as _) {
+        let _ = window.destroy();
+        return Err(err.into());
+    }
     crate::platform::apply_webview_memory_target(&window);
 
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let w = (COLLAPSED_WIDTH * scale).round() as u32;
-    let h = (COLLAPSED_HEIGHT * scale).round() as u32;
-    let margin = (EDGE_MARGIN * scale).round() as i32;
-    let threshold = (DOCK_SNAP_THRESHOLD * scale).round() as i32;
-    let peek_visible = (PEEK_VISIBLE_WIDTH * scale).round() as i32;
+    let layout = resolve_restore_layout(
+        app,
+        saved_pos,
+        saved_docked_edge,
+        auto_hide,
+        window.scale_factor().unwrap_or(1.0),
+    );
 
-    let (mut pos, edge) = if let Some((x, y)) = saved_pos {
-        if let Some(monitor) = monitor_for_point(app, x, y) {
-            let area = monitor.work_area();
-            let clamped = clamp_to_work_area(area, x, y, w, h);
-            let edge = detect_docked_edge(area.position.x, area.size.width, clamped.x, w, threshold);
-            if let Some(edge) = edge {
-                let target_x = docked_x(
-                    area.position.x,
-                    area.size.width,
-                    w,
-                    edge,
-                    !auto_hide,
-                    margin,
-                    peek_visible,
-                );
-                (PhysicalPosition::new(target_x, clamped.y), Some(edge))
-            } else {
-                (clamped, None)
-            }
-        } else {
-            (PhysicalPosition::new(x, y), None)
-        }
-    } else {
-        let (p, edge) = default_position(app, w, h);
-        if let (Some(edge), Some(monitor)) = (edge, app.primary_monitor().ok().flatten()) {
-            let area = monitor.work_area();
-            let target_x = docked_x(
-                area.position.x,
-                area.size.width,
-                w,
-                edge,
-                !auto_hide,
-                margin,
-                peek_visible,
-            );
-            (PhysicalPosition::new(target_x, p.y), Some(edge))
-        } else {
-            (p, edge)
-        }
-    };
+    Ok((window, layout))
+}
 
-    if pos.x < -30_000 || pos.y < -30_000 {
-        let (fallback, fallback_edge) = default_position(app, w, h);
-        pos = fallback;
-        if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-            if let Ok(mut rt) = handle.runtime.lock() {
-                rt.docked_edge = fallback_edge;
-                rt.peeking = !auto_hide || fallback_edge.is_none();
-                rt.window_mode = Some(if auto_hide && fallback_edge.is_some() {
-                    BallWindowMode::EdgeDocked
-                } else {
-                    BallWindowMode::IdleBall
-                });
-                rt.panel_anchor = Some(PanelAnchor {
-                    horizontal: if fallback_edge == Some(DockedEdge::Left) {
-                        PanelHorizontal::Left
-                    } else {
-                        PanelHorizontal::Right
-                    },
-                    vertical: PanelVertical::Down,
-                });
-            }
-        }
-    } else if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-        let horizontal = if edge == Some(DockedEdge::Left) {
-            PanelHorizontal::Left
-        } else {
-            PanelHorizontal::Right
-        };
+fn show_and_pin_window(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    layout: DropLayout,
+) -> tauri::Result<()> {
+    crate::platform::set_webview_background(window, false);
+    mark_programmatic_move(app, 1200);
+    apply_window_bounds(window, layout.x, layout.y, layout.w, layout.h)?;
+    window.show()?;
+    window.set_always_on_top(true)?;
+    // ShowWindow may shift a hidden window by the left/top taskbar inset.
+    apply_window_bounds(window, layout.x, layout.y, layout.w, layout.h)?;
+    if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
         if let Ok(mut rt) = handle.runtime.lock() {
-            rt.docked_edge = edge;
-            rt.peeking = !auto_hide || edge.is_none();
-            rt.window_mode = Some(if auto_hide && edge.is_some() {
-                BallWindowMode::EdgeDocked
-            } else {
-                BallWindowMode::IdleBall
-            });
+            rt.expanded = false;
+            rt.before_panel = None;
+            rt.docked_edge = layout.docked_edge;
+            rt.peeking = layout.mode != BallWindowMode::EdgeDocked;
+            rt.window_mode = Some(layout.mode);
             rt.panel_anchor = Some(PanelAnchor {
-                horizontal,
+                horizontal: layout.anchor_h,
                 vertical: PanelVertical::Down,
             });
+            rt.last_position = Some((layout.x, layout.y));
         }
     }
 
-    let initial_docked = auto_hide && edge.is_some();
-    if initial_docked {
-        let dw = (DOCKED_WIDTH * scale).round() as u32;
-        let dh = (DOCKED_HEIGHT * scale).round() as u32;
-        let _ = window.set_size(PhysicalSize::new(dw, dh));
-        if let (Some(e), Some(monitor)) = (edge, monitor_for_point(app, pos.x, pos.y)) {
-            let area = monitor.work_area();
-            pos.x = docked_x(area.position.x, area.size.width, dw, e, false, margin, peek_visible);
-        }
-    }
-    mark_programmatic_move(app, 400);
-    let _ = window.set_position(pos);
-    Ok(window)
+    Ok(())
 }
 
 /// Creates and displays the floating ball window directly on the caller's thread.
 /// Must be called from the main UI thread (e.g. inside Tauri's `setup` hook) to
 /// avoid deadlocking against `run_on_main_thread`.
 pub fn show_on_main_thread(app: &AppHandle) -> Result<()> {
-    let (saved_pos, auto_hide) = app
-        .try_state::<AppState>()
-        .and_then(|s| s.database.desktop_settings().ok())
-        .map(|d| {
-            let pos = match (d.floating_ball_x, d.floating_ball_y) {
-                (Some(x), Some(y)) => Some((x, y)),
-                _ => None,
-            };
-            (pos, d.floating_ball_auto_hide)
-        })
-        .unwrap_or((None, true));
-    let window = create_window(app, saved_pos, auto_hide).map_err(|_| Error::Platform)?;
-    crate::platform::set_webview_background(&window, false);
-    window.show().map_err(|_| Error::Platform)?;
-    let _ = window.set_always_on_top(true);
+    let generation = WINDOW_GEN.load(Ordering::Acquire);
+    let (saved_pos, saved_docked_edge, auto_hide) = read_saved_layout_prefs(app);
+    let (window, layout) =
+        create_window(app, saved_pos, saved_docked_edge, auto_hide).map_err(|_| Error::Platform)?;
+    show_and_pin_window(app, &window, layout).map_err(|_| Error::Platform)?;
+    if generation != WINDOW_GEN.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
     BALL_VISIBLE.store(true, Ordering::Release);
     if let Some(state) = app.try_state::<AppState>() {
         state.core.set_floating_ball_visible(true);
@@ -647,44 +972,42 @@ pub fn show_on_main_thread(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-pub fn show(app: &AppHandle) -> Result<()> {
-    let (saved_pos, auto_hide) = app
-        .try_state::<AppState>()
-        .and_then(|s| s.database.desktop_settings().ok())
-        .map(|d| {
-            let pos = match (d.floating_ball_x, d.floating_ball_y) {
-                (Some(x), Some(y)) => Some((x, y)),
-                _ => None,
-            };
-            (pos, d.floating_ball_auto_hide)
-        })
-        .unwrap_or((None, true));
-    let app_clone = app.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
+fn queue_show(app: &AppHandle) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if is_visible(app) {
+        let _ = tx.send(Ok(()));
+        return Ok(rx);
+    }
+    let generation = WINDOW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let ui = app.clone();
     app.run_on_main_thread(move || {
-        let res = (|| -> tauri::Result<()> {
-            let window = create_window(&app_clone, saved_pos, auto_hide)?;
-            crate::platform::set_webview_background(&window, false);
-            window.show()?;
-            let _ = window.set_always_on_top(true);
-            BALL_VISIBLE.store(true, Ordering::Release);
-            if let Some(state) = app_clone.try_state::<AppState>() {
-                state.core.set_floating_ball_visible(true);
+        if generation != WINDOW_GEN.load(Ordering::Acquire) {
+            let _ = tx.send(Err(Error::Cancelled));
+            return;
+        }
+        let result = show_on_main_thread(&ui);
+        if result.is_err() && generation == WINDOW_GEN.load(Ordering::Acquire) {
+            if let Some(state) = ui.try_state::<AppState>() {
+                state
+                    .core
+                    .log("warning", "Floating ball window could not be shown".into());
             }
-            Ok(())
-        })();
-        let _ = tx.send(res);
+            hide(&ui);
+        }
+        let _ = tx.send(result);
     })
     .map_err(|_| Error::Platform)?;
-    let _ = rx
-        .recv()
-        .map_err(|_| Error::Platform)?
-        .map_err(|_| Error::Platform)?;
-    emit_current(app);
-    Ok(())
+    Ok(rx)
+}
+
+pub async fn show(app: &AppHandle) -> Result<()> {
+    queue_show(app)?.await.map_err(|_| Error::Platform)?
 }
 
 pub fn hide(app: &AppHandle) {
+    let generation = WINDOW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    DRAG_GEN.fetch_add(1, Ordering::AcqRel);
+    IS_DRAGGING.store(false, Ordering::Release);
     BALL_VISIBLE.store(false, Ordering::Release);
     if let Some(state) = app.try_state::<AppState>() {
         state.core.set_floating_ball_visible(false);
@@ -697,6 +1020,9 @@ pub fn hide(app: &AppHandle) {
     }
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if WINDOW_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
         if let Some(window) = app_clone.get_webview_window(LABEL) {
             let _ = window.hide();
             crate::platform::set_webview_background(&window, true);
@@ -707,166 +1033,83 @@ pub fn hide(app: &AppHandle) {
 
 pub fn sync_from_settings(app: &AppHandle, enabled: bool) {
     if enabled {
-        let _ = show(app);
-    } else if BALL_VISIBLE.load(Ordering::Acquire) || app.get_webview_window(LABEL).is_some() {
+        let _ = queue_show(app);
+    } else {
         hide(app);
     }
 }
 
-pub fn set_expanded(app: &AppHandle, expanded: bool) -> Result<FloatingBallState> {
-    let auto_hide = app
-        .try_state::<AppState>()
-        .and_then(|s| s.database.desktop_settings().ok())
-        .map(|d| d.floating_ball_auto_hide)
-        .unwrap_or(true);
-    let docked_edge = if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-        if let Ok(mut rt) = handle.runtime.lock() {
-            rt.expanded = expanded;
-            if expanded {
-                rt.peeking = true;
-            } else {
-                rt.peeking = !auto_hide || rt.docked_edge.is_none();
+pub fn focus_changed(app: &AppHandle, focused: bool) {
+    let blur = BLUR_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if focused {
+        return;
+    }
+    let generation = WINDOW_GEN.load(Ordering::Acquire);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if blur != BLUR_GEN.load(Ordering::Acquire)
+                || generation != WINDOW_GEN.load(Ordering::Acquire)
+                || IS_DRAGGING.load(Ordering::Acquire)
+                || !is_visible(&ui)
+            {
+                return;
             }
-            rt.docked_edge
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let app_clone = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(window) = app_clone.get_webview_window(LABEL) {
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let (tw, th) = if expanded {
-                (
-                    (EXPANDED_WIDTH * scale).round() as u32,
-                    (EXPANDED_HEIGHT * scale).round() as u32,
-                )
-            } else {
-                (
-                    (COLLAPSED_WIDTH * scale).round() as u32,
-                    (COLLAPSED_HEIGHT * scale).round() as u32,
-                )
+            let Some(win) = ui.get_webview_window(LABEL) else {
+                return;
             };
-            let current_pos = window.outer_position().ok();
-            let current_size = window.outer_size().ok();
-            let margin = (EDGE_MARGIN * scale).round() as i32;
-            let peek_visible = (PEEK_VISIBLE_WIDTH * scale).round() as i32;
-
-            let next_pos = if let (Some(pos), Some(sz)) = (current_pos, current_size) {
-                let anchor_mid_y = pos.y + (sz.height as i32 / 2);
-                let mut ny = anchor_mid_y - (th as i32 / 2);
-                let mut nx = if docked_edge == Some(DockedEdge::Left) {
-                    pos.x
-                } else {
-                    pos.x + sz.width as i32 - tw as i32
-                };
-                if let Some(monitor) = monitor_for_point(
-                    &app_clone,
-                    pos.x + (sz.width as i32 / 2),
-                    pos.y + (sz.height as i32 / 2),
-                ) {
-                    let area = monitor.work_area();
-                    ny = clamp_y(area.position.y, area.size.height, ny, th);
-                    if let Some(edge) = docked_edge {
-                        let peeking = expanded || !auto_hide;
-                        nx = docked_x(
-                            area.position.x,
-                            area.size.width,
-                            tw,
-                            edge,
-                            peeking,
-                            margin,
-                            peek_visible,
-                        );
-                    } else {
-                        let clamped = clamp_to_work_area(area, nx, ny, tw, th);
-                        nx = clamped.x;
-                        ny = clamped.y;
-                    }
-                }
-                Some(PhysicalPosition::new(nx, ny))
-            } else {
-                None
-            };
-            mark_programmatic_move(&app_clone, 380);
-            let _ = window.set_size(PhysicalSize::new(tw, th));
-            if let Some(pos) = next_pos {
-                let _ = window.set_position(pos);
+            if !matches!(win.is_focused(), Ok(false)) {
+                return;
             }
-            if expanded {
-                let _ = window.set_focus();
+            let open = ui
+                .state::<FloatingBallStateHandle>()
+                .runtime
+                .lock()
+                .is_ok_and(|rt| rt.window_mode == Some(BallWindowMode::PanelOpen));
+            if open {
+                let _ = set_expanded(&ui, false);
             }
-        }
+        });
     });
-    let payload = current_state(app)?;
-    let _ = app.emit_to(LABEL, "floating://state", &payload);
-    Ok(payload)
+}
+
+pub fn set_expanded(app: &AppHandle, expanded: bool) -> Result<FloatingBallState> {
+    let mode = if expanded {
+        BallWindowMode::PanelOpen
+    } else if app
+        .state::<FloatingBallStateHandle>()
+        .runtime
+        .lock()
+        .map_err(|_| Error::Busy)?
+        .docked_edge
+        .is_some()
+    {
+        BallWindowMode::EdgeDocked
+    } else {
+        BallWindowMode::IdleBall
+    };
+    set_window_mode(app, mode)
 }
 
 pub fn set_peek(app: &AppHandle, peeking: bool) -> Result<FloatingBallState> {
-    let auto_hide = app
-        .try_state::<AppState>()
-        .and_then(|s| s.database.desktop_settings().ok())
-        .map(|d| d.floating_ball_auto_hide)
-        .unwrap_or(true);
-    let (expanded, docked_edge) = app
-        .try_state::<FloatingBallStateHandle>()
-        .and_then(|h| h.runtime.lock().ok().map(|rt| (rt.expanded, rt.docked_edge)))
-        .unwrap_or((false, None));
-    if expanded || !auto_hide || docked_edge.is_none() {
+    let eligible = app
+        .state::<FloatingBallStateHandle>()
+        .runtime
+        .lock()
+        .is_ok_and(|rt| !rt.expanded && rt.docked_edge.is_some());
+    if !eligible {
         return current_state(app);
     }
-    let edge = docked_edge.unwrap();
-    let changed = app
-        .try_state::<FloatingBallStateHandle>()
-        .and_then(|h| {
-            h.runtime.lock().ok().map(|mut rt| {
-                if rt.peeking == peeking {
-                    false
-                } else {
-                    rt.peeking = peeking;
-                    true
-                }
-            })
-        })
-        .unwrap_or(false);
-    if !changed {
-        return current_state(app);
-    }
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let w = (COLLAPSED_WIDTH * scale).round() as u32;
-        let h = (COLLAPSED_HEIGHT * scale).round() as u32;
-        let margin = (EDGE_MARGIN * scale).round() as i32;
-        let peek_visible = (PEEK_VISIBLE_WIDTH * scale).round() as i32;
-        if let Ok(pos) = window.outer_position() {
-            let probe_x = if edge == DockedEdge::Left {
-                pos.x + w as i32
-            } else {
-                pos.x
-            };
-            if let Some(monitor) = monitor_for_point(app, probe_x, pos.y) {
-                let area = monitor.work_area();
-                let target_x = docked_x(
-                    area.position.x,
-                    area.size.width,
-                    w,
-                    edge,
-                    peeking,
-                    margin,
-                    peek_visible,
-                );
-                let target_y = clamp_y(area.position.y, area.size.height, pos.y, h);
-                move_window_instant(app, window, target_x, target_y);
-            }
-        }
-    }
-    let payload = current_state(app)?;
-    let _ = app.emit_to(LABEL, "floating://state", &payload);
-    Ok(payload)
+    set_window_mode(
+        app,
+        if peeking {
+            BallWindowMode::IdleBall
+        } else {
+            BallWindowMode::EdgeDocked
+        },
+    )
 }
 
 pub fn set_opacity(app: &AppHandle, opacity: f64) -> Result<FloatingBallState> {
@@ -885,47 +1128,32 @@ pub fn set_auto_hide(app: &AppHandle, enabled: bool) -> Result<FloatingBallState
     let state = app.state::<AppState>();
     state.database.mutate(|snapshot| {
         snapshot.desktop_settings.floating_ball_auto_hide = enabled;
+        if !enabled {
+            snapshot.desktop_settings.floating_ball_docked_edge = None;
+        }
         Ok(())
     })?;
-    let (expanded, docked_edge) = app
-        .try_state::<FloatingBallStateHandle>()
-        .and_then(|h| {
-            h.runtime.lock().ok().map(|mut rt| {
-                let next_peek = rt.expanded || !enabled || rt.docked_edge.is_none();
-                rt.peeking = next_peek;
-                (rt.expanded, rt.docked_edge)
-            })
-        })
-        .unwrap_or((false, None));
-    if !expanded {
-        if let (Some(edge), Some(window)) = (docked_edge, app.get_webview_window(LABEL)) {
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let w = (COLLAPSED_WIDTH * scale).round() as u32;
-            let h = (COLLAPSED_HEIGHT * scale).round() as u32;
-            let margin = (EDGE_MARGIN * scale).round() as i32;
-            let peek_visible = (PEEK_VISIBLE_WIDTH * scale).round() as i32;
-            if let Ok(pos) = window.outer_position() {
-                let probe_x = if edge == DockedEdge::Left {
-                    pos.x + w as i32
-                } else {
-                    pos.x
-                };
-                if let Some(monitor) = monitor_for_point(app, probe_x, pos.y) {
-                    let area = monitor.work_area();
-                    let target_x = docked_x(
-                        area.position.x,
-                        area.size.width,
-                        w,
-                        edge,
-                        !enabled,
-                        margin,
-                        peek_visible,
-                    );
-                    let target_y = clamp_y(area.position.y, area.size.height, pos.y, h);
-                    move_window_instant(app, window, target_x, target_y);
-                }
-            }
-        }
+    let (expanded, edge) = {
+        let handle = app.state::<FloatingBallStateHandle>();
+        let rt = handle.runtime.lock().map_err(|_| Error::Busy)?;
+        (rt.expanded, rt.docked_edge)
+    };
+    if edge.is_some() && !expanded {
+        return set_window_mode(
+            app,
+            if enabled {
+                BallWindowMode::EdgeDocked
+            } else {
+                BallWindowMode::IdleBall
+            },
+        );
+    }
+    if !enabled {
+        app.state::<FloatingBallStateHandle>()
+            .runtime
+            .lock()
+            .map_err(|_| Error::Busy)?
+            .docked_edge = None;
     }
     let payload = current_state(app)?;
     let _ = app.emit_to(LABEL, "floating://state", &payload);
@@ -933,18 +1161,29 @@ pub fn set_auto_hide(app: &AppHandle, enabled: bool) -> Result<FloatingBallState
 }
 
 pub fn schedule_save_position(app: &AppHandle) {
-    if IS_DRAGGING.load(Ordering::Acquire) || should_ignore_move(app) {
-        return;
+    // On Windows, `begin_drag` owns 100% of user drags and persists the exact
+    // dropped position/docked edge directly in `apply_drop_layout_at`.
+    // Ignoring OS-generated WM_MOVE noise prevents startup `ShowWindow`, taskbar
+    // resizing, or display wake events from corrupting the saved position.
+    #[cfg(windows)]
+    {
+        let _ = app;
     }
-    let gen = SAVE_POS_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(160)).await;
-        if IS_DRAGGING.load(Ordering::Acquire) || SAVE_POS_GEN.load(Ordering::Acquire) != gen {
+    #[cfg(not(windows))]
+    {
+        if IS_DRAGGING.load(Ordering::Acquire) || should_ignore_move(app) {
             return;
         }
-        let _ = save_current_position(&handle);
-    });
+        let gen = SAVE_POS_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if IS_DRAGGING.load(Ordering::Acquire) || SAVE_POS_GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
+            let _ = save_current_position(&handle);
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1118,9 +1357,11 @@ fn apply_drop_layout_at(
         _ => pos.x + orb_margin,
     };
 
-    let (probe_x, probe_y) = cursor_hint.unwrap_or((orb_x + (orb_w as i32 / 2), pos.y + (h as i32 / 2)));
+    let (probe_x, probe_y) =
+        cursor_hint.unwrap_or((orb_x + (orb_w as i32 / 2), pos.y + (h as i32 / 2)));
     let layout = if let Some(monitor) = monitor_for_point(app, probe_x, probe_y) {
         let area = monitor.work_area();
+        let target_scale = monitor.scale_factor();
         compute_drop_layout(
             area.position.x,
             area.position.y,
@@ -1128,12 +1369,20 @@ fn apply_drop_layout_at(
             area.size.height,
             pos.x,
             pos.y,
-            w,
-            h,
+            if cursor_hint.is_some() {
+                (COLLAPSED_WIDTH * target_scale).round() as u32
+            } else {
+                w
+            },
+            if cursor_hint.is_some() {
+                (COLLAPSED_HEIGHT * target_scale).round() as u32
+            } else {
+                h
+            },
             prev_anchor.horizontal,
             prev_mode,
             auto_hide,
-            scale,
+            target_scale,
         )
     } else {
         DropLayout {
@@ -1149,18 +1398,10 @@ fn apply_drop_layout_at(
 
     let need_resize = actual_sz.is_none_or(|sz| sz.width != layout.w || sz.height != layout.h);
     let need_move = layout.x != pos.x || layout.y != pos.y;
-    if need_resize || need_move {
-        let win = window.clone();
-        let app_clone = app.clone();
-        mark_programmatic_move(app, 350);
-        let _ = app_clone.run_on_main_thread(move || {
-            if need_resize {
-                let _ = win.set_size(PhysicalSize::new(layout.w, layout.h));
-            }
-            if need_move || need_resize {
-                let _ = win.set_position(PhysicalPosition::new(layout.x, layout.y));
-            }
-        });
+    if need_resize || need_move || cursor_hint.is_some() {
+        mark_programmatic_move(app, 450);
+        apply_window_bounds(window, layout.x, layout.y, layout.w, layout.h)
+            .map_err(|_| Error::Platform)?;
     }
 
     let (state_changed, pos_changed) = app
@@ -1185,22 +1426,24 @@ fn apply_drop_layout_at(
         })
         .unwrap_or((true, true));
 
-    if pos_changed {
+    if pos_changed || state_changed || cursor_hint.is_some() {
         let state = app.state::<AppState>();
+        let docked_str = layout.docked_edge.map(|e| e.as_str().to_owned());
         let _ = state.database.mutate(|snapshot| {
             snapshot.desktop_settings.floating_ball_x = Some(layout.x);
             snapshot.desktop_settings.floating_ball_y = Some(layout.y);
+            snapshot.desktop_settings.floating_ball_docked_edge = docked_str;
             Ok(())
         })?;
-    }
-    if state_changed || pos_changed {
-        emit_current(app);
+        if cursor_hint.is_none() {
+            emit_current(app);
+        }
     }
     Ok(())
 }
 
 pub fn save_current_position(app: &AppHandle) -> Result<()> {
-    if IS_DRAGGING.load(Ordering::Acquire) {
+    if IS_DRAGGING.load(Ordering::Acquire) || should_ignore_move(app) {
         return Ok(());
     }
     let Some(window) = app.get_webview_window(LABEL) else {
@@ -1252,8 +1495,8 @@ fn compute_drag_start(
     };
     let orb_offset_y = ch as i32 / 2;
 
-    let size_matches = (rect_w as i32 - cw as i32).abs() <= 2
-        && (rect_h as i32 - ch as i32).abs() <= 2;
+    let size_matches =
+        (rect_w as i32 - cw as i32).abs() <= 2 && (rect_h as i32 - ch as i32).abs() <= 2;
     let can_preserve_rect = !matches!(
         prev_mode,
         BallWindowMode::EdgeDocked | BallWindowMode::PanelOpen
@@ -1291,11 +1534,11 @@ pub fn begin_drag(app: &AppHandle) -> Result<()> {
     {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, GetWindowRect, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-            SWP_NOSIZE, SWP_NOZORDER,
-        };
-
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        let generation = WINDOW_GEN.load(Ordering::Acquire);
+        if !is_visible(app) {
+            return Ok(());
+        }
         let Some(window) = app.get_webview_window(LABEL) else {
             return Ok(());
         };
@@ -1305,6 +1548,7 @@ pub fn begin_drag(app: &AppHandle) -> Result<()> {
         {
             return Ok(());
         }
+        let drag = DRAG_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let Ok(hwnd_raw) = window.hwnd() else {
             IS_DRAGGING.store(false, Ordering::Release);
             return Ok(());
@@ -1392,6 +1636,7 @@ pub fn begin_drag(app: &AppHandle) -> Result<()> {
         // Immediately enter floating drag state (never stay in EdgeDocked or PanelOpen while dragging!).
         if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
             if let Ok(mut rt) = handle.runtime.lock() {
+                rt.before_panel = None;
                 rt.docked_edge = None;
                 rt.peeking = true;
                 rt.expanded = false;
@@ -1403,72 +1648,69 @@ pub fn begin_drag(app: &AppHandle) -> Result<()> {
             }
         }
 
-        if start.needs_reposition {
-            let win_x = start.win_x;
-            let win_y = start.win_y;
-            let (tx, rx) = std::sync::mpsc::channel();
-            mark_programmatic_move(app, 450);
-            let _ = app.run_on_main_thread(move || {
-                unsafe {
-                    SetWindowPos(
-                        hwnd_val as windows_sys::Win32::Foundation::HWND,
-                        std::ptr::null_mut(),
-                        win_x,
-                        win_y,
-                        cw as i32,
-                        ch as i32,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                let _ = tx.send(());
-            });
-            let _ = rx.recv_timeout(Duration::from_millis(80));
-        }
-
-        let offset_x = start.offset_x;
-        let offset_y = start.offset_y;
-        let win_x = start.win_x;
-        let win_y = start.win_y;
         emit_current(app);
-
-        let app_clone = app.clone();
+        let app = app.clone();
+        let current = move || {
+            WINDOW_GEN.load(Ordering::Acquire) == generation
+                && DRAG_GEN.load(Ordering::Acquire) == drag
+        };
+        // Coalesce movement while the UI thread is busy. Only it touches the HWND.
         std::thread::spawn(move || {
-            let mut last = (win_x, win_y);
-            let mut last_cur = (cur_start.x, cur_start.y);
-            let hwnd = hwnd_val as windows_sys::Win32::Foundation::HWND;
-            loop {
-                let down = (unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000) != 0;
-                if !down {
-                    break;
+            let mut last = if start.needs_reposition {
+                None
+            } else {
+                Some((start.win_x + start.offset_x, start.win_y + start.offset_y))
+            };
+            let mut cursor = cur_start;
+            let pending = std::sync::Arc::new(AtomicBool::new(false));
+            while current() {
+                let released = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0;
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    cursor = pt;
                 }
-                let mut cur = POINT { x: 0, y: 0 };
-                if unsafe { GetCursorPos(&mut cur) } != 0 {
-                    last_cur = (cur.x, cur.y);
-                    let nx = cur.x - offset_x;
-                    let ny = cur.y - offset_y;
-                    if (nx, ny) != last {
-                        last = (nx, ny);
-                        mark_programmatic_move(&app_clone, 300);
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                            );
+                let xy = (cursor.x, cursor.y);
+                if released || (last != Some(xy) && !pending.swap(true, Ordering::AcqRel)) {
+                    last = Some(xy);
+                    let ui = app.clone();
+                    let queued = pending.clone();
+                    if app
+                        .run_on_main_thread(move || {
+                            queued.store(false, Ordering::Release);
+                            if !current() {
+                                return;
+                            }
+                            if let Some(win) = ui.get_webview_window(LABEL) {
+                                let dpi = monitor_for_point(&ui, xy.0, xy.1)
+                                    .map_or(scale, |m| m.scale_factor());
+                                let (x, y) =
+                                    drag_origin(xy, (start.offset_x, start.offset_y), scale, dpi);
+                                let w = (COLLAPSED_WIDTH * dpi).round() as u32;
+                                let h = (COLLAPSED_HEIGHT * dpi).round() as u32;
+                                if released {
+                                    let _ = apply_drop_layout_at(&ui, &win, Some((x, y)), Some(xy));
+                                } else {
+                                    let _ = apply_window_bounds(&win, x, y, w, h);
+                                }
+                            }
+                            if released && current() {
+                                IS_DRAGGING.store(false, Ordering::Release);
+                                emit_current(&ui);
+                            }
+                        })
+                        .is_err()
+                    {
+                        if current() {
+                            IS_DRAGGING.store(false, Ordering::Release);
                         }
+                        break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(6));
+                if released {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
             }
-            IS_DRAGGING.store(false, Ordering::Release);
-            if let Some(win) = app_clone.get_webview_window(LABEL) {
-                let _ = apply_drop_layout_at(&app_clone, &win, Some(last), Some(last_cur));
-            }
-            emit_current(&app_clone);
         });
         return Ok(());
     }
@@ -1481,209 +1723,150 @@ pub fn begin_drag(app: &AppHandle) -> Result<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn drag_origin(cursor: (i32, i32), offset: (i32, i32), source: f64, target: f64) -> (i32, i32) {
+    let ratio = target / source;
+    (
+        cursor.0 - (offset.0 as f64 * ratio).round() as i32,
+        cursor.1 - (offset.1 as f64 * ratio).round() as i32,
+    )
+}
+
+fn panel_height(scale: f64, work_height: u32) -> u32 {
+    ((EXPANDED_HEIGHT * scale).round() as u32).min(work_height.saturating_sub(16).max(1))
+}
+
+fn compact_origin(
+    center: (i32, i32, PanelHorizontal),
+    width: u32,
+    height: u32,
+    inset: i32,
+) -> (i32, i32) {
+    let (x, y, side) = center;
+    (
+        if side == PanelHorizontal::Right {
+            x + inset - width as i32
+        } else {
+            x - inset
+        },
+        y - height as i32 / 2,
+    )
+}
+
 pub fn set_window_mode(app: &AppHandle, mut mode: BallWindowMode) -> Result<FloatingBallState> {
-    let auto_hide = app
-        .try_state::<AppState>()
-        .and_then(|s| s.database.desktop_settings().ok())
-        .map(|d| d.floating_ball_auto_hide)
-        .unwrap_or(true);
-    let mut docked_edge = app
-        .try_state::<FloatingBallStateHandle>()
-        .and_then(|h| h.runtime.lock().ok().map(|rt| rt.docked_edge))
-        .unwrap_or(None);
-
-    // Hard invariant: NEVER allow entering EdgeDocked unless auto_hide is enabled
-    // and the ball is actually docked at a screen edge.
-    if mode == BallWindowMode::EdgeDocked && (!auto_hide || docked_edge.is_none()) {
-        mode = BallWindowMode::IdleBall;
-        docked_edge = None;
-        if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-            if let Ok(mut rt) = handle.runtime.lock() {
-                rt.docked_edge = None;
-                rt.peeking = true;
-                rt.window_mode = Some(BallWindowMode::IdleBall);
-            }
-        }
-    }
-
-    let (tw_log, th_log) = match mode {
-        BallWindowMode::IdleBall => (COLLAPSED_WIDTH, COLLAPSED_HEIGHT),
-        BallWindowMode::HoverCapsule => (CAPSULE_WIDTH, CAPSULE_HEIGHT),
-        BallWindowMode::EdgeDocked => (DOCKED_WIDTH, DOCKED_HEIGHT),
-        BallWindowMode::PanelOpen => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
-    };
-
-    let (prev_mode, prev_anchor) = app
-        .try_state::<FloatingBallStateHandle>()
-        .and_then(|h| {
-            h.runtime.lock().ok().map(|rt| {
-                (
-                    rt.window_mode.unwrap_or(if rt.expanded {
-                        BallWindowMode::PanelOpen
-                    } else if rt.docked_edge.is_some() && !rt.peeking {
-                        BallWindowMode::EdgeDocked
-                    } else {
-                        BallWindowMode::IdleBall
-                    }),
-                    rt.panel_anchor.unwrap_or(PanelAnchor {
-                        horizontal: PanelHorizontal::Right,
-                        vertical: PanelVertical::Down,
-                    }),
-                )
-            })
-        })
-        .unwrap_or((
-            BallWindowMode::IdleBall,
-            PanelAnchor {
-                horizontal: PanelHorizontal::Right,
-                vertical: PanelVertical::Down,
-            },
-        ));
-
-    // IDLE_BALL and HOVER_CAPSULE share the exact same 168x84 OS window so
-    // hovering NEVER triggers OS set_size/set_position reallocation or runaway jumps.
-    if matches!(
-        (prev_mode, mode),
-        (
-            BallWindowMode::IdleBall | BallWindowMode::HoverCapsule,
-            BallWindowMode::IdleBall | BallWindowMode::HoverCapsule
-        )
-    ) {
-        if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-            if let Ok(mut rt) = handle.runtime.lock() {
-                rt.window_mode = Some(mode);
-            }
-        }
+    if IS_DRAGGING.load(Ordering::Acquire) {
         return current_state(app);
     }
-
-    let computed_anchor = if let Some(window) = app.get_webview_window(LABEL) {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let pos = window.outer_position().ok();
-        let sz = window.outer_size().ok();
-        let tw = (tw_log * scale).round() as u32;
-        let th = (th_log * scale).round() as u32;
-        let half_orb = ((ORB_MARGIN + ORB_RADIUS) * scale).round() as i32; // 42px from anchored edge
-
-        let (anchor, target_pos) = if let (Some(pos), Some(sz)) = (pos, sz) {
-            // Reconstruct the orb center in physical pixels from the previous window mode & anchor.
-            let center_x = match (prev_mode, docked_edge, prev_anchor.horizontal) {
-                (BallWindowMode::EdgeDocked, Some(DockedEdge::Left), _) => pos.x + ((ORB_RADIUS * scale).round() as i32).min(sz.width as i32 / 2),
-                (BallWindowMode::EdgeDocked, Some(DockedEdge::Right), _) => pos.x + sz.width as i32 - ((ORB_RADIUS * scale).round() as i32).min(sz.width as i32 / 2),
-                (_, _, PanelHorizontal::Right) => pos.x + sz.width as i32 - half_orb,
-                (_, _, PanelHorizontal::Left) => pos.x + half_orb,
-            };
-            let center_y = match (prev_mode, prev_anchor.vertical) {
-                (BallWindowMode::PanelOpen, PanelVertical::Up) => pos.y + sz.height as i32 - half_orb,
-                (BallWindowMode::PanelOpen, PanelVertical::Down) => pos.y + half_orb,
-                _ => pos.y + (sz.height as i32 / 2),
-            };
-
-            let monitor = monitor_for_point(app, center_x, center_y);
-            let anchor = if let Some(ref m) = monitor {
-                let area = m.work_area();
-                let mid_x = area.position.x + (area.size.width as i32 / 2);
-                let horizontal = if mode == BallWindowMode::EdgeDocked {
-                    if docked_edge == Some(DockedEdge::Left) {
-                        PanelHorizontal::Left
-                    } else {
-                        PanelHorizontal::Right
-                    }
-                } else if center_x >= mid_x {
-                    PanelHorizontal::Right
-                } else {
-                    PanelHorizontal::Left
-                };
-                let area_bottom = area.position.y + area.size.height as i32;
-                let expanded_h = (EXPANDED_HEIGHT * scale).round() as i32;
-                let vertical = if mode == BallWindowMode::PanelOpen {
-                    if area_bottom - (center_y - half_orb) < expanded_h {
-                        PanelVertical::Up
-                    } else {
-                        PanelVertical::Down
-                    }
-                } else {
-                    prev_anchor.vertical
-                };
-                PanelAnchor {
-                    horizontal,
-                    vertical,
-                }
-            } else {
-                prev_anchor
-            };
-
-            let (mut nx, mut ny) = match mode {
-                BallWindowMode::IdleBall | BallWindowMode::HoverCapsule => {
-                    let nx = if anchor.horizontal == PanelHorizontal::Right {
-                        center_x + half_orb - tw as i32
-                    } else {
-                        center_x - half_orb
-                    };
-                    (nx, center_y - (th as i32 / 2))
-                }
-                BallWindowMode::EdgeDocked => {
-                    let edge = docked_edge.unwrap_or(if anchor.horizontal == PanelHorizontal::Left {
-                        DockedEdge::Left
-                    } else {
-                        DockedEdge::Right
-                    });
-                    let nx = if let Some(ref m) = monitor {
-                        let area = m.work_area();
-                        docked_x(area.position.x, area.size.width, tw, edge, false, 0, 0)
-                    } else {
-                        pos.x
-                    };
-                    (nx, center_y - (th as i32 / 2))
-                }
-                BallWindowMode::PanelOpen => {
-                    let nx = if anchor.horizontal == PanelHorizontal::Right {
-                        center_x + half_orb - tw as i32
-                    } else {
-                        center_x - half_orb
-                    };
-                    let ny = if anchor.vertical == PanelVertical::Up {
-                        center_y + half_orb - th as i32
-                    } else {
-                        center_y - half_orb
-                    };
-                    (nx, ny)
-                }
-            };
-            if let Some(ref m) = monitor {
-                let area = m.work_area();
-                let clamped = clamp_to_work_area(area, nx, ny, tw, th);
-                nx = clamped.x;
-                ny = clamped.y;
-            }
-            (anchor, Some(PhysicalPosition::new(nx, ny)))
-        } else {
-            (prev_anchor, None)
-        };
-
-        let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            mark_programmatic_move(&app_clone, 320);
-            let _ = window.set_size(PhysicalSize::new(tw, th));
-            if let Some(p) = target_pos {
-                let _ = window.set_position(p);
-            }
-            if mode == BallWindowMode::PanelOpen {
-                let _ = window.set_focus();
-            }
-        });
-        anchor
-    } else {
-        prev_anchor
+    let auto = app
+        .state::<AppState>()
+        .database
+        .desktop_settings()?
+        .floating_ball_auto_hide;
+    let handle = app.state::<FloatingBallStateHandle>();
+    let (prev, anchor, edge, saved) = {
+        let rt = handle.runtime.lock().map_err(|_| Error::Busy)?;
+        (
+            rt.window_mode.unwrap_or(BallWindowMode::IdleBall),
+            rt.panel_anchor.unwrap_or(PanelAnchor {
+                horizontal: PanelHorizontal::Right,
+                vertical: PanelVertical::Down,
+            }),
+            rt.docked_edge,
+            rt.before_panel,
+        )
     };
-
-    if let Some(handle) = app.try_state::<FloatingBallStateHandle>() {
-        if let Ok(mut rt) = handle.runtime.lock() {
-            rt.window_mode = Some(mode);
-            rt.panel_anchor = Some(computed_anchor);
-            rt.expanded = mode == BallWindowMode::PanelOpen;
-            rt.peeking = mode != BallWindowMode::EdgeDocked;
+    if mode == BallWindowMode::EdgeDocked && (!auto || edge.is_none()) {
+        mode = BallWindowMode::IdleBall;
+    }
+    let win = app.get_webview_window(LABEL).ok_or(Error::Platform)?;
+    let pos = win.outer_position().map_err(|_| Error::Platform)?;
+    let size = win.outer_size().map_err(|_| Error::Platform)?;
+    let inset = ((ORB_MARGIN + ORB_RADIUS) * win.scale_factor().map_err(|_| Error::Platform)?)
+        .round() as i32;
+    let center = saved.unwrap_or_else(|| {
+        let cx = if prev == BallWindowMode::EdgeDocked {
+            pos.x + size.width as i32 / 2
+        } else if anchor.horizontal == PanelHorizontal::Right {
+            pos.x + size.width as i32 - inset
+        } else {
+            pos.x + inset
+        };
+        (cx, pos.y + size.height as i32 / 2, anchor.horizontal)
+    });
+    let (cx, cy, side) = center;
+    let monitor = monitor_for_point(app, cx, cy).ok_or(Error::Platform)?;
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let inset = ((ORB_MARGIN + ORB_RADIUS) * scale).round() as i32;
+    let (w, h) = match mode {
+        BallWindowMode::PanelOpen => (
+            (EXPANDED_WIDTH * scale).round() as u32,
+            panel_height(scale, area.size.height),
+        ),
+        BallWindowMode::EdgeDocked => (
+            (DOCKED_WIDTH * scale).round() as u32,
+            (DOCKED_HEIGHT * scale).round() as u32,
+        ),
+        BallWindowMode::IdleBall => (
+            (COLLAPSED_WIDTH * scale).round() as u32,
+            (COLLAPSED_HEIGHT * scale).round() as u32,
+        ),
+        BallWindowMode::HoverCapsule => (
+            (CAPSULE_WIDTH * scale).round() as u32,
+            (CAPSULE_HEIGHT * scale).round() as u32,
+        ),
+    };
+    let mut next = PanelAnchor {
+        horizontal: side,
+        vertical: PanelVertical::Down,
+    };
+    let (mut x, mut y) = compact_origin(center, w, h, inset);
+    if mode == BallWindowMode::PanelOpen {
+        y = cy - inset;
+        if y + h as i32 > area.position.y + area.size.height as i32 {
+            next.vertical = PanelVertical::Up;
+            y = cy + inset - h as i32;
         }
+    } else if mode == BallWindowMode::EdgeDocked {
+        x = docked_x(
+            area.position.x,
+            area.size.width,
+            w,
+            edge.ok_or(Error::Platform)?,
+            false,
+            0,
+            0,
+        );
+    }
+    let target = clamp_to_work_area(area, x, y, w, h);
+    if target != pos || size != PhysicalSize::new(w, h) {
+        mark_programmatic_move(app, 400);
+        apply_window_bounds(&win, target.x, target.y, w, h).map_err(|_| Error::Platform)?;
+    }
+    let expanded = mode == BallWindowMode::PanelOpen;
+    {
+        let mut rt = handle.runtime.lock().map_err(|_| Error::Busy)?;
+        rt.before_panel = expanded.then_some(center);
+        rt.window_mode = Some(mode);
+        rt.panel_anchor = Some(next);
+        rt.expanded = expanded;
+        rt.peeking = mode != BallWindowMode::EdgeDocked;
+        if !auto {
+            rt.docked_edge = None;
+        }
+    }
+    if expanded {
+        BLUR_GEN.fetch_add(1, Ordering::AcqRel);
+        if win.set_focus().is_err() {
+            focus_changed(app, false);
+        }
+    } else if !auto && (prev == BallWindowMode::PanelOpen || edge.is_some()) {
+        app.state::<AppState>().database.mutate(|snap| {
+            snap.desktop_settings.floating_ball_x = Some(target.x);
+            snap.desktop_settings.floating_ball_y = Some(target.y);
+            snap.desktop_settings.floating_ball_docked_edge = None;
+            Ok(())
+        })?;
     }
     let payload = current_state(app)?;
     let _ = app.emit_to(LABEL, "floating://state", &payload);
@@ -1702,6 +1885,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_status_preserves_running_state_but_real_stop_wins() {
+        let cached = RuntimeStatus {
+            running: true,
+            ..Default::default()
+        };
+        assert!(status_or_cached(None, || Some(cached.clone())).running);
+        assert!(!status_or_cached(Some(RuntimeStatus::default()), || Some(cached)).running);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tao_style_rewrites_preserve_visibility_and_remove_chrome() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let bits = frame::normalize(
+            GWL_STYLE,
+            WS_VISIBLE | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        );
+        assert_eq!(bits, WS_VISIBLE | WS_POPUP | WS_CLIPSIBLINGS);
+        assert_eq!(frame::normalize(GWL_STYLE, bits), bits);
+        let ex = frame::normalize(
+            GWL_EXSTYLE,
+            WS_EX_WINDOWEDGE
+                | WS_EX_CLIENTEDGE
+                | WS_EX_APPWINDOW
+                | WS_EX_DLGMODALFRAME
+                | WS_EX_TOPMOST
+                | WS_EX_LAYERED,
+        );
+        assert_eq!(ex, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED);
+    }
+
+    #[test]
+    fn drag_offset_tracks_destination_dpi() {
+        assert_eq!(drag_origin((-100, 240), (42, 42), 1.0, 1.5), (-163, 177));
+        assert_eq!(drag_origin((500, 300), (63, 63), 1.5, 1.0), (458, 258));
+    }
+
+    #[test]
+    fn clipped_panel_preserves_compact_anchor() {
+        assert_eq!(panel_height(1.5, 600), 584);
+        assert_eq!(panel_height(1.0, 768), 468);
+        assert_eq!(
+            compact_origin((940, 380, PanelHorizontal::Left), 168, 84, 42),
+            (898, 338)
+        );
+        assert_eq!(
+            compact_origin((980, 380, PanelHorizontal::Right), 168, 84, 42),
+            (854, 338)
+        );
+    }
+
+    #[test]
     fn opacity_is_clamped_safely() {
         assert_eq!(clamp_opacity(0.05), MIN_OPACITY);
         assert_eq!(clamp_opacity(1.8), MAX_OPACITY);
@@ -1711,8 +1946,14 @@ mod tests {
 
     #[test]
     fn detects_left_right_and_floating_edges() {
-        assert_eq!(detect_docked_edge(0, 1920, 10, 84, 16), Some(DockedEdge::Left));
-        assert_eq!(detect_docked_edge(0, 1920, 1826, 84, 16), Some(DockedEdge::Right));
+        assert_eq!(
+            detect_docked_edge(0, 1920, 10, 84, 16),
+            Some(DockedEdge::Left)
+        );
+        assert_eq!(
+            detect_docked_edge(0, 1920, 1826, 84, 16),
+            Some(DockedEdge::Right)
+        );
         assert_eq!(detect_docked_edge(0, 1920, 48, 84, 16), None);
         assert_eq!(detect_docked_edge(0, 1920, 900, 84, 16), None);
     }
@@ -1728,7 +1969,18 @@ mod tests {
     #[test]
     fn mid_screen_drop_never_docks_even_from_edge_docked() {
         let layout = compute_drop_layout(
-            0, 0, 1920, 1080, 900, 420, 44, 80, PanelHorizontal::Left, BallWindowMode::EdgeDocked, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            900,
+            420,
+            44,
+            80,
+            PanelHorizontal::Left,
+            BallWindowMode::EdgeDocked,
+            true,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::IdleBall);
         assert_eq!(layout.docked_edge, None);
@@ -1741,7 +1993,18 @@ mod tests {
         // Right-anchored 168px window has orb at win_x + 100..152.
         // Putting win_x = -96 places orb_x = 4 (within 14px threshold of left edge 0).
         let layout = compute_drop_layout(
-            0, 0, 1920, 1080, -96, 400, 168, 84, PanelHorizontal::Right, BallWindowMode::IdleBall, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            -96,
+            400,
+            168,
+            84,
+            PanelHorizontal::Right,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::EdgeDocked);
         assert_eq!(layout.docked_edge, Some(DockedEdge::Left));
@@ -1754,7 +2017,18 @@ mod tests {
         // Left-anchored 168px window has orb at win_x + 16..68.
         // Putting win_x = 1848 places orb_x = 1864..1916 (4px from right edge 1920).
         let layout = compute_drop_layout(
-            0, 0, 1920, 1080, 1848, 400, 168, 84, PanelHorizontal::Left, BallWindowMode::IdleBall, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            1848,
+            400,
+            168,
+            84,
+            PanelHorizontal::Left,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::EdgeDocked);
         assert_eq!(layout.docked_edge, Some(DockedEdge::Right));
@@ -1765,7 +2039,18 @@ mod tests {
     #[test]
     fn drop_at_edge_with_auto_hide_off_stays_idle_ball() {
         let layout = compute_drop_layout(
-            0, 0, 1920, 1080, -10, 400, 168, 84, PanelHorizontal::Left, BallWindowMode::IdleBall, false, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            -10,
+            400,
+            168,
+            84,
+            PanelHorizontal::Left,
+            BallWindowMode::IdleBall,
+            false,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::IdleBall);
         assert_eq!(layout.docked_edge, None);
@@ -1777,7 +2062,18 @@ mod tests {
     fn drop_near_edge_outside_threshold_stays_floating() {
         // Left-anchored orb at x = 28 (> 14px threshold) must NOT dock.
         let layout = compute_drop_layout(
-            0, 0, 1920, 1080, 12, 400, 168, 84, PanelHorizontal::Left, BallWindowMode::IdleBall, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            12,
+            400,
+            168,
+            84,
+            PanelHorizontal::Left,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::IdleBall);
         assert_eq!(layout.docked_edge, None);
@@ -1786,7 +2082,18 @@ mod tests {
     #[test]
     fn negative_monitor_coordinates_dock_and_clamp_cleanly() {
         let layout = compute_drop_layout(
-            -1920, 0, 1920, 1080, -1930, 500, 168, 84, PanelHorizontal::Left, BallWindowMode::IdleBall, true, 1.0,
+            -1920,
+            0,
+            1920,
+            1080,
+            -1930,
+            500,
+            168,
+            84,
+            PanelHorizontal::Left,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(layout.mode, BallWindowMode::EdgeDocked);
         assert_eq!(layout.docked_edge, Some(DockedEdge::Left));
@@ -1797,7 +2104,18 @@ mod tests {
     fn overshooting_left_or_right_edge_still_docks_reliably() {
         // Dragged hard into left edge: orb_x = -26 (half past edge).
         let left = compute_drop_layout(
-            0, 0, 1920, 1080, -42, 400, 168, 84, PanelHorizontal::Left, BallWindowMode::IdleBall, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            -42,
+            400,
+            168,
+            84,
+            PanelHorizontal::Left,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(left.mode, BallWindowMode::EdgeDocked);
         assert_eq!(left.docked_edge, Some(DockedEdge::Left));
@@ -1805,7 +2123,18 @@ mod tests {
 
         // Dragged hard into right edge: orb right edge at 1946 (past 1920).
         let right = compute_drop_layout(
-            0, 0, 1920, 1080, 1794, 400, 168, 84, PanelHorizontal::Right, BallWindowMode::IdleBall, true, 1.0,
+            0,
+            0,
+            1920,
+            1080,
+            1794,
+            400,
+            168,
+            84,
+            PanelHorizontal::Right,
+            BallWindowMode::IdleBall,
+            true,
+            1.0,
         );
         assert_eq!(right.mode, BallWindowMode::EdgeDocked);
         assert_eq!(right.docked_edge, Some(DockedEdge::Right));
@@ -1887,5 +2216,109 @@ mod tests {
         assert!(start.needs_reposition);
         assert_eq!(start.win_x, 1040 - 126);
         assert_eq!(start.win_y, 342 - 42);
+    }
+
+    #[test]
+    fn restore_floating_position_never_false_docks_even_near_edge() {
+        // Saved floating IdleBall near left edge (x = 12, well within old 24px dock threshold)
+        // must restore as IdleBall at exact (12, 320), never falsely entering EdgeDocked.
+        let near_left = compute_restore_layout(0, 0, 1920, 1080, Some((12, 320)), None, true, 1.0);
+        assert_eq!(near_left.mode, BallWindowMode::IdleBall);
+        assert_eq!(near_left.docked_edge, None);
+        assert_eq!(
+            (near_left.x, near_left.y, near_left.w, near_left.h),
+            (12, 320, 168, 84)
+        );
+        assert_eq!(near_left.anchor_h, PanelHorizontal::Left);
+
+        // Saved floating IdleBall near right edge must stay IdleBall at exact saved position.
+        let near_right =
+            compute_restore_layout(0, 0, 1920, 1080, Some((1740, 420)), None, true, 1.0);
+        assert_eq!(near_right.mode, BallWindowMode::IdleBall);
+        assert_eq!(near_right.docked_edge, None);
+        assert_eq!(
+            (near_right.x, near_right.y, near_right.w, near_right.h),
+            (1740, 420, 168, 84)
+        );
+        assert_eq!(near_right.anchor_h, PanelHorizontal::Right);
+    }
+
+    #[test]
+    fn restore_on_secondary_monitor_with_left_taskbar_preserves_exact_coords() {
+        // Reproduces secondary display rcMonitor=(2560,0,4480,1080), rcWork=(2671,0,4480,1080)
+        // with a 111px left-side taskbar.
+        let floating =
+            compute_restore_layout(2671, 0, 1809, 1080, Some((2950, 241)), None, true, 1.0);
+        assert_eq!(floating.mode, BallWindowMode::IdleBall);
+        assert_eq!(floating.docked_edge, None);
+        assert_eq!(
+            (floating.x, floating.y, floating.w, floating.h),
+            (2950, 241, 168, 84)
+        );
+
+        // Explicitly left-docked restores flush at work area left (2671), width 44, NOT 2782.
+        let docked_left = compute_restore_layout(
+            2671,
+            0,
+            1809,
+            1080,
+            Some((2671, 241)),
+            Some(DockedEdge::Left),
+            true,
+            1.0,
+        );
+        assert_eq!(docked_left.mode, BallWindowMode::EdgeDocked);
+        assert_eq!(docked_left.docked_edge, Some(DockedEdge::Left));
+        assert_eq!(
+            (docked_left.x, docked_left.y, docked_left.w, docked_left.h),
+            (2671, 241, 44, 80)
+        );
+
+        // Explicitly right-docked restores flush at work area right (4480 - 44 = 4436).
+        let docked_right = compute_restore_layout(
+            2671,
+            0,
+            1809,
+            1080,
+            Some((4436, 241)),
+            Some(DockedEdge::Right),
+            true,
+            1.0,
+        );
+        assert_eq!(docked_right.mode, BallWindowMode::EdgeDocked);
+        assert_eq!(docked_right.docked_edge, Some(DockedEdge::Right));
+        assert_eq!(
+            (
+                docked_right.x,
+                docked_right.y,
+                docked_right.w,
+                docked_right.h
+            ),
+            (4436, 241, 44, 80)
+        );
+    }
+
+    #[test]
+    fn restore_docked_with_auto_hide_disabled_and_first_launch_default() {
+        let expanded = compute_restore_layout(
+            0,
+            0,
+            1920,
+            1080,
+            Some((0, 300)),
+            Some(DockedEdge::Left),
+            false,
+            1.25,
+        );
+        assert_eq!(expanded.mode, BallWindowMode::IdleBall);
+        assert_eq!(expanded.docked_edge, None);
+        assert_eq!((expanded.w, expanded.h), (210, 105));
+        assert_eq!(expanded.anchor_h, PanelHorizontal::Left);
+
+        let first_launch = compute_restore_layout(0, 0, 2470, 1440, None, None, true, 1.0);
+        assert_eq!(first_launch.mode, BallWindowMode::IdleBall);
+        assert_eq!(first_launch.docked_edge, None);
+        assert_eq!((first_launch.w, first_launch.h), (168, 84));
+        assert_eq!(first_launch.x, 2470 - 168 - 16);
     }
 }

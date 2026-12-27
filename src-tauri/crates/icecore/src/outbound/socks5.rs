@@ -180,31 +180,31 @@ impl Socks5 {
         let mut request = vec![0x05, command, 0x00];
         append_socks_target(&mut request, target)?;
 
-        let method = if self.credentials.is_some() {
-            0x02
+        let greeting: &[u8] = if self.credentials.is_some() {
+            &[0x05, 2, 0x00, 0x02]
         } else {
-            0x00
+            &[0x05, 1, 0x00]
         };
-        stream.write_all(&[0x05, 0x01, method]).await?;
+        stream.write_all(greeting).await?;
         stream.flush().await?;
 
         let mut selection = [0; 2];
         stream.read_exact(&mut selection).await?;
-        match selection {
-            [0x05, selected] if selected == method => {}
-            [0x05, 0xff] => return Err(CoreError::AuthFailed),
+        match (selection, &self.credentials) {
+            ([0x05, 0x00], _) => {}
+            ([0x05, 0x02], Some(credentials)) => {
+                stream.write_all(credentials).await?;
+                stream.flush().await?;
+                stream.read_exact(&mut selection).await?;
+                if selection != [0x01, 0x00] {
+                    return Err(CoreError::AuthFailed);
+                }
+            }
+            ([0x05, 0xff], _) => return Err(CoreError::AuthFailed),
             _ => {
                 return Err(CoreError::Protocol(format!(
                     "invalid SOCKS5 method selection {selection:02x?}"
                 )))
-            }
-        }
-        if let Some(credentials) = &self.credentials {
-            stream.write_all(credentials).await?;
-            stream.flush().await?;
-            stream.read_exact(&mut selection).await?;
-            if selection != [0x01, 0x00] {
-                return Err(CoreError::AuthFailed);
             }
         }
 
@@ -280,4 +280,24 @@ impl UdpPacketSocket for SocksUdp {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn configured_credentials_are_not_sent_when_loopback_selects_no_auth() {
+    let proxy = Socks5::new("127.0.0.1", 5, Some("user"), Some("pass"), None).unwrap();
+    let (client, mut server) = tokio::io::duplex(128);
+    let mut stream: BoxedStream = Box::new(client);
+    let target = TargetAddr::Ip("192.0.2.1:443".parse().unwrap());
+    let peer = async {
+        let mut greeting = [0; 4];
+        server.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 2, 0, 2]);
+        server.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 1, 1, 187]);
+        server.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(proxy.request(&mut stream, 1, &target), peer);
+    result.unwrap();
 }

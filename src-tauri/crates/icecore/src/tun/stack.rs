@@ -324,7 +324,7 @@ pub(super) async fn run(
         mut stack_device,
         ipv6_enabled,
     } = stack;
-    let mut udp = UdpRelay::new(stack_device.mtu, dns_hijack);
+    let mut udp = UdpRelay::new(stack_device.mtu, dns_hijack, ipv6_enabled);
     let mut sockets = SocketSet::new(Vec::new());
     let buffer_budget = TcpBufferBudget::new(tcp_buffer_size);
     let mut pending = HashMap::new();
@@ -450,6 +450,7 @@ pub(super) async fn run(
             &wake,
             &stop,
             &mut bridge_tasks,
+            dns_hijack.then_some(ipv6_enabled),
         );
         drive_flows(
             &mut sockets,
@@ -556,6 +557,7 @@ fn accept_listeners(
     wake: &Arc<Notify>,
     stop: &CancellationToken,
     bridge_tasks: &mut Vec<JoinHandle<()>>,
+    dns_ipv6: Option<bool>,
 ) {
     let now = StdInstant::now();
     let accepted = pending
@@ -566,10 +568,15 @@ fn accept_listeners(
                 tcp::State::Established | tcp::State::CloseWait => {
                     let (source, target) = socket.remote_endpoint().zip(socket.local_endpoint())?;
                     let target_addr = TargetAddr::Ip(socket_address(target));
-                    let domain = if (services.should_sniff)(&target_addr) {
+                    let mut protocol = None;
+                    let domain = if !(dns_ipv6.is_some() && target_addr.port() == 53)
+                        && (services.should_sniff)(&target_addr)
+                    {
                         let deadline = *pending.sniff_deadline.get_or_insert(now + sniff::TIMEOUT);
                         let eof = socket.state() == tcp::State::CloseWait;
-                        match sniff::inspect(socket.peek(sniff::LIMIT).unwrap_or_default()) {
+                        let bytes = socket.peek(sniff::LIMIT).unwrap_or_default();
+                        protocol = sniff::protocol(bytes, false);
+                        match sniff::inspect(bytes) {
                             Sniff::Domain(domain) => Some(domain.into_owned()),
                             Sniff::More if !eof && now < deadline => return None,
                             _ => None,
@@ -577,7 +584,7 @@ fn accept_listeners(
                     } else {
                         None
                     };
-                    Some((handle, Some((source, target_addr, domain))))
+                    Some((handle, Some((source, target_addr, domain, protocol))))
                 }
                 tcp::State::Closed => Some((handle, None)),
                 _ if now >= pending.handshake_deadline => Some((handle, None)),
@@ -591,12 +598,41 @@ fn accept_listeners(
             continue;
         };
         let buffers = listener.buffers;
-        let Some((source, target, domain)) = endpoints else {
+        let Some((source, target, domain, protocol)) = endpoints else {
             sockets.remove(handle);
             continue;
         };
 
+        if let Some(ipv6) = dns_ipv6.filter(|_| target.port() == 53) {
+            let (upload, queries) = mpsc::channel(buffers.sizes.queue);
+            let (responses, download) = mpsc::channel(buffers.sizes.queue);
+            let cancellation = stop.child_token();
+            let task_stop = cancellation.clone();
+            flows.insert(
+                handle,
+                TcpFlow {
+                    buffers,
+                    upload: Some(upload),
+                    download: Some(download),
+                    pending_download: None,
+                    cancellation,
+                    bridge_closed: None,
+                },
+            );
+            let resolver = services.dns.clone();
+            let wake = wake.clone();
+            bridge_tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = task_stop.cancelled() => {}
+                    _ = super::dns::serve_tcp(resolver, ipv6, queries, responses, &wake) => {}
+                }
+                wake.notify_one();
+            }));
+            continue;
+        }
+
         let meta = SessionMeta {
+            protocol,
             id: uuid::Uuid::new_v4().to_string(),
             network: Network::Tcp,
             inbound: InboundKind::Mixed,

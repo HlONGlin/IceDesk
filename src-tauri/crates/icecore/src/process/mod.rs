@@ -52,6 +52,18 @@ pub(crate) async fn identify(
     }
 }
 
+/// Only return verified owners. Ambiguous endpoints must never trigger a targeted close.
+pub async fn connection_owner(
+    network: Network,
+    source: SocketAddr,
+    children: bool,
+) -> Option<(u32, String, Vec<String>)> {
+    match identify(network, source, None, children).await.0 {
+        Lookup::Found(identity) => Some((identity.pid, identity.path, identity.ancestors)),
+        _ => None,
+    }
+}
+
 pub fn lookup_process_name(network: Network, source: SocketAddr) -> Option<String> {
     lookup_process_path(network, source).and_then(|p| {
         p.rsplit(['\\', '/'])

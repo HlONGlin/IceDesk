@@ -22,7 +22,7 @@ export function classifyTraffic(
   const total = Math.max(0, downBytes) + Math.max(0, upBytes);
   if (total > BURST_THRESHOLD_BYTES) return 'BURST';
   if (total < SILENT_THRESHOLD_BYTES && silentDurationMs >= SILENT_DELAY_MS) return 'SILENT';
-  return total >= SILENT_THRESHOLD_BYTES ? 'ACTIVE' : 'SILENT';
+  return 'ACTIVE';
 }
 
 export function formatBallSpeed(bytesPerSec: number): { value: string; unit: string } {
