@@ -63,8 +63,8 @@ export const desktop = {
   listRelatedProcesses: (target: string, matchKind: string) =>
     invoke<RelatedProcess[]>('list_related_processes', { target, matchKind }),
   getAppIcons: (paths: string[]) => invoke<Record<string, string>>('get_app_icons', { paths }),
-  saveAppLocks: (enabled: boolean, closeConnections: boolean, strictUnknown: boolean, rules: AppLockRule[]) =>
-    invoke<SaveAppLocksResult>('save_app_locks', { enabled, closeConnections, strictUnknown, rules }),
+  saveAppLocks: (enabled: boolean, closeConnections: boolean, strictUnknown: boolean, rules: AppLockRule[], bypassLan = true) =>
+    invoke<SaveAppLocksResult>('save_app_locks', { enabled, closeConnections, strictUnknown, bypassLan, rules }),
   getAppLockStatus: () => invoke<AppLockStatus>('get_app_lock_status'),
   saveDns: (settings: AppSettings, desktop: DesktopSettings) => invoke<Snapshot>('save_dns_settings', { settings, desktop }),
   tcping: (serverIds: string[]) => invoke<ServerStore>('run_tcping', { serverIds }),

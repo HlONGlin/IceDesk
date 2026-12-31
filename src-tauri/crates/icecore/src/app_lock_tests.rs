@@ -15,6 +15,7 @@ fn policy(action: crate::AppLockAction) -> AppLockConfig {
         enabled: true,
         close_connections: true,
         strict_unknown_process: false,
+        bypass_lan: true,
         rules: vec![AppLockRule {
             id: "app".into(),
             enabled: true,
@@ -348,6 +349,7 @@ async fn loopback_proxy_only_is_enforced_and_live_tunnel_is_closed() {
         let mut lock = policy(ProxyOnly {
             outbound: "forced".into(),
         });
+        lock.bypass_lan = false;
         lock.rules[0].matcher = ProcessPath(
             std::env::current_exe()
                 .unwrap()
@@ -427,6 +429,7 @@ async fn udp_association_stops_using_direct_on_proxy_lock_failure() {
         let mut cfg = config();
         cfg.mode = RoutingMode::Global;
         let mut lock = policy(DirectOnly);
+        lock.bypass_lan = false;
         lock.rules[0].matcher = ProcessPath(
             std::env::current_exe()
                 .unwrap()
@@ -622,6 +625,7 @@ async fn block_action_rejects_and_invalidates_and_app_lock_only_tun_bypasses_unm
         }],
         close_connections: true,
         strict_unknown_process: false,
+        bypass_lan: true,
     });
     let compiled = AppLockPolicy::compile(cfg.app_lock.clone()).unwrap();
     let stats = crate::app_lock::Stats::default();
@@ -668,5 +672,175 @@ async fn block_action_rejects_and_invalidates_and_app_lock_only_tun_bypasses_unm
     assert!(active.cancellation().is_cancelled());
     assert!(update.closed.cancelled >= 1);
     drop(active);
+    engine.stop().await;
+}
+
+#[test]
+fn lan_ip_and_local_domain_classifiers_cover_private_cgnat_and_ula() {
+    use crate::app_lock::{is_lan_ip, is_local_domain, AppLockPolicy};
+    for raw in [
+        "127.0.0.1",
+        "10.0.0.5",
+        "172.16.8.1",
+        "192.168.1.50",
+        "100.64.0.10",
+        "169.254.1.2",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:192.168.1.50",
+    ] {
+        assert!(is_lan_ip(raw.parse().unwrap()), "expected LAN IP: {raw}");
+    }
+    for raw in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "100.63.255.255",
+        "100.128.0.1",
+        "2606:4700:4700::1111",
+    ] {
+        assert!(!is_lan_ip(raw.parse().unwrap()), "expected public IP: {raw}");
+    }
+    for host in ["localhost", "nas.lan", "pc.local", "router.home.arpa", "BOX.LOCAL."] {
+        assert!(is_local_domain(host), "expected local domain: {host}");
+    }
+    for host in ["example.com", "my-local.example.com", "ddns.org"] {
+        assert!(!is_local_domain(host), "expected non-local domain: {host}");
+    }
+
+    // Default serde deserialization keeps bypass_lan enabled for backwards compatibility.
+    let decoded: AppLockConfig =
+        serde_json::from_str(r#"{"enabled":true,"rules":[]}"#).expect("AppLockConfig serde default");
+    assert!(decoded.bypass_lan);
+
+    let on = AppLockPolicy::compile(Some(AppLockConfig {
+        enabled: true,
+        strict_unknown_process: true,
+        bypass_lan: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    let off = AppLockPolicy::compile(Some(AppLockConfig {
+        enabled: true,
+        strict_unknown_process: true,
+        bypass_lan: false,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(on.changed(&off, None));
+}
+
+#[tokio::test]
+async fn bypass_lan_allows_locked_app_to_reach_lan_ip_and_ddns_domain() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+    let source = client.local_addr().unwrap();
+    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+
+    let mut cfg = config();
+    cfg.outbounds.push(OutboundConfig::Socks5 {
+        name: "forced-proxy".into(),
+        server: "127.0.0.1".into(),
+        port: 10808,
+        username: None,
+        password: None,
+        version: 0,
+        tls: None,
+        dialer_proxy: None,
+    });
+    cfg.dns = Some(crate::DnsConfig {
+        hosts: [("pc.ddns.example".into(), "192.168.1.88".parse().unwrap())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    });
+    cfg.app_lock = Some(AppLockConfig {
+        enabled: true,
+        close_connections: true,
+        strict_unknown_process: false,
+        bypass_lan: true,
+        rules: vec![AppLockRule {
+            id: "proxy-app".into(),
+            enabled: true,
+            matcher: ProcessPath(exe.clone()),
+            action: ProxyOnly {
+                outbound: "forced-proxy".into(),
+            },
+            include_children: false,
+        }],
+    });
+    let engine = IceCoreEngine::start(cfg).await.unwrap();
+    let rt = engine.runtime.clone();
+
+    let lan_meta = SessionMeta {
+        id: "lan-ip".into(),
+        network: Network::Tcp,
+        inbound: InboundKind::Socks5,
+        source,
+        target: TargetAddr::Ip("192.168.1.50:445".parse().unwrap()),
+        protocol: None,
+    };
+    let (_, (lan_decision, _, _)) = rt.route_flow(lan_meta, None, false, Some(listen_addr)).await;
+    assert_eq!(lan_decision.target, "DIRECT");
+    assert_eq!(lan_decision.rule, "APP-LOCK-LAN-BYPASS");
+
+    let ddns_meta = SessionMeta {
+        id: "lan-ddns".into(),
+        network: Network::Tcp,
+        inbound: InboundKind::Socks5,
+        source,
+        target: TargetAddr::Domain("pc.ddns.example".into(), 3389),
+        protocol: None,
+    };
+    let (_, (ddns_decision, _, _)) = rt.route_flow(ddns_meta, None, false, Some(listen_addr)).await;
+    assert_eq!(ddns_decision.target, "DIRECT");
+    assert_eq!(ddns_decision.rule, "APP-LOCK-LAN-BYPASS");
+
+    let public_meta = SessionMeta {
+        id: "pub-ip".into(),
+        network: Network::Tcp,
+        inbound: InboundKind::Socks5,
+        source,
+        target: TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
+        protocol: None,
+    };
+    let (_, (pub_decision, _, _)) = rt.route_flow(public_meta, None, false, Some(listen_addr)).await;
+    assert_eq!(pub_decision.target, "forced-proxy");
+    assert_eq!(pub_decision.rule, "APP-LOCK");
+
+    // Turning bypass_lan off restores strict App Lock enforcement even for LAN IPs.
+    engine
+        .update_app_locks(Some(AppLockConfig {
+            enabled: true,
+            close_connections: true,
+            strict_unknown_process: false,
+            bypass_lan: false,
+            rules: vec![AppLockRule {
+                id: "proxy-app".into(),
+                enabled: true,
+                matcher: ProcessPath(exe),
+                action: ProxyOnly {
+                    outbound: "forced-proxy".into(),
+                },
+                include_children: false,
+            }],
+        }))
+        .await
+        .unwrap();
+    let strict_lan = SessionMeta {
+        id: "strict-lan".into(),
+        network: Network::Tcp,
+        inbound: InboundKind::Socks5,
+        source,
+        target: TargetAddr::Ip("192.168.1.50:445".parse().unwrap()),
+        protocol: None,
+    };
+    let (_, (strict_decision, _, _)) = rt.route_flow(strict_lan, None, false, Some(listen_addr)).await;
+    assert_eq!(strict_decision.target, "forced-proxy");
+    assert_eq!(strict_decision.rule, "APP-LOCK");
+
+    drop(client);
+    drop(listener);
     engine.stop().await;
 }

@@ -232,10 +232,40 @@ impl Runtime {
         let forced = local
             .then(|| routing.policy.decide(identity.is_none(), matched, stats))
             .flatten();
+        let lan_bypass = if !unmapped
+            && local
+            && routing.policy.bypass_lan()
+            && forced.is_some()
+        {
+            if let Some(ip) = meta.target.ip() {
+                app_lock::is_lan_ip(ip)
+            } else if let Some(host) = meta.target.domain().or(sniffed) {
+                if app_lock::is_local_domain(host) {
+                    true
+                } else {
+                    let mut ips = routing.dns.cached_ips(host);
+                    if ips.is_empty() && routing.dns_config.is_some() {
+                        ips = tokio::time::timeout_at(
+                            deadline,
+                            routing.dns.resolve_for_routing(host),
+                        )
+                        .await
+                        .unwrap_or_default();
+                    }
+                    !ips.is_empty() && ips.iter().all(|ip| app_lock::is_lan_ip(*ip))
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let process_path = identity.map(|i| i.path.as_str());
         let process_name = process_path.and_then(|path| path.rsplit(['\\', '/']).next());
         let mut decision = if unmapped {
             app_lock::reject("UNMAPPED-FAKE-IP")
+        } else if lan_bypass {
+            app_lock::lan_bypass()
         } else if let Some(lock) = forced {
             lock
         } else if tun && routing.tun.as_ref().is_some_and(|t| t.app_lock_only) {
@@ -288,7 +318,8 @@ impl Runtime {
         }
         let mut outbound = routing.resolver.resolve(&decision.target);
         if decision.rule == "APP-LOCK-BLOCKED"
-            || (matched.is_some()
+            || (decision.rule != "APP-LOCK-LAN-BYPASS"
+                && matched.is_some()
                 && (if proxy {
                     !routing
                         .registry

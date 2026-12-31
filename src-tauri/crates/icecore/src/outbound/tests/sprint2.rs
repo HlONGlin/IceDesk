@@ -370,7 +370,7 @@ async fn hysteria_roundtrip(obfs: Option<&str>, chained: bool) {
             header.extend(fields);
             response.write_all(&header).await.unwrap();
             response.finish().unwrap();
-            for _ in 0..2 {
+            for attempt in 0..3 {
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
                 wire_equals(&mut recv, b"\x44\x01\x0edest.test:8080").await;
                 let padding = super::super::quic::read_varint(&mut recv).await.unwrap();
@@ -378,8 +378,17 @@ async fn hysteria_roundtrip(obfs: Option<&str>, chained: bool) {
                 let mut pad = vec![0; padding];
                 AsyncReadExt::read_exact(&mut recv, &mut pad).await.unwrap();
                 assert!(pad.iter().all(u8::is_ascii_alphanumeric));
-                send.write_all(b"\0\x02ok\x01!pong").await.unwrap();
+                if attempt == 0 {
+                    send.write_all(b"\0\x02ok\x01!").await.unwrap();
+                }
+                // Some servers sniff client data before replying to the TCP request.
                 wire_equals(&mut recv, b"ping").await;
+                let reply: &[u8] = match attempt {
+                    0 => b"pong",
+                    1 => b"\0\x02ok\x01!pong",
+                    _ => b"\x01\x06denied\x00",
+                };
+                send.write_all(reply).await.unwrap();
                 send.finish().unwrap();
             }
             udp_echo(&conn, false).await;
@@ -407,6 +416,12 @@ async fn hysteria_roundtrip(obfs: Option<&str>, chained: bool) {
         for _ in 0..2 {
             ping(&mut proxy.dial_tcp(&domain_target()).await.unwrap()).await;
         }
+        let mut refused = proxy.dial_tcp(&domain_target()).await.unwrap();
+        refused.write_all(b"ping").await.unwrap();
+        let error = refused.read_u8().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(error.to_string(), "Hysteria2 TCP status 1: denied");
+        drop(refused);
         round_trip_quic_udp(proxy.as_ref()).await;
         drop(proxy);
         server.await.unwrap();

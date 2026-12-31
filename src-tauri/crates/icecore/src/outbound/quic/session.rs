@@ -46,14 +46,14 @@ where
     unreachable!("bounded QUIC stream open attempts")
 }
 
-pub(in crate::outbound) struct QuicStream {
+pub(in crate::outbound) struct QuicStream<R = RecvStream> {
     send: SendStream,
-    recv: RecvStream,
+    recv: R,
     _session: Arc<Session>,
 }
 
-impl QuicStream {
-    pub(in crate::outbound) fn new(send: SendStream, recv: RecvStream, session: Arc<Session>) -> Self {
+impl<R> QuicStream<R> {
+    pub(in crate::outbound) fn new(send: SendStream, recv: R, session: Arc<Session>) -> Self {
         Self {
             send,
             recv,
@@ -62,7 +62,7 @@ impl QuicStream {
     }
 }
 
-impl AsyncRead for QuicStream {
+impl<R: AsyncRead + Unpin> AsyncRead for QuicStream<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -72,7 +72,7 @@ impl AsyncRead for QuicStream {
     }
 }
 
-impl AsyncWrite for QuicStream {
+impl<R: Unpin> AsyncWrite for QuicStream<R> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

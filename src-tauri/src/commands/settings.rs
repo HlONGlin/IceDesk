@@ -65,6 +65,7 @@ pub async fn save_desktop_settings(
             settings.app_locks_enabled = current.app_locks_enabled;
             settings.app_lock_close_connections = current.app_lock_close_connections;
             settings.app_lock_strict_unknown = current.app_lock_strict_unknown;
+            settings.app_lock_bypass_lan = current.app_lock_bypass_lan;
             settings.app_locks.clone_from(&current.app_locks);
             settings.floating_ball_enabled = current.floating_ball_enabled;
             settings.floating_ball_opacity =

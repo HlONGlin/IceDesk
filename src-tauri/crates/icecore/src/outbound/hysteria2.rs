@@ -4,16 +4,22 @@ use super::quic::obfs;
 use std::{
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         atomic::{AtomicU16, Ordering},
         Arc,
     },
+    task::{ready, Context, Poll},
     time::Duration,
 };
 
 use bytes::{Buf, Bytes};
 use rand::{distr::Alphanumeric, Rng};
-use tokio::{io::AsyncReadExt, sync::Mutex, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
+    sync::Mutex,
+    time::timeout,
+};
 
 use crate::{
     config::OutboundConfig,
@@ -137,22 +143,18 @@ impl Hysteria2 {
     }
 
     async fn request(session: Arc<Session>, request: &[u8]) -> Result<BoxedStream> {
-        let (mut send, mut recv) = session
+        let (mut send, recv) = session
             .connection
             .open_bi()
             .await
             .map_err(io::Error::other)?;
         send.write_all(request).await.map_err(io::Error::other)?;
-        let status = recv.read_u8().await?;
-        let message = read_field(&mut recv, 2048).await?;
-        read_field(&mut recv, 4096).await?;
-        if status != 0 {
-            return Err(CoreError::Protocol(format!(
-                "Hysteria2 TCP status {status}: {}",
-                String::from_utf8_lossy(&message)
-            )));
-        }
-        Ok(Box::new(QuicStream::new(send, recv, session)))
+        // Some servers defer the TCP response until they receive client payload.
+        // Let writes proceed while the read side validates and consumes the response.
+        let response = TcpResponse::Pending(Box::pin(async move {
+            timeout(Duration::from_secs(10), read_tcp_response(recv)).await?
+        }));
+        Ok(Box::new(QuicStream::new(send, response, session)))
     }
 
     pub(super) async fn udp(&self) -> Result<BoxedUdpSocket> {
@@ -165,17 +167,65 @@ impl Hysteria2 {
     }
 }
 
+enum TcpResponse {
+    Pending(BoxFuture<'static, io::Result<quinn::RecvStream>>),
+    Ready(quinn::RecvStream),
+    Failed,
+}
+
+impl AsyncRead for TcpResponse {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Self::Pending(response) = &mut *self {
+            *self = match ready!(response.as_mut().poll(cx)) {
+                Ok(recv) => Self::Ready(recv),
+                Err(error) => {
+                    *self = Self::Failed;
+                    return Poll::Ready(Err(error));
+                }
+            };
+        }
+        match &mut *self {
+            Self::Ready(recv) => Pin::new(recv).poll_read(cx, buf),
+            _ => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+async fn read_tcp_response(mut recv: quinn::RecvStream) -> io::Result<quinn::RecvStream> {
+    let status = recv.read_u8().await?;
+    let message = read_field(&mut recv, 2048).await?;
+    read_field(&mut recv, 4096).await?;
+    if status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "Hysteria2 TCP status {status}: {}",
+                String::from_utf8_lossy(&message)
+            ),
+        ));
+    }
+    Ok(recv)
+}
+
 fn padding(range: std::ops::Range<usize>) -> Vec<u8> {
     let mut rng = rand::rng();
     let len = rng.random_range(range);
     rng.sample_iter(Alphanumeric).take(len).collect()
 }
 
-async fn read_field(recv: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>> {
+async fn read_field(recv: &mut quinn::RecvStream, max: usize) -> io::Result<Vec<u8>> {
     let len = quic::read_varint(recv).await?;
     if len > max {
-        return Err(CoreError::Protocol(
-            "Hysteria2 TCP response field too long".into(),
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hysteria2 TCP response field too long",
         ));
     }
     let mut buf = vec![0; len];

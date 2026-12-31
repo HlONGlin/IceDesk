@@ -2663,6 +2663,51 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
         }
     }
 
+    let mut extra_fake_ip_filter: Vec<String> = Vec::new();
+    let active_rules = desktop
+        .routing_profiles
+        .iter()
+        .find(|profile| profile.id == desktop.active_routing_profile_id)
+        .map_or(app.routing_rules.as_slice(), |profile| profile.rules.as_slice());
+    for rule in active_rules.iter().filter(|rule| {
+        rule.enabled && rule.action == RouteAction::Direct && rule.outbound_target_id.is_none()
+    }) {
+        for raw_domain in &rule.domains {
+            let trimmed = raw_domain.trim().trim_end_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (pattern, exact) = match trimmed.split_once(':') {
+                Some(("full", value)) => {
+                    let v = value.trim().trim_end_matches('.');
+                    if v.is_empty() {
+                        continue;
+                    }
+                    (v.to_ascii_lowercase(), true)
+                }
+                Some(("domain", value)) => {
+                    let v = value.trim().trim_end_matches('.');
+                    if v.is_empty() {
+                        continue;
+                    }
+                    (format!("+.{}", v.to_ascii_lowercase()), false)
+                }
+                Some(_) => continue,
+                None => (format!("+.{}", trimmed.to_ascii_lowercase()), false),
+            };
+            if !exact && !extra_fake_ip_filter.contains(&pattern) {
+                extra_fake_ip_filter.push(pattern.clone());
+            } else if exact && !extra_fake_ip_filter.contains(&pattern) {
+                extra_fake_ip_filter.push(pattern.clone());
+            }
+            if !domestic_dns.is_empty() {
+                nameserver_policy
+                    .entry(pattern)
+                    .or_insert_with(|| vec![domestic_dns.to_owned()]);
+            }
+        }
+    }
+
     let fake_ip_v6_cidr = (app.fake_dns && app.ipv6_enabled).then(|| {
         let configured = desktop.fake_ip_range6.trim();
         if configured.is_empty() {
@@ -2671,6 +2716,8 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
             configured.to_owned()
         }
     });
+    let mut custom_filters = desktop.fake_ip_filter.clone();
+    custom_filters.extend(extra_fake_ip_filter);
     let mut base = DnsConfig {
         nameservers,
         nameserver_policy,
@@ -2681,7 +2728,7 @@ fn build_native_dns(snapshot: &Snapshot, outbounds: &[OutboundConfig]) -> Option
         fake_ip_cidr: app.fake_dns.then(|| desktop.fake_ip_range.clone()),
         fake_ip_v6_cidr,
         hosts,
-        fake_ip_filter: merged_fake_ip_filter(&desktop.fake_ip_filter),
+        fake_ip_filter: merged_fake_ip_filter(&custom_filters),
     };
     if desktop.custom_dns_yaml_enabled {
         if let Some(d) = dns_override(snapshot) {
@@ -2754,6 +2801,7 @@ fn compile_native_app_lock(
         rules,
         close_connections: desktop.app_lock_close_connections,
         strict_unknown_process: desktop.app_lock_strict_unknown,
+        bypass_lan: desktop.app_lock_bypass_lan,
     }))
 }
 
@@ -2807,6 +2855,7 @@ pub fn compile_hot_native_app_lock(snapshot: &Snapshot) -> Option<Option<CoreApp
         rules,
         close_connections: desktop.app_lock_close_connections,
         strict_unknown_process: desktop.app_lock_strict_unknown,
+        bypass_lan: desktop.app_lock_bypass_lan,
     }))
 }
 

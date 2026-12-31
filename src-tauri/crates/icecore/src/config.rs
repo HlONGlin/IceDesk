@@ -777,7 +777,7 @@ pub struct CoreConfig {
     pub outbound_interface_index: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppLockConfig {
     #[serde(default)]
@@ -788,6 +788,20 @@ pub struct AppLockConfig {
     pub close_connections: bool,
     #[serde(default)]
     pub strict_unknown_process: bool,
+    #[serde(default = "default_true")]
+    pub bypass_lan: bool,
+}
+
+impl Default for AppLockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules: Vec::new(),
+            close_connections: true,
+            strict_unknown_process: false,
+            bypass_lan: true,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

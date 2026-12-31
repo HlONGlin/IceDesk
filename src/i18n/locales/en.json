@@ -612,6 +612,8 @@
   "appLockCloseOnSave": "Close affected connections on save",
   "appLockStrictUnknown": "Strict unidentified-process mode",
   "appLockStrictUnknownHint": "Block managed traffic whose owning process cannot be verified (may affect elevated or system services; off by default).",
+  "appLockBypassLan": "Bypass LAN & private DDNS",
+  "appLockBypassLanHint": "Allow private/LAN IPs, CGNAT (Tailscale/ZeroTier), and DDNS domains resolving to LAN addresses to connect directly instead of being proxied or blocked by App Lock (on by default).",
   "appLockConflictError": "Two enabled rules assign conflicting policies (action, target outbound, or child-process option) to the same target.",
   "appLockRules": "App Rules",
   "appLockFilterAll": "All",

@@ -313,6 +313,7 @@ export interface DesktopSettings {
   appLocksEnabled?: boolean;
   appLockCloseConnections?: boolean;
   appLockStrictUnknown?: boolean;
+  appLockBypassLan?: boolean;
   appLocks?: AppLockRule[];
   floatingBallEnabled?: boolean;
   navShortcuts?: string[];

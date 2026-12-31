@@ -193,7 +193,12 @@ pub fn compile_with_mode(
                     "App Lock Proxy-Only requires a PROXY group or proxy in custom Clash YAML",
                 ));
             }
-            raw_logical_mode = enforce_app_lock_on_object(&mut raw, &app_lock_rules, mode_override);
+            raw_logical_mode = enforce_app_lock_on_object(
+                &mut raw,
+                &app_lock_rules,
+                mode_override,
+                desktop.app_lock_bypass_lan,
+            );
             validate_proxy_only_outbounds(&raw, &app_lock_rules)?;
         }
         return Ok(RuntimeConfig {
@@ -274,9 +279,14 @@ pub fn compile_with_mode(
         Vec::new()
     };
     let has_app_locks = !app_lock_rules.is_empty();
-    let mut rules = app_lock_rules.clone();
+    let mut rules = Vec::new();
+    if has_app_locks && desktop.app_lock_bypass_lan {
+        rules.extend(app_lock_lan_bypass_rules().iter().map(|r| (*r).to_owned()));
+    }
+    rules.extend(app_lock_rules.iter().cloned());
 
     let mut dns_policy = Object::new();
+    let mut direct_fake_ip_filters: Vec<String> = Vec::new();
     let domestic = dns_address(&app.domestic_dns, Some("DIRECT"));
     let mut providers = Object::new();
     if mode == RoutingMode::Rule {
@@ -297,6 +307,11 @@ pub fn compile_with_mode(
                         "GEOSITE" => format!("geosite:{domain}"),
                         _ => continue,
                     };
+                    if matches!(kind, "DOMAIN" | "DOMAIN-SUFFIX")
+                        && !direct_fake_ip_filters.contains(&key)
+                    {
+                        direct_fake_ip_filters.push(key.clone());
+                    }
                     dns_policy.insert(key, json!([domestic]));
                 }
             }
@@ -338,6 +353,18 @@ pub fn compile_with_mode(
     if let Some(dns) = runtime.get_mut("dns").and_then(Value::as_object_mut) {
         if !desktop.custom_dns_yaml_enabled {
             dns.insert("nameserver-policy".into(), Value::Object(dns_policy));
+            if !direct_fake_ip_filters.is_empty() {
+                let filters = dns
+                    .entry("fake-ip-filter")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = filters.as_array_mut() {
+                    for entry in direct_fake_ip_filters {
+                        if !arr.iter().any(|v| v.as_str() == Some(entry.as_str())) {
+                            arr.push(json!(entry));
+                        }
+                    }
+                }
+            }
         }
     }
     if desktop.config_override_yaml_enabled {
@@ -354,7 +381,12 @@ pub fn compile_with_mode(
             check_dialers(proxies)?;
         }
         if has_app_locks {
-            enforce_app_lock_on_object(&mut runtime, &app_lock_rules, Some(mode));
+            enforce_app_lock_on_object(
+                &mut runtime,
+                &app_lock_rules,
+                Some(mode),
+                desktop.app_lock_bypass_lan,
+            );
             validate_proxy_only_outbounds(&runtime, &app_lock_rules)?;
         }
     }
@@ -1437,12 +1469,35 @@ fn validate_proxy_only_outbounds(object: &Object, app_lock_rules: &[String]) -> 
     Ok(())
 }
 
-/// Ensures App Lock rules always sit at the top of `rules`, `find-process-mode` stays `always`,
+const APP_LOCK_LAN_BYPASS_RULES: &[&str] = &[
+    "DOMAIN,localhost,DIRECT",
+    "DOMAIN-SUFFIX,localhost,DIRECT",
+    "DOMAIN-SUFFIX,lan,DIRECT",
+    "DOMAIN-SUFFIX,local,DIRECT",
+    "DOMAIN-SUFFIX,home.arpa,DIRECT",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+    "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+];
+
+fn app_lock_lan_bypass_rules() -> &'static [&'static str] {
+    APP_LOCK_LAN_BYPASS_RULES
+}
+
+/// Ensures App Lock rules always sit at the top of `rules` (optionally preceded
+/// by LAN/private DIRECT bypass rules), `find-process-mode` stays `always`,
 /// and `mode` stays `rule` even after raw YAML or override YAML merging.
 fn enforce_app_lock_on_object(
     object: &mut Object,
     app_lock_rules: &[String],
     forced_logical_mode: Option<RoutingMode>,
+    bypass_lan: bool,
 ) -> RoutingMode {
     let existing_mode = object
         .get("mode")
@@ -1459,9 +1514,16 @@ fn enforce_app_lock_on_object(
     object.insert("mode".into(), json!("rule"));
     object.insert("find-process-mode".into(), json!("always"));
 
-    let mut merged_rules: Vec<Value> = app_lock_rules.iter().map(|r| json!(r)).collect();
+    let mut merged_rules: Vec<Value> = Vec::new();
+    let mut lock_set: HashSet<&str> = app_lock_rules.iter().map(String::as_str).collect();
+    if bypass_lan {
+        for rule in app_lock_lan_bypass_rules() {
+            lock_set.insert(*rule);
+            merged_rules.push(json!(*rule));
+        }
+    }
+    merged_rules.extend(app_lock_rules.iter().map(|r| json!(r)));
     if logical == RoutingMode::Rule {
-        let lock_set: HashSet<&str> = app_lock_rules.iter().map(String::as_str).collect();
         if let Some(existing) = object.get("rules").and_then(Value::as_array) {
             for item in existing {
                 if item

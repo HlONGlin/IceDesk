@@ -87,6 +87,9 @@ impl AppLockPolicy {
     pub fn strict(&self) -> bool {
         self.config.enabled && self.config.strict_unknown_process
     }
+    pub fn bypass_lan(&self) -> bool {
+        self.config.enabled && self.config.bypass_lan
+    }
     pub fn select(&self, identity: Option<&Identity>) -> Option<&AppLockRule> {
         if self.config.rules.is_empty() {
             return None;
@@ -118,10 +121,16 @@ impl AppLockPolicy {
     }
     pub fn changed(&self, next: &Self, identity: Option<&Identity>) -> bool {
         if identity.is_none() {
-            return self.strict() != next.strict();
+            return self.strict() != next.strict()
+                || ((self.strict() || next.strict()) && self.bypass_lan() != next.bypass_lan());
         }
+        let prev_rule = self.select(identity);
+        let next_rule = next.select(identity);
         let key = |r: &AppLockRule| (r.id.clone(), r.action.clone());
-        self.select(identity).map(key) != next.select(identity).map(key)
+        if prev_rule.map(key) != next_rule.map(key) {
+            return true;
+        }
+        (prev_rule.is_some() || next_rule.is_some()) && self.bypass_lan() != next.bypass_lan()
     }
     pub fn decide(
         &self,
@@ -167,6 +176,50 @@ pub(crate) fn reject(reason: &str) -> RouteDecision {
         rule: "APP-LOCK-BLOCKED".into(),
         payload: reason.into(),
     }
+}
+
+pub(crate) fn lan_bypass() -> RouteDecision {
+    RouteDecision {
+        target: "DIRECT".into(),
+        rule: "APP-LOCK-LAN-BYPASS".into(),
+        payload: String::new(),
+    }
+}
+
+/// Returns `true` when `ip` is a loopback, private (RFC1918 / ULA), CGNAT
+/// (RFC6598 / Tailscale / ZeroTier), link-local, or unspecified address.
+pub(crate) fn is_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+        }
+    }
+}
+
+/// Returns `true` for reserved local hostnames and suffixes that should always
+/// bypass App Lock when LAN bypass is enabled.
+pub(crate) fn is_local_domain(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".lan")
+        || host.ends_with(".local")
+        || host.ends_with(".home.arpa")
 }
 
 pub(crate) const BUDGET: Duration = Duration::from_secs(20);

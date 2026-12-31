@@ -109,6 +109,8 @@ pub fn runtime_config_changed(
             != after.desktop_settings.app_lock_close_connections
         || before.desktop_settings.app_lock_strict_unknown
             != after.desktop_settings.app_lock_strict_unknown
+        || before.desktop_settings.app_lock_bypass_lan
+            != after.desktop_settings.app_lock_bypass_lan
         || before.desktop_settings.app_locks != after.desktop_settings.app_locks
     {
         return Ok(true);

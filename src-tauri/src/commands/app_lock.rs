@@ -509,6 +509,7 @@ pub async fn save_app_locks(
     enabled: bool,
     close_connections: bool,
     strict_unknown: bool,
+    bypass_lan: Option<bool>,
     rules: Vec<AppLockRule>,
 ) -> Result<SaveAppLocksResult> {
     let normalized = validate_and_normalize_app_locks(rules)?;
@@ -519,6 +520,9 @@ pub async fn save_app_locks(
     proposal.desktop_settings.app_locks_enabled = enabled;
     proposal.desktop_settings.app_lock_close_connections = close_connections;
     proposal.desktop_settings.app_lock_strict_unknown = strict_unknown;
+    if let Some(bypass) = bypass_lan {
+        proposal.desktop_settings.app_lock_bypass_lan = bypass;
+    }
     proposal.desktop_settings.app_locks = normalized;
 
     // Validate compiled settings / outbound references before touching live core or DB.
@@ -695,7 +699,8 @@ pub async fn save_app_locks(
                 if (!rhs.contains(rule)
                     || shared.iter().position(|r| r.id == rule.id)
                         != reordered.iter().position(|r| r.id == rule.id)
-                    || old.app_lock_strict_unknown != new.app_lock_strict_unknown)
+                    || old.app_lock_strict_unknown != new.app_lock_strict_unknown
+                    || old.app_lock_bypass_lan != new.app_lock_bypass_lan)
                     && !affected.contains(rule)
                 {
                     affected.push(rule.clone());

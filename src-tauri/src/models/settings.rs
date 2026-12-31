@@ -296,6 +296,8 @@ pub struct DesktopSettings {
     pub app_locks_enabled: bool,
     pub app_lock_close_connections: bool,
     pub app_lock_strict_unknown: bool,
+    #[serde(default = "default_app_lock_bypass_lan")]
+    pub app_lock_bypass_lan: bool,
     pub app_locks: Vec<AppLockRule>,
     pub floating_ball_enabled: bool,
     pub floating_ball_opacity: f64,
@@ -420,6 +422,7 @@ impl Default for DesktopSettings {
             app_locks_enabled: true,
             app_lock_close_connections: true,
             app_lock_strict_unknown: false,
+            app_lock_bypass_lan: true,
             app_locks: Vec::new(),
             floating_ball_enabled: false,
             floating_ball_opacity: 0.82,
@@ -430,4 +433,8 @@ impl Default for DesktopSettings {
             floating_ball_docked_edge: None,
         }
     }
+}
+
+fn default_app_lock_bypass_lan() -> bool {
+    true
 }

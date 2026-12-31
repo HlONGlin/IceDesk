@@ -66,6 +66,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
   const [enabled, setEnabled] = useState(data.desktopSettings.appLocksEnabled ?? true);
   const [closeConnections, setCloseConnections] = useState(data.desktopSettings.appLockCloseConnections ?? true);
   const [strictUnknown, setStrictUnknown] = useState(data.desktopSettings.appLockStrictUnknown ?? false);
+  const [bypassLan, setBypassLan] = useState(data.desktopSettings.appLockBypassLan ?? true);
   const [rules, setRules] = useState<AppLockRule[]>(() => (data.desktopSettings.appLocks ?? []).map(r => ({ ...r })));
 
   const [ruleFilter, setRuleFilter] = useState<'ALL' | AppLockAction>('ALL');
@@ -380,7 +381,7 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
   };
 
   const handleSave = async () => {
-    const res = await desktop.saveAppLocks(enabled, closeConnections, strictUnknown, rules);
+    const res = await desktop.saveAppLocks(enabled, closeConnections, strictUnknown, rules, bypassLan);
     const state = useWorkspace.getState();
     state.setSnapshot(res.snapshot);
     const detailParts = [
@@ -514,6 +515,9 @@ export default function AppLockModal({ data, onClose }: { data: Bootstrap; onClo
       <div className="app-lock-controls">
         <ToggleField label={t('appLockMasterEnable')} checked={enabled} onChange={setEnabled} />
         <ToggleField label={t('appLockCloseOnSave')} checked={closeConnections} onChange={setCloseConnections} />
+        <div className="app-lock-toggle-wrap" title={t('appLockBypassLanHint')}>
+          <ToggleField label={t('appLockBypassLan')} checked={bypassLan} onChange={setBypassLan} />
+        </div>
         <div className="app-lock-toggle-wrap" title={t(canConfigureStrictUnknown ? 'appLockStrictUnknownHint' : 'appLockCapabilityUnavailable')}>
           <ToggleField
             label={t('appLockStrictUnknown')}

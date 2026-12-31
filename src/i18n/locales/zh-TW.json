@@ -611,6 +611,8 @@
   "appLockCloseOnSave": "儲存時中斷受影響的舊連線",
   "appLockStrictUnknown": "未識別程序嚴格模式",
   "appLockStrictUnknownHint": "開啟後，無法確認歸屬的受管流量將被阻斷（可能影響部分系統/提權程序，預設關閉）",
+  "appLockBypassLan": "區域網路直連豁免（含 DDNS 內網解析）",
+  "appLockBypassLanHint": "開啟後，區域網路/私有網段、CGNAT（Tailscale/ZeroTier）及解析到內網 IP 的 DDNS 網域優先直連，不被軟體鎖送入代理或阻斷（預設開啟）",
   "appLockConflictError": "存在兩條啟用的規則對同一目標設定了衝突策略（動作、指定出口或子程序選項不一致），請先調整。",
   "appLockRules": "應用分流規則",
   "appLockFilterAll": "全部",

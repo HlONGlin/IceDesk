@@ -434,16 +434,18 @@ fn app_locks_prepend_rules_enforce_priority_and_override_global_and_direct_modes
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
+    let prefix = super::app_lock_lan_bypass_rules().len();
+    assert_eq!(&rules[..prefix], super::app_lock_lan_bypass_rules());
     assert_eq!(
-        rules[0],
+        rules[prefix],
         r"PROCESS-PATH,D:\Games\Example\launcher.exe,PROXY"
     );
     assert_eq!(
-        rules[1],
+        rules[prefix + 1],
         r"PROCESS-PATH-REGEX,(?i)^D:\\Games\\Example\\,DIRECT"
     );
-    assert_eq!(rules[2], "PROCESS-NAME,chrome.exe,PROXY");
-    assert_eq!(rules[3], "MATCH,DIRECT");
+    assert_eq!(rules[prefix + 2], "PROCESS-NAME,chrome.exe,PROXY");
+    assert_eq!(rules[prefix + 3], "MATCH,DIRECT");
 
     // Global mode falls back to MATCH,PROXY without executing Rule-mode rules.
     snapshot.desktop_settings.active_routing_profile_id = "global".into();
@@ -456,7 +458,22 @@ fn app_locks_prepend_rules_enforce_priority_and_override_global_and_direct_modes
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(global_rules.last().copied(), Some("MATCH,PROXY"));
-    assert_eq!(global_rules.len(), 4);
+    assert_eq!(global_rules.len(), prefix + 4);
+
+    // Disabling LAN bypass removes the private DIRECT prefix so App Lock is strictly enforced.
+    snapshot.desktop_settings.app_lock_bypass_lan = false;
+    let strict_cfg = build(&snapshot, 22022, "secret").unwrap();
+    let strict_rules: Vec<&str> = strict_cfg["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(strict_rules.len(), 4);
+    assert_eq!(
+        strict_rules[0],
+        r"PROCESS-PATH,D:\Games\Example\launcher.exe,PROXY"
+    );
 }
 
 #[test]
@@ -490,7 +507,12 @@ fn app_locks_survive_override_yaml_custom_yaml_and_runtime_mode_override() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(rules, vec!["PROCESS-NAME,chrome.exe,PROXY", "MATCH,DIRECT"]);
+    let prefix = super::app_lock_lan_bypass_rules().len();
+    assert_eq!(&rules[..prefix], super::app_lock_lan_bypass_rules());
+    assert_eq!(
+        &rules[prefix..],
+        &["PROCESS-NAME,chrome.exe,PROXY", "MATCH,DIRECT"]
+    );
 
     // Custom raw YAML defining a PROXY group receives prepended App Lock rules and forced rule/process mode.
     snapshot.desktop_settings.config_override_yaml_enabled = false;
@@ -500,7 +522,7 @@ fn app_locks_survive_override_yaml_custom_yaml_and_runtime_mode_override() {
     let raw_cfg = build(&snapshot, 22022, "secret").unwrap();
     assert_eq!(raw_cfg["mode"], "rule");
     assert_eq!(raw_cfg["find-process-mode"], "always");
-    assert_eq!(raw_cfg["rules"][0], "PROCESS-NAME,chrome.exe,PROXY");
+    assert_eq!(raw_cfg["rules"][prefix], "PROCESS-NAME,chrome.exe,PROXY");
 
     // Custom raw YAML without PROXY group explicitly errors instead of silently dropping Proxy-Only App Lock.
     snapshot.store.servers[0].custom_raw_yaml = Some(
@@ -546,7 +568,12 @@ fn blocklist_profile_under_global_mode_override_routes_to_proxy() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(rules, vec!["PROCESS-NAME,localapp.exe,DIRECT", "MATCH,PROXY"]);
+    let prefix = super::app_lock_lan_bypass_rules().len();
+    assert_eq!(&rules[..prefix], super::app_lock_lan_bypass_rules());
+    assert_eq!(
+        &rules[prefix..],
+        &["PROCESS-NAME,localapp.exe,DIRECT", "MATCH,PROXY"]
+    );
 }
 
 #[test]
@@ -584,6 +611,8 @@ fn app_lock_block_action_compiles_to_reject_and_passes_proxy_validation() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(rules[0], "PROCESS-NAME,telemetry.exe,REJECT");
-    assert_eq!(rules[1], "PROCESS-NAME,chrome.exe,PROXY");
+    let prefix = super::app_lock_lan_bypass_rules().len();
+    assert_eq!(&rules[..prefix], super::app_lock_lan_bypass_rules());
+    assert_eq!(rules[prefix], "PROCESS-NAME,telemetry.exe,REJECT");
+    assert_eq!(rules[prefix + 1], "PROCESS-NAME,chrome.exe,PROXY");
 }
