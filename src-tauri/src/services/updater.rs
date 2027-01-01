@@ -517,7 +517,7 @@ async fn geo_assets(
     emit: impl Fn(UpdateProgress) + Send + Sync,
 ) -> Result<Vec<String>> {
     let via_proxy = channel.is_some();
-    let label = names.join(" · ");
+    let label = names.join(" 路 ");
     emit(UpdateProgress::stage(
         "geo",
         "checking",
@@ -722,33 +722,15 @@ fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
 fn select_app_asset(
     assets: &[Asset],
     preferred: AppInstallKind,
+    full: bool,
 ) -> Option<(&Asset, AppInstallKind)> {
-    let find_portable = || {
-        assets
-            .iter()
-            .find(|asset| {
-                let name = asset.name.to_ascii_lowercase();
-                name.ends_with("-portable.zip") && name.contains("x64")
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|asset| asset.name.to_ascii_lowercase().ends_with("-portable.zip"))
-            })
+    let find = |suffix: &str| {
+        assets.iter()
+            .filter(|asset| asset.name.to_ascii_lowercase().ends_with(suffix))
+            .max_by_key(|asset| asset.name.to_ascii_lowercase().contains("x64"))
     };
-    let find_installer = || {
-        assets
-            .iter()
-            .find(|asset| {
-                let name = asset.name.to_ascii_lowercase();
-                name.ends_with("-setup.exe") && name.contains("x64")
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|asset| asset.name.to_ascii_lowercase().ends_with("-setup.exe"))
-            })
-    };
+    let find_portable = || find(if full { "-portable-full.zip" } else { "-portable.zip" });
+    let find_installer = || find(if full { "-setup-full.exe" } else { "-setup.exe" });
     match preferred {
         AppInstallKind::Portable => find_portable()
             .map(|asset| (asset, AppInstallKind::Portable))
@@ -826,7 +808,8 @@ pub async fn prepare_app_update(
         return Err(Error::Mapping("IceDesk is already up to date"));
     }
     let preferred = detect_install_kind(exe_path);
-    let (asset, kind) = select_app_asset(&release.assets, preferred).ok_or(Error::NotFound)?;
+    let full = exe_path.parent().is_some_and(|dir| dir.join("resources").join(CORE).is_file());
+    let (asset, kind) = select_app_asset(&release.assets, preferred, full).ok_or(Error::NotFound)?;
     let asset_name = asset.name.clone();
     let asset_url = asset.browser_download_url.clone();
     let asset_digest = asset.digest.clone();
@@ -986,7 +969,7 @@ pub fn apply_prepared_app_update(
                 let helper_dir = prepared.payload_path.parent().ok_or(Error::Platform)?;
                 let script_path =
                     helper_dir.join(format!("apply-{}.ps1", crate::models::new_id()));
-                let script = "\u{FEFF}param(\r\n  [int]$ParentPid,\r\n  [string]$StagingDir,\r\n  [string]$TargetDir,\r\n  [string]$TargetExe\r\n)\r\n$ErrorActionPreference = 'SilentlyContinue'\r\n$deadline = (Get-Date).AddSeconds(25)\r\nwhile ((Get-Date) -lt $deadline) {\r\n  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }\r\n  Start-Sleep -Milliseconds 200\r\n}\r\nStart-Sleep -Milliseconds 400\r\n$srcExe = Join-Path $StagingDir 'IceDesk.exe'\r\n$dstExe = Join-Path $TargetDir $TargetExe\r\nfor ($i = 0; $i -lt 30; $i++) {\r\n  try {\r\n    Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force -ErrorAction Stop\r\n    break\r\n  } catch {\r\n    Start-Sleep -Milliseconds 300\r\n  }\r\n}\r\n$srcRes = Join-Path $StagingDir 'resources'\r\nif (Test-Path -LiteralPath $srcRes) {\r\n  $dstRes = Join-Path $TargetDir 'resources'\r\n  New-Item -ItemType Directory -Force -Path $dstRes | Out-Null\r\n  Get-ChildItem -LiteralPath $srcRes -Force | ForEach-Object {\r\n    $dest = Join-Path $dstRes $_.Name\r\n    for ($i = 0; $i -lt 10; $i++) {\r\n      try {\r\n        Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force -ErrorAction Stop\r\n        break\r\n      } catch {\r\n        Start-Sleep -Milliseconds 200\r\n      }\r\n    }\r\n  }\r\n}\r\nStart-Process -FilePath $dstExe -WorkingDirectory $TargetDir\r\nStart-Sleep -Seconds 2\r\nRemove-Item -LiteralPath $StagingDir -Recurse -Force\r\nRemove-Item -LiteralPath $PSCommandPath -Force\r\n";
+                let script = "\u{FEFF}param(\r\n  [int]$ParentPid,\r\n  [string]$StagingDir,\r\n  [string]$TargetDir,\r\n  [string]$TargetExe\r\n)\r\n$ErrorActionPreference = 'SilentlyContinue'\r\n$deadline = (Get-Date).AddSeconds(25)\r\nwhile ((Get-Date) -lt $deadline) {\r\n  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }\r\n  Start-Sleep -Milliseconds 200\r\n}\r\nStart-Sleep -Milliseconds 400\r\n$srcExe = Join-Path $StagingDir 'IceDesk.exe'\r\n$dstExe = Join-Path $TargetDir $TargetExe\r\nfor ($i = 0; $i -lt 30; $i++) {\r\n  try {\r\n    Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force -ErrorAction Stop\r\n    break\r\n  } catch {\r\n    Start-Sleep -Milliseconds 300\r\n  }\r\n}\r\n$srcRes = Join-Path $StagingDir 'resources'\r\nif (Test-Path -LiteralPath $srcRes) {\r\n  $dstRes = Join-Path $TargetDir 'resources'\r\n  New-Item -ItemType Directory -Force -Path $dstRes | Out-Null\r\n  Get-ChildItem -LiteralPath $srcRes -Force | ForEach-Object {\r\n    for ($i = 0; $i -lt 10; $i++) {\r\n      try {\r\n        Copy-Item -LiteralPath $_.FullName -Destination $dstRes -Recurse -Force -ErrorAction Stop\r\n        break\r\n      } catch {\r\n        Start-Sleep -Milliseconds 200\r\n      }\r\n    }\r\n  }\r\n}\r\nStart-Process -FilePath $dstExe -WorkingDirectory $TargetDir\r\nStart-Sleep -Seconds 2\r\nRemove-Item -LiteralPath $StagingDir -Recurse -Force\r\nRemove-Item -LiteralPath $PSCommandPath -Force\r\n";
                 std::fs::write(&script_path, script.as_bytes())?;
                 std::process::Command::new("powershell.exe")
                     .creation_flags(CREATE_NO_WINDOW)
@@ -1136,6 +1119,18 @@ mod tests {
 
         let assets = vec![
             Asset {
+                name: "IceDesk_0.4.2_x64-portable-full.zip".into(),
+                browser_download_url: "https://example.test/full.zip".into(),
+                digest: None,
+                size: Some(30),
+            },
+            Asset {
+                name: "IceDesk_0.4.2_x64-setup-full.exe".into(),
+                browser_download_url: "https://example.test/full.exe".into(),
+                digest: None,
+                size: Some(40),
+            },
+            Asset {
                 name: "IceDesk_0.1.6_x64-portable.zip".into(),
                 browser_download_url: "https://example.test/portable.zip".into(),
                 digest: None,
@@ -1148,12 +1143,20 @@ mod tests {
                 size: Some(20),
             },
         ];
+        for (kind, suffix) in [
+            (AppInstallKind::Portable, "-portable-full.zip"),
+            (AppInstallKind::Installer, "-setup-full.exe"),
+        ] {
+            let (asset, selected) = select_app_asset(&assets, kind, true).unwrap();
+            assert_eq!(selected, kind);
+            assert!(asset.name.ends_with(suffix));
+        }
         assert_eq!(
-            select_app_asset(&assets, AppInstallKind::Portable).map(|(a, k)| (a.name.as_str(), k)),
+            select_app_asset(&assets, AppInstallKind::Portable, false).map(|(a, k)| (a.name.as_str(), k)),
             Some(("IceDesk_0.1.6_x64-portable.zip", AppInstallKind::Portable))
         );
         assert_eq!(
-            select_app_asset(&assets, AppInstallKind::Installer).map(|(a, k)| (a.name.as_str(), k)),
+            select_app_asset(&assets, AppInstallKind::Installer, false).map(|(a, k)| (a.name.as_str(), k)),
             Some(("IceDesk_0.1.6_x64-setup.exe", AppInstallKind::Installer))
         );
     }

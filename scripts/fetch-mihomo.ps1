@@ -44,6 +44,8 @@ try {
     Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $destinationPath 'mihomo.exe') -Force
     Copy-Item -LiteralPath $tunnel -Destination $destinationPath -Force
     Copy-Item -LiteralPath $assets -Destination $destinationPath -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../src-tauri/icons/icon.ico') -Destination $destinationPath -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../docs/THIRD_PARTY_NOTICES.md') -Destination (Join-Path $destinationPath 'THIRD-PARTY-NOTICES.md') -Force
     Write-Host "Installed Mihomo $Version ($Architecture), Geo data and Wintun to $destinationPath"
 } finally {
     if ([IO.Path]::GetDirectoryName($stage).TrimEnd('\') -ieq ([IO.Path]::GetTempPath()).TrimEnd('\') -and [IO.Path]::GetFileName($stage) -match '^icedesk-[0-9a-f-]{36}$') {

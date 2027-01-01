@@ -96,16 +96,16 @@ IceDesk 现已升级为**多内核架构**，新安装与升级用户**默认使
 
 | 下载文件 | 使用方式 |
 | --- | --- |
-| `*_x64-setup.exe` | 运行安装向导（推荐） |
+| `*-lite-setup.exe` / `*-setup-full.exe` | 精简版 / 完整版安装向导 |
 | `*.msi` | 使用 Windows Installer 安装 |
-| `*_x64-portable.zip` | 解压后运行 `IceDesk.exe`，并保留同级 `resources` 文件夹 |
+| `*-lite-portable.zip` / `*-portable-full.zip` | 精简版 / 完整版便携包，完整解压后运行 `IceDesk.exe`，保留同级 `resources` 文件夹 |
 | `SHA256SUMS.txt` | 核对下载文件的 SHA‑256 |
 
 1. 安装或解压后打开 IceDesk，默认即启用内置纯 Rust **IceCore** 内核，无需额外下载任何外置核心。
 2. 从「服务器」导入分享链接、订阅、Clash YAML、sing-box / Xray JSON、SIP008 或二维码；已有 v2rayN 数据可直接导入备份。
 3. 选中节点后按 <kbd>Enter</kbd> 连接，再通过状态栏或托盘调整系统代理、TUN 和路由。启用 TUN 需要管理员权限。
 
-EXE、MSI 安装包和 ZIP 便携版已内置 **IceCore** 核心，并附带 Geo 分流数据、Wintun 及第三方许可说明（安装包体积大幅精简，不再强制捆绑庞大的外置 `mihomo.exe`）。如需使用 Mihomo 兼容模式，可在应用内「设置 → 参数设置 → 内核与资源」一键下载或指定本地 `mihomo.exe`。使用便携版时，请完整解压并保留 `IceDesk.exe` 同级的 `resources` 文件夹。
+从 v0.4.2 起，精简版（Lite）和完整版（Full）均内置 **IceCore**，附带 Wintun、GeoIP、GeoSite、Country 数据和第三方许可。精简版可在「设置 → 参数设置 → 内核与资源」下载 Mihomo 或指定本地路径。完整版另附 `resources/mihomo.exe`，可直接切换至 Mihomo 或混合模式。旧版自动升级默认选择精简版，首次使用完整版请手动下载。便携版切换版本时请解压到空目录。
 
 ## 主要功能
 
@@ -177,4 +177,4 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --lib
 pnpm tauri build --bundles nsis msi
 ~~~
 
-独立 EXE 位于 `src-tauri/target/release/icedesk.exe`，NSIS 和 MSI 安装包位于同目录下的 `bundle/nsis/` 和 `bundle/msi/`。项目规格和 Windows 联调记录见 [开发文档](docs/README.md) 与 [验收报告](docs/ACCEPTANCE.md)。
+独立 EXE 位于 `src-tauri/target/release/icedesk.exe`。准备好第三方资源后，运行 `.\scripts\build-release.ps1 -PackZip` 生成两个版本的 ZIP、NSIS、MSI 及 SHA256SUMS.txt，输出到 `src-tauri/target/release/packages-<版本号>/`。项目规格和 Windows 联调记录见 [开发文档](docs/README.md) 与 [验收报告](docs/ACCEPTANCE.md)。

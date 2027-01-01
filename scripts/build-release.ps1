@@ -56,26 +56,7 @@ if ($SwapExe) {
 }
 
 if ($PackZip) {
-    $portableExe = $rootExe
-    if (-not (Test-Path -LiteralPath $portableExe -PathType Leaf)) {
-        if (Test-Path -LiteralPath $builtExe -PathType Leaf) {
-            $portableExe = $builtExe
-        }
-        else {
-            throw 'No IceDesk.exe is available to package.'
-        }
-    }
-    $zipPath = Join-Path $root ("IceDesk_{0}_x64-portable.zip" -f $version)
-    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("icedesk-release-{0}" -f ([guid]::NewGuid().ToString('N')))
-    New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    try {
-        Copy-Item -LiteralPath $portableExe -Destination (Join-Path $stage 'IceDesk.exe') -Force
-        Compress-Archive -Path (Join-Path $stage 'IceDesk.exe') -DestinationPath $zipPath -CompressionLevel Optimal -Force
-    }
-    finally {
-        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    Write-Host ("Created {0}" -f $zipPath)
+    & (Join-Path $PSScriptRoot 'package-windows.ps1')
 }
 
 Write-Host ("Release build completed for version {0}" -f $version)
